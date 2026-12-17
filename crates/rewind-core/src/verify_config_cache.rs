@@ -1303,7 +1303,18 @@ fn classify_cache_miss_reason(reason: &str) -> (ConfigCacheFindingKind, Option<S
     }
 }
 
-fn looks_like_cc_problem_bullet(body: &str) -> bool {
+fn split_cc_location_header_message(body: &str) -> Option<&str> {
+    if let Some(rest) = body
+        .strip_prefix("Unknown location:")
+        .or_else(|| body.strip_prefix("Gradle runtime:"))
+    {
+        let mut msg = rest.trim();
+        if let Some(after_line) = strip_line_prefix(msg) {
+            msg = after_line;
+        }
+        return (!msg.is_empty()).then_some(msg);
+    }
+
     let known_prefixes = [
         "Task '",
         "Task `",
@@ -1323,18 +1334,130 @@ fn looks_like_cc_problem_bullet(body: &str) -> bool {
         "Project `",
         "Class '",
         "Class `",
-        "Unknown location:",
-        "Gradle runtime:",
     ];
-    if known_prefixes.iter().any(|p| body.starts_with(p)) {
+    if !known_prefixes.iter().any(|p| body.starts_with(p)) {
+        return None;
+    }
+
+    let mut in_quote: Option<char> = None;
+    let mut saw_quote = false;
+    for (idx, ch) in body.char_indices() {
+        match in_quote {
+            Some(q) => {
+                if ch == q {
+                    in_quote = None;
+                    saw_quote = true;
+                }
+            }
+            None => {
+                if ch == '`' || ch == '\'' {
+                    in_quote = Some(ch);
+                } else if saw_quote && body[idx..].starts_with(": ") {
+                    let mut rest = body[idx + 2..].trim();
+                    if let Some(after_line) = strip_line_prefix(rest) {
+                        rest = after_line;
+                    }
+                    return (!rest.is_empty()).then_some(rest);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_cc_problem_diagnostic_text(text: &str, has_location_header: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if has_location_header && (lower.contains(" is unsupported") || lower.contains("not supported with the configuration cache")) {
         return true;
     }
-    let lower = body.to_ascii_lowercase();
-    lower.contains("at execution time is unsupported")
-        || lower.contains("cannot serialize object")
-        || lower.contains("registration of listener")
-        || lower.contains("configuration cache")
-        || lower.contains("external process")
+    if (lower.contains("at execution time")
+        || lower.contains("at configuration time")
+        || lower.contains("during execution")
+        || lower.contains("during configuration"))
+        && (lower.contains("unsupported")
+            || lower.contains("disallowed")
+            || lower.contains("cannot ")
+            || lower.contains("not allowed"))
+    {
+        return true;
+    }
+    if (lower.contains("task.project") || lower.contains("task.getproject"))
+        && (lower.contains("unsupported")
+            || lower.contains("invocation of")
+            || lower.contains("execution time"))
+    {
+        return true;
+    }
+    if lower.contains("cannot serialize object")
+        || lower.contains("cannot serialize ")
+        || lower.contains("not serializable")
+        || lower.contains("unserializable")
+    {
+        return true;
+    }
+    if (lower.contains("registration of listener")
+        || lower.contains("gradle.buildfinished")
+        || lower.contains("taskexecutionlistener")
+        || lower.contains("buildlistener"))
+        && (lower.contains("unsupported")
+            || lower.contains("disallowed")
+            || lower.contains("not supported"))
+    {
+        return true;
+    }
+    if lower.contains("not compatible with the configuration cache")
+        || lower.contains("notcompatiblewithconfigurationcache")
+    {
+        return true;
+    }
+    if lower.contains("configuration cache")
+        && (lower.contains("cannot be reused")
+            || lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("incompatible")
+            || lower.contains("discarded")
+            || lower.contains("problem")
+            || lower.contains("failed to store")
+            || lower.contains("disallowed"))
+    {
+        return true;
+    }
+    if (lower.contains("external process")
+        || lower.contains("processbuilder")
+        || lower.contains("runtime.exec"))
+        && (lower.contains("unsupported")
+            || lower.contains("at configuration time")
+            || lower.contains("during configuration")
+            || lower.contains("starting an external process")
+            || lower.contains("cannot start")
+            || lower.contains("disallowed")
+            || lower.contains("configuration cache"))
+    {
+        return true;
+    }
+    (lower.contains("environment variable")
+        || lower.contains("system property")
+        || lower.contains("gradle property")
+        || lower.contains("file system entry")
+        || lower.contains("input file")
+        || lower.contains("system.getenv")
+        || lower.contains("system.getproperty"))
+        && (lower.contains("unsupported")
+            || lower.contains("at configuration time")
+            || lower.contains("during configuration")
+            || lower.contains("cannot be read")
+            || lower.contains("cannot read")
+            || lower.contains("cannot be reused")
+            || lower.contains("undeclared")
+            || lower.contains("valuesource")
+            || lower.contains("value source"))
+}
+
+fn looks_like_cc_problem_bullet(body: &str) -> bool {
+    if let Some(msg) = split_cc_location_header_message(body) {
+        return is_cc_problem_diagnostic_text(msg, true);
+    }
+    is_cc_problem_diagnostic_text(body, false)
 }
 
 fn parse_problem_line(body: &str, source: &str) -> ConfigCacheFinding {
@@ -3743,5 +3866,68 @@ mod tests {
             valid_store_after_miss.proof_mode,
             ConfigCacheProofMode::StoreThenReuse
         );
+    }
+
+    #[test]
+    fn ag_stat_05_non_cc_bullets_outside_problem_section_do_not_false_fail() {
+        // 1. Benign status/changelog bullets outside a CC problem section must NOT trigger findings.
+        let benign_stdout = "\
+> Task :compileJava
+- Task ':compileJava' completed successfully
+- Task ':compileJava': completed successfully
+* Task ':test' completed in 120ms
+- Configuration cache enabled
+- External process exited with status 0
+* Build file 'build.gradle': processed sources without issue
+- Plugin 'custom': applied defaults cleanly
+1 actionable task: 1 executed
+Configuration cache entry stored.
+";
+        let (summary, findings) = parse_config_cache_stdout(benign_stdout, "");
+        assert!(summary.cache_stored);
+        assert!(
+            findings.is_empty(),
+            "benign bullets outside CC problems section must not produce findings: {findings:?}"
+        );
+
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            benign_stdout,
+            "Reusing configuration cache.\n- Task ':compileJava' skipped from cache\nConfiguration cache entry reused.",
+        );
+        assert!(
+            report.passed,
+            "benign bullets outside CC problem section must not fail verification: {report:?}"
+        );
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+
+        // 2. Real CC-specific diagnostic bullets outside an explicit header ARE still captured.
+        let real_outside_stdout = "\
+> Task :jar
+- Task `:jar` of type `org.gradle.api.tasks.bundling.Jar`: invocation of 'Task.project' at execution time is unsupported.
+- Build file 'build.gradle': line 12: cannot serialize object of type 'org.gradle.api.Project'.
+* registration of listener on 'Gradle.buildFinished' is unsupported.
+";
+        let (_, real_findings) = parse_config_cache_stdout(real_outside_stdout, "");
+        assert_eq!(real_findings.len(), 3, "{real_findings:?}");
+        assert_eq!(real_findings[0].kind, ConfigCacheFindingKind::TaskProjectAccess);
+        assert_eq!(real_findings[0].location.as_deref(), Some(":jar"));
+        assert_eq!(real_findings[1].kind, ConfigCacheFindingKind::UnserializableObject);
+        assert_eq!(real_findings[1].location.as_deref(), Some("build.gradle"));
+        assert_eq!(real_findings[2].kind, ConfigCacheFindingKind::BuildListenerUnsupported);
+
+        // 3. Any bullet inside a recognized CC problems section is still parsed unconditionally.
+        let in_section_stdout = "\
+1 problem was found storing the configuration cache.
+- Build file 'build.gradle': custom plugin diagnostic inside section.
+";
+        let (_, section_findings) = parse_config_cache_stdout(in_section_stdout, "");
+        assert_eq!(section_findings.len(), 1, "{section_findings:?}");
+        assert_eq!(section_findings[0].location.as_deref(), Some("build.gradle"));
     }
 }

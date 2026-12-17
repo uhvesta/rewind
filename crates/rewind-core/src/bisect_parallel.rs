@@ -191,23 +191,31 @@ where
 
     let worker_count = jobs.min(subset.len());
     let barrier = Barrier::new(worker_count);
-    let cursor = AtomicUsize::new(0);
+    // Start work-stealing cursor after each worker's dedicated initial index (`0..worker_count`)
+    // so a fast worker never runs both `subset[0]` and `subset[1]` sequentially before a peer
+    // wakes up from the barrier.
+    let cursor = AtomicUsize::new(worker_count);
     let slots: Mutex<Vec<Option<Result<BisectParallelSingleOutcome>>>> =
         Mutex::new((0..subset.len()).map(|_| None).collect());
 
     std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
+        for worker_id in 0..worker_count {
+            let barrier = &barrier;
+            let cursor = &cursor;
+            let slots = &slots;
+            let run_one = &run_one;
+            scope.spawn(move || {
                 barrier.wait();
+                let mut next_idx = worker_id;
                 loop {
-                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                    if idx >= subset.len() {
+                    if next_idx >= subset.len() {
                         break;
                     }
-                    let outcome = run_one(&subset[idx]);
+                    let outcome = run_one(&subset[next_idx]);
                     if let Ok(mut guard) = slots.lock() {
-                        guard[idx] = Some(outcome);
+                        guard[next_idx] = Some(outcome);
                     }
+                    next_idx = cursor.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -999,5 +1007,26 @@ mod tests {
         );
         assert_eq!(report.invalid_outcome_class, None);
         assert_eq!(report.invalid_run_id, None);
+    }
+
+    #[test]
+    fn run_subset_concurrently_dispatches_initial_slots_to_distinct_workers() {
+        // If one worker ever stole the second slot sequentially before the peer started, this
+        // 2-party barrier inside `run_one` would hang forever.
+        let pair_barrier = Barrier::new(2);
+        let subset = vec!["t0".to_string(), "t1".to_string()];
+        let out = run_subset_concurrently(&subset, 2, |test| {
+            pair_barrier.wait();
+            Ok(BisectParallelSingleOutcome {
+                test: test.to_string(),
+                passed: true,
+                outcome_class: Some(OutcomeClass::TargetPass),
+                run_id: None,
+                failure_message: None,
+            })
+        })
+        .expect("both workers must run simultaneously");
+        assert!(out.passed);
+        assert_eq!(out.outcomes.len(), 2);
     }
 }

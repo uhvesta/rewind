@@ -262,41 +262,72 @@ pub fn parse_task_order_cleaned_stale_outputs(text: &str) -> Option<u64> {
     parse_task_order_header_value(text, "cleanedStaleOutputs").and_then(|v| v.parse().ok())
 }
 
-/// Hash of a directory tree: sorted relative paths and file contents (no timestamps).
+enum DirTreeEntry {
+    Dir,
+    Symlink(Vec<u8>),
+    File { digest: [u8; 32], exec_bits: u32 },
+    Other,
+}
+
+/// Hash of a directory tree: sorted component paths, entry type tags (dir/symlink/file),
+/// raw symlink targets, regular-file content digests, and executable bits (no timestamps).
 fn hash_output_dir_tree(root: &Path) -> Result<String> {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut collected: Vec<(Vec<Vec<u8>>, DirTreeEntry)> = Vec::new();
+    let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((dir, prefix)) = stack.pop() {
         let entries =
             fs::read_dir(&dir).with_context(|| format!("failed to list {}", dir.display()))?;
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
             let ft = entry.file_type()?;
+            let mut rel_comps = prefix.clone();
+            rel_comps.push(entry.file_name().as_encoded_bytes().to_vec());
             if ft.is_dir() {
-                stack.push(path);
+                collected.push((rel_comps.clone(), DirTreeEntry::Dir));
+                stack.push((path, rel_comps));
+            } else if ft.is_symlink() {
+                let target = fs::read_link(&path)
+                    .with_context(|| format!("failed to read symlink {}", path.display()))?;
+                let raw_target = target.as_os_str().as_encoded_bytes().to_vec();
+                collected.push((rel_comps, DirTreeEntry::Symlink(raw_target)));
+            } else if ft.is_file() {
+                let (digest, exec_bits) = crate::hash::hash_file_sha256_and_exec_bits(&path)?;
+                collected.push((rel_comps, DirTreeEntry::File { digest, exec_bits }));
             } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                files.push((rel, path));
+                collected.push((rel_comps, DirTreeEntry::Other));
             }
         }
     }
-    files.sort();
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut hasher = Sha256::new();
-    for (rel, path) in files {
-        let content = if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            fs::read_link(&path)?.to_string_lossy().into_owned().into_bytes()
-        } else {
-            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?
-        };
-        hasher.update(rel.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(Sha256::digest(&content));
-        hasher.update(b"\n");
+    hasher.update(b"rewind-dir-tree-v2\0");
+    for (comps, kind) in collected {
+        let count = u32::try_from(comps.len()).unwrap_or(u32::MAX);
+        hasher.update(count.to_le_bytes());
+        for comp in &comps {
+            hasher.update((comp.len() as u64).to_le_bytes());
+            hasher.update(comp);
+        }
+        match kind {
+            DirTreeEntry::Dir => {
+                hasher.update(b"D\0");
+            }
+            DirTreeEntry::Symlink(raw_target) => {
+                hasher.update(b"L\0");
+                hasher.update((raw_target.len() as u64).to_le_bytes());
+                hasher.update(&raw_target);
+            }
+            DirTreeEntry::File { digest, exec_bits } => {
+                hasher.update(b"F\0");
+                hasher.update(exec_bits.to_le_bytes());
+                hasher.update(digest);
+            }
+            DirTreeEntry::Other => {
+                hasher.update(b"O\0");
+            }
+        }
     }
     Ok(format!("sha256-tree:{}", hex::encode(hasher.finalize())))
 }
@@ -341,21 +372,39 @@ fn validate_relative_output_path(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(joined)
 }
 
-/// Hash each requested output: `sha256:<hex>` for a file, `sha256-tree:<hex>` for a directory
-/// (an empty directory is a value), `missing` when the path does not exist.
+/// Hash each requested output: `sha256:<hex>` (or `sha256:<hex>:exec=<oct>` when
+/// executable) for a regular file, `sha256-symlink:<hex>` for a symlink, `sha256-tree:<hex>` for
+/// a directory (an empty directory is a value), `missing` when the path does not exist.
 pub(crate) fn hash_output_files(project_dir: &Path, output_files: &[String]) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
     for rel in output_files {
         let p = validate_relative_output_path(project_dir, rel)?;
-        let val = if p.is_file() {
-            let bytes =
-                fs::read(&p).with_context(|| format!("failed to read output file {}", p.display()))?;
-            let digest = Sha256::digest(&bytes);
-            format!("sha256:{}", hex::encode(digest))
-        } else if p.is_dir() {
-            hash_output_dir_tree(&p)?
-        } else {
-            "missing".to_string()
+        let val = match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to inspect output {}", p.display()));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&p)
+                    .with_context(|| format!("failed to read output symlink {}", p.display()))?;
+                let raw = target.as_os_str().as_encoded_bytes();
+                let mut hasher = Sha256::new();
+                hasher.update(b"rewind-symlink-v1\0");
+                hasher.update((raw.len() as u64).to_le_bytes());
+                hasher.update(raw);
+                format!("sha256-symlink:{}", hex::encode(hasher.finalize()))
+            }
+            Ok(meta) if meta.is_file() => {
+                let (digest, exec_bits) = crate::hash::hash_file_sha256_and_exec_bits(&p)?;
+                let hex_digest = hex::encode(digest);
+                if exec_bits != 0 {
+                    format!("sha256:{hex_digest}:exec={exec_bits:03o}")
+                } else {
+                    format!("sha256:{hex_digest}")
+                }
+            }
+            Ok(meta) if meta.is_dir() => hash_output_dir_tree(&p)?,
+            Ok(_) => bail!("unsupported non-regular output entry {}", p.display()),
         };
         hashes.insert(rel.clone(), val);
     }
@@ -6928,6 +6977,10 @@ pub struct GradleTaskProbeMetadata {
     /// Original absolute dependency directory paths paired with their resolved targets at probe time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_dir_targets: Vec<DependencyDirTarget>,
+    /// True when persisted disk-cache metadata had secrets replaced by `[REDACTED...]` placeholders;
+    /// callers needing live metadata must re-probe rather than serving redacted placeholders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_redacted_values: bool,
 }
 
 fn finalize_parsed_probe_record(mut data: GradleTaskProbeMetadata) -> GradleTaskProbeMetadata {
@@ -7317,14 +7370,30 @@ fn gradle_probe_cache_key(
     ))?))
 }
 
+fn contains_redacted_marker(s: &str) -> bool {
+    s.contains("[REDACTED]") || s.contains("[REDACTED:")
+}
+
+fn probe_contains_redacted_values(probe: &GradleTaskProbeMetadata) -> bool {
+    probe.has_redacted_values
+        || probe.jvm_args.iter().any(|s| contains_redacted_marker(s))
+        || probe
+            .system_properties
+            .values()
+            .any(|s| contains_redacted_marker(s))
+        || probe.environment.values().any(|s| contains_redacted_marker(s))
+}
+
 /// A cached probe is reused only while every jar it lists still exists (a vanished jar, e.g. a
-/// pruned `~/.gradle/caches` entry or a deleted local artifact, forces a re-probe). Class and
-/// resource directories are not checked: they are legitimately absent before compilation or after
-/// `clean`, and re-probing would print the same paths.
+/// pruned `~/.gradle/caches` entry or a deleted local artifact, forces a re-probe) and none of its
+/// persisted records contain redacted secret placeholders. Class and resource directories are not
+/// checked: they are legitimately absent before compilation or after `clean`, and re-probing would
+/// print the same paths.
 fn cached_gradle_probes_valid(data: &[GradleTaskProbeMetadata]) -> bool {
     !data.is_empty()
         && data.iter().all(|d| {
-            !d.classpath.is_empty()
+            !probe_contains_redacted_values(d)
+                && !d.classpath.is_empty()
                 && d.classpath
                     .iter()
                     .all(|p| !crate::classpath_audit::is_classpath_archive_path(p) || p.is_file())
@@ -7336,26 +7405,42 @@ pub(crate) fn scrub_gradle_task_probes_for_cache(
     data: &[GradleTaskProbeMetadata],
     scrubber: &crate::bazel_wrap::SecretScrubber,
 ) -> Vec<GradleTaskProbeMetadata> {
-    let scrub_map = |entries: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-        entries
+    let scrub_map = |entries: &BTreeMap<String, String>| -> (BTreeMap<String, String>, bool) {
+        let mut any_redacted = false;
+        let map = entries
             .iter()
             .map(|(k, v)| {
                 let scrubbed = if crate::bazel_wrap::is_sensitive_name(k) {
+                    any_redacted = true;
                     crate::bazel_wrap::REDACTED.to_string()
                 } else {
-                    scrubber.scrub(v)
+                    let s = scrubber.scrub(v);
+                    if s != *v || contains_redacted_marker(&s) {
+                        any_redacted = true;
+                    }
+                    s
                 };
                 (k.clone(), scrubbed)
             })
-            .collect()
+            .collect();
+        (map, any_redacted)
     };
 
     data.iter()
         .map(|probe| {
             let mut scrubbed = probe.clone();
             scrubbed.jvm_args = scrubber.scrub_argv(&probe.jvm_args);
-            scrubbed.system_properties = scrub_map(&probe.system_properties);
-            scrubbed.environment = scrub_map(&probe.environment);
+            let (sys_props, sys_redacted) = scrub_map(&probe.system_properties);
+            let (env_map, env_redacted) = scrub_map(&probe.environment);
+            let args_redacted = scrubbed.jvm_args != probe.jvm_args
+                || scrubbed
+                    .jvm_args
+                    .iter()
+                    .any(|s| contains_redacted_marker(s));
+            scrubbed.system_properties = sys_props;
+            scrubbed.environment = env_map;
+            scrubbed.has_redacted_values =
+                probe.has_redacted_values || args_redacted || sys_redacted || env_redacted;
             scrubbed
         })
         .collect()
@@ -11349,6 +11434,7 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
             project_dir: Some(PathBuf::from("/proj")),
             dependency_dirs: Vec::new(),
             dependency_dir_targets: Vec::new(),
+            has_redacted_values: false,
         }];
 
         let scrubbed = scrub_gradle_task_probes_for_cache(&input, &scrubber);
@@ -11908,5 +11994,194 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         }]));
         probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_stat_03_hash_output_distinguishes_symlinks_empty_dirs_and_exec_bits() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let proj = root.path().canonicalize().unwrap();
+
+        // 1. Directory hashing must distinguish symlink `out/item -> target` from regular file
+        //    `out/item` containing literal bytes "target".
+        let dir_link = proj.join("out_link");
+        let dir_file = proj.join("out_file");
+        fs::create_dir_all(&dir_link).unwrap();
+        fs::create_dir_all(&dir_file).unwrap();
+        symlink("target", dir_link.join("item")).unwrap();
+        fs::write(dir_file.join("item"), b"target").unwrap();
+
+        let h_link = hash_output_files(&proj, &[String::from("out_link")]).unwrap();
+        let h_file = hash_output_files(&proj, &[String::from("out_file")]).unwrap();
+        assert_ne!(
+            h_link["out_link"], h_file["out_file"],
+            "symlink target and file content with identical bytes must not collide"
+        );
+
+        // Two symlinks with different raw targets also differ even when dangling.
+        let dir_link2 = proj.join("out_link2");
+        fs::create_dir_all(&dir_link2).unwrap();
+        symlink("other_target", dir_link2.join("item")).unwrap();
+        let h_link2 = hash_output_files(&proj, &[String::from("out_link2")]).unwrap();
+        assert_ne!(h_link["out_link"], h_link2["out_link2"]);
+
+        // 2. Nested empty directories must affect directory tree hashes.
+        let dir_empty_a = proj.join("empty_a");
+        let dir_empty_b = proj.join("empty_b");
+        let dir_no_empty = proj.join("no_empty");
+        fs::create_dir_all(dir_empty_a.join("sub_a")).unwrap();
+        fs::create_dir_all(dir_empty_b.join("sub_b")).unwrap();
+        fs::create_dir_all(&dir_no_empty).unwrap();
+        fs::write(dir_empty_a.join("keep.txt"), b"same").unwrap();
+        fs::write(dir_empty_b.join("keep.txt"), b"same").unwrap();
+        fs::write(dir_no_empty.join("keep.txt"), b"same").unwrap();
+
+        let h_empty_a = hash_output_dir_tree(&dir_empty_a).unwrap();
+        let h_empty_b = hash_output_dir_tree(&dir_empty_b).unwrap();
+        let h_no_empty = hash_output_dir_tree(&dir_no_empty).unwrap();
+        assert_ne!(h_empty_a, h_no_empty, "nested empty dir must affect tree hash");
+        assert_ne!(h_empty_a, h_empty_b, "nested empty dir name must affect tree hash");
+
+        // 3. Executable bit changes must alter both directory tree hashes and top-level file hashes.
+        let file_mode = proj.join("script_dir/run.sh");
+        fs::create_dir_all(file_mode.parent().unwrap()).unwrap();
+        fs::write(&file_mode, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&file_mode, fs::Permissions::from_mode(0o644)).unwrap();
+        let tree_644 = hash_output_dir_tree(&proj.join("script_dir")).unwrap();
+        let top_644 = hash_output_files(&proj, &[String::from("script_dir/run.sh")]).unwrap();
+        assert!(
+            !top_644["script_dir/run.sh"].contains(":exec="),
+            "non-executable file keeps standard sha256:<hex> format: {}",
+            top_644["script_dir/run.sh"]
+        );
+
+        fs::set_permissions(&file_mode, fs::Permissions::from_mode(0o755)).unwrap();
+        let tree_755 = hash_output_dir_tree(&proj.join("script_dir")).unwrap();
+        let top_755 = hash_output_files(&proj, &[String::from("script_dir/run.sh")]).unwrap();
+        assert_ne!(tree_644, tree_755, "exec bit change must alter tree hash");
+        assert_ne!(
+            top_644["script_dir/run.sh"], top_755["script_dir/run.sh"],
+            "exec bit change must alter top-level file hash"
+        );
+        assert!(top_755["script_dir/run.sh"].ends_with(":exec=111"));
+
+        // 4. Top-level symlink output differs from top-level regular file with the target string.
+        fs::write(proj.join("real_target.txt"), b"real_target.txt").unwrap();
+        symlink("real_target.txt", proj.join("top_link")).unwrap();
+        let top_outputs = hash_output_files(
+            &proj,
+            &[String::from("top_link"), String::from("real_target.txt")],
+        )
+        .unwrap();
+        assert!(top_outputs["top_link"].starts_with("sha256-symlink:"));
+        assert_ne!(top_outputs["top_link"], top_outputs["real_target.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_stat_13_probe_cache_does_not_serve_redacted_placeholders_as_live_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let jar = root.join("libs/dep.jar");
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, "jar").unwrap();
+
+        let count_file = root.join("probe-count");
+        let wrapper = root.join("gradlew");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 echo x >> \"{}\"\n\
+                 echo 'REWIND_TEST_TASK_PATH=:test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[\"-Xmx256m\",\"-Ddb.password=live_pw\"]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{\"db.password\":\"live_pw\",\"file.encoding\":\"UTF-8\"}}'\n\
+                 echo 'REWIND_TEST_ENV_JSON={{\"API_TOKEN\":\"live_tok\",\"MODE\":\"test\"}}'\n\
+                 echo 'REWIND_TEST_CLASSPATH={}'\n",
+                count_file.display(),
+                jar.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+
+        // Call 1 returns live values and writes redacted record on disk with `has_redacted_values = true`.
+        let live1 = probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(live1[0].system_properties["db.password"], "live_pw");
+        assert_eq!(live1[0].environment["API_TOKEN"], "live_tok");
+        assert_eq!(live1[0].jvm_args[1], "-Ddb.password=live_pw");
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Disk cache must still keep secrets redacted.
+        let cache_dir = root.join(".rewind-rt/cache/classpath");
+        let cache_files: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect();
+        assert_eq!(cache_files.len(), 1);
+        let disk_json = fs::read_to_string(&cache_files[0]).unwrap();
+        assert!(!disk_json.contains("live_pw"), "{disk_json}");
+        assert!(!disk_json.contains("live_tok"), "{disk_json}");
+        assert!(disk_json.contains(crate::bazel_wrap::REDACTED), "{disk_json}");
+
+        // Call 2 with caching enabled MUST NOT serve `[REDACTED]` placeholders as live metadata;
+        // it must re-probe and return live values.
+        let live2 = probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+        assert_eq!(live2[0].system_properties["db.password"], "live_pw");
+        assert_eq!(live2[0].environment["API_TOKEN"], "live_tok");
+        assert_eq!(live2[0].jvm_args[1], "-Ddb.password=live_pw");
+
+        // Legacy persisted records without `hasRedactedValues` but containing `[REDACTED]` must
+        // also fail `cached_gradle_probes_valid`.
+        assert!(!cached_gradle_probes_valid(&[GradleTaskProbeMetadata {
+            classpath: vec![jar.clone()],
+            jvm_args: vec!["-Dcustom=[REDACTED:SECRET]".to_string()],
+            has_redacted_values: false,
+            ..Default::default()
+        }]));
+
+        // Non-redacted probes continue to hit cache normally.
+        let safe_dir = tempfile::tempdir().unwrap();
+        let safe_root = safe_dir.path().canonicalize().unwrap();
+        let safe_jar = safe_root.join("libs/dep.jar");
+        fs::create_dir_all(safe_jar.parent().unwrap()).unwrap();
+        fs::write(&safe_jar, "jar").unwrap();
+        let safe_count = safe_root.join("probe-count");
+        let safe_wrapper = safe_root.join("gradlew");
+        fs::write(
+            &safe_wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 echo x >> \"{}\"\n\
+                 echo 'REWIND_TEST_TASK_PATH=:test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[\"-Xmx256m\"]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{\"file.encoding\":\"UTF-8\"}}'\n\
+                 echo 'REWIND_TEST_ENV_JSON={{\"MODE\":\"test\"}}'\n\
+                 echo 'REWIND_TEST_CLASSPATH={}'\n",
+                safe_count.display(),
+                safe_jar.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&safe_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let safe1 = probe_gradle_tasks_with(&safe_root, &task, &props, &env).unwrap();
+        let safe2 = probe_gradle_tasks_with(&safe_root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&safe_count).unwrap().lines().count(), 1);
+        assert_eq!(safe1.len(), 1);
+        assert_eq!(safe2.len(), 1);
+        assert_eq!(safe1[0].jvm_args, safe2[0].jvm_args);
+        assert_eq!(safe1[0].system_properties, safe2[0].system_properties);
+        assert_eq!(safe1[0].environment, safe2[0].environment);
+        assert_eq!(safe1[0].classpath, safe2[0].classpath);
     }
 }

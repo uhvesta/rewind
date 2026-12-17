@@ -631,6 +631,80 @@ fn parse_assertion_actual(message: &str) -> Option<String> {
     None
 }
 
+fn is_hidden_class_suffix(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if let Some(hex) = seg.strip_prefix("0x").or_else(|| seg.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        seg.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_valid_module_qualifier(seg: &str) -> bool {
+    if seg.is_empty() || seg.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(at_idx) = seg.find('@') {
+        let name = &seg[..at_idx];
+        let version = &seg[at_idx + 1..];
+        !name.is_empty() && !version.is_empty() && !version.contains('@')
+    } else {
+        true
+    }
+}
+
+fn strip_stack_frame_loader_module_prefix(qual_before_dot: &str) -> Option<String> {
+    if qual_before_dot.is_empty() || qual_before_dot.starts_with('/') {
+        return None;
+    }
+    let (base_and_prefix, hidden_suffix) = if let Some(last_slash) = qual_before_dot.rfind('/') {
+        let tail = &qual_before_dot[last_slash + 1..];
+        let head = &qual_before_dot[..last_slash];
+        if !head.is_empty() && !head.ends_with('/') && is_hidden_class_suffix(tail) {
+            (head, Some(tail))
+        } else {
+            (qual_before_dot, None)
+        }
+    } else {
+        (qual_before_dot, None)
+    };
+
+    let parts: Vec<&str> = base_and_prefix.split('/').collect();
+    let class_base = match parts.as_slice() {
+        [class_base] => *class_base,
+        [module_part, class_base] => {
+            if !is_valid_module_qualifier(module_part) {
+                return None;
+            }
+            *class_base
+        }
+        [prefix @ .., module_part, class_base] if !prefix.is_empty() => {
+            if prefix.iter().any(|p| p.is_empty()) {
+                return None;
+            }
+            if !module_part.is_empty() && !is_valid_module_qualifier(module_part) {
+                return None;
+            }
+            *class_base
+        }
+        _ => return None,
+    };
+
+    if class_base.is_empty()
+        || class_base.contains('@')
+        || class_base.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    Some(match hidden_suffix {
+        Some(suf) => format!("{class_base}/{suf}"),
+        None => class_base.to_string(),
+    })
+}
+
 fn parse_stack_frame_line(line: &str) -> Option<ParsedStackFrame> {
     let trimmed = line.trim();
     let after_at = trimmed.strip_prefix("at ")?;
@@ -640,21 +714,15 @@ fn parse_stack_frame_line(line: &str) -> Option<ParsedStackFrame> {
         return None;
     }
 
-    let mut qual = after_at[..paren_open].trim();
-    // Strip Java 9+ module prefix such as "java.base/" or "app//"
-    if let Some(slash_idx) = qual.find('/') {
-        let after_slash = qual[slash_idx + 1..].trim_start_matches('/');
-        if after_slash.contains('.') {
-            qual = after_slash;
-        }
-    }
-
+    let qual = after_at[..paren_open].trim();
     let dot_idx = qual.rfind('.')?;
-    let class_name = qual[..dot_idx].trim().to_string();
+    let raw_before_dot = qual[..dot_idx].trim();
     let method_name = qual[dot_idx + 1..].trim().to_string();
-    if class_name.is_empty() || method_name.is_empty() {
+    if method_name.is_empty() || method_name.contains('/') || method_name.contains('@') {
         return None;
     }
+    // Parse full Java 9+ StackTraceElement grammar: [loader/][module[@version]/]class.method
+    let class_name = strip_stack_frame_loader_module_prefix(raw_before_dot)?;
 
     let internal_class_name = class_name.replace('.', "/");
     let is_lambda = method_name.starts_with("lambda$") || class_name.contains("$$Lambda");
@@ -2154,6 +2222,15 @@ fn find_class_for_frame<'a>(
     if let Some(idx) = internal_class_name.find("$$Lambda") {
         let outer = &internal_class_name[..idx];
         return class_map.get(outer).copied();
+    }
+    if let Some(idx) = internal_class_name.rfind('/') {
+        let tail = &internal_class_name[idx + 1..];
+        if is_hidden_class_suffix(tail) {
+            let base = &internal_class_name[..idx];
+            if let Some(&cv) = class_map.get(base) {
+                return Some(cv);
+            }
+        }
     }
     None
 }
@@ -4855,5 +4932,109 @@ Caused by: java.lang.RuntimeException: second cause
         assert!(!res.target_bci_set.breakpoints.iter().any(|bp| {
             bp.role == BreakpointRole::ConflictWrite && bp.method_name == "writeB"
         }));
+    }
+
+    #[test]
+    fn ag_stat_14_parses_loader_module_version_and_hidden_lambda_stack_frames() {
+        for line in [
+            "at plugin-loader/com.example.module@1.0/com.example.Work.run(Work.java:42)",
+            "at plugin-loader/com.example.module/com.example.Work.run(Work.java:42)",
+            "at app//com.example.Work.run(Work.java:42)",
+            "at com.example.module@1.0/com.example.Work.run(Work.java:42)",
+            "at java.base/com.example.Work.run(Work.java:42)",
+            "at plugin/subloader/com.example.module@1.0/com.example.Work.run(Work.java:42)",
+            "at My Loader/com.example.module@1.0/com.example.Work.run(Work.java:42)",
+        ] {
+            let parsed = parse_stack_frame_line(line)
+                .unwrap_or_else(|| panic!("expected frame to parse: {line}"));
+            assert_eq!(parsed.class_name, "com.example.Work", "{line}");
+            assert_eq!(parsed.internal_class_name, "com/example/Work", "{line}");
+            assert_eq!(parsed.method_name, "run", "{line}");
+            assert_eq!(parsed.source_file.as_deref(), Some("Work.java"), "{line}");
+            assert_eq!(parsed.line_number, Some(42), "{line}");
+            assert!(!parsed.is_lambda, "{line}");
+        }
+
+        let default_pkg = parse_stack_frame_line(
+            "at plugin-loader/com.example.module@1.0/DefaultPkgWork.run(DefaultPkgWork.java:5)",
+        )
+        .unwrap();
+        assert_eq!(default_pkg.class_name, "DefaultPkgWork");
+        assert_eq!(default_pkg.internal_class_name, "DefaultPkgWork");
+        assert_eq!(default_pkg.method_name, "run");
+
+        for lambda_line in [
+            "at com.example.Work$$Lambda$42/0x0000000800c01000.run(Unknown Source)",
+            "at plugin-loader/com.example.module@1.0/com.example.Work$$Lambda$42/0x0000000800c01000.run(Unknown Source)",
+        ] {
+            let f = parse_stack_frame_line(lambda_line).unwrap();
+            assert_eq!(f.class_name, "com.example.Work$$Lambda$42/0x0000000800c01000");
+            assert_eq!(
+                f.internal_class_name,
+                "com/example/Work$$Lambda$42/0x0000000800c01000"
+            );
+            assert_eq!(f.method_name, "run");
+            assert!(f.is_lambda);
+        }
+
+        let hidden_plain = parse_stack_frame_line(
+            "at plugin-loader/com.example.module@1.0/com.example.Work/0x00007f8a1234.run(Unknown Source)",
+        )
+        .unwrap();
+        assert_eq!(hidden_plain.class_name, "com.example.Work/0x00007f8a1234");
+        assert_eq!(hidden_plain.internal_class_name, "com/example/Work/0x00007f8a1234");
+
+        for bad in [
+            "at /com.example.Work.run(Work.java:1)",
+            "at app///com.example.Work.run(Work.java:1)",
+            "at @1.0/com.example.Work.run(Work.java:1)",
+            "at plugin-loader/com.example.module@1.0/(Work.java:1)",
+        ] {
+            assert!(
+                parse_stack_frame_line(bad).is_none(),
+                "malformed frame must be rejected: {bad}"
+            );
+        }
+
+        // End-to-end `slice_crash_trace` resolves loader/module@version frames and hidden classes.
+        let mut b = MiniClassBuilder::new("com/example/Work", "java/lang/Object");
+        b.add_field(0x0002, "state", "Ljava/lang/String;");
+        let f_state = b.fieldref("com/example/Work", "state", "Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+
+        let mut run_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        run_code.extend_from_slice(&u16_be(f_state));
+        run_code.push(OP_INVOKEVIRTUAL);
+        run_code.extend_from_slice(&u16_be(m_len));
+        run_code.push(OP_IRETURN);
+        b.add_method(0x0001, "run", "()I", 2, 1, run_code, vec![(0, 42)]);
+
+        let mut clear_code = vec![OP_ALOAD_0, OP_ACONST_NULL, OP_PUTFIELD];
+        clear_code.extend_from_slice(&u16_be(f_state));
+        clear_code.push(OP_RETURN);
+        b.add_method(0x0001, "clear", "()V", 2, 1, clear_code, vec![(0, 60)]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.state" is null
+	at plugin-loader/com.example.module@1.0/com.example.Work.run(Work.java:42)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert_eq!(res.resolved_frames.len(), 1);
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/Work.state:Ljava/lang/String;"));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite && bp.method_name == "clear"
+        }));
+
+        // Hidden non-lambda class frame also resolves via `find_class_for_frame`.
+        let mut class_map = HashMap::new();
+        let bytes2 = bytes;
+        let cv2 = parse_class(&bytes2).unwrap();
+        class_map.insert("com/example/Work", &cv2);
+        assert!(find_class_for_frame(&class_map, &hidden_plain.internal_class_name).is_some());
     }
 }

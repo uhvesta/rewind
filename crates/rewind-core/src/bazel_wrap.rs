@@ -1446,40 +1446,127 @@ pub fn run_bazel_wrap_with_opts(
 
 /// Bytes of each child stream kept (as a tail) for excerpts; output is never buffered whole.
 pub const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
+/// Maximum time [`run_streaming`] waits for stdout/stderr readers to reach EOF after the child
+/// leader exits and its process group is killed (protects against detached descendants that
+/// inherited the pipes outside the child's process group).
+const STREAM_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Copy `src` to `dst` chunk by chunk as it arrives (flushing each chunk, so a hung test's
-/// output is visible before it is killed) while keeping only the last `cap` bytes.
-/// Returns the tail and whether earlier bytes were dropped. Write errors on `dst` (e.g. a
-/// closed pipe) are ignored so the child never blocks on a full pipe.
-fn pump_stream<R: Read, W: std::io::Write>(mut src: R, mut dst: W, cap: usize) -> (Vec<u8>, bool) {
-    let mut tail: Vec<u8> = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 8192];
-    let mut dst_ok = true;
-    loop {
-        match src.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if dst_ok {
-                    dst_ok = dst.write_all(&chunk[..n]).and_then(|_| dst.flush()).is_ok();
-                }
-                tail.extend_from_slice(&chunk[..n]);
-                if tail.len() > cap.saturating_mul(2) {
-                    let cut = tail.len() - cap;
-                    tail.drain(..cut);
-                    truncated = true;
+struct SharedStreamState {
+    tail: Vec<u8>,
+    truncated: bool,
+    done: bool,
+}
+
+struct StreamCollector {
+    state: std::sync::Arc<(std::sync::Mutex<SharedStreamState>, std::sync::Condvar)>,
+    stop_forwarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cap: usize,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StreamCollector {
+    /// Copy `src` to `dst` chunk by chunk as it arrives (flushing each chunk, so a hung test's
+    /// output is visible before it is killed) while keeping only the last `cap` bytes.
+    /// Write errors on `dst` (e.g. a closed pipe) are ignored so the child never blocks on a full pipe.
+    fn spawn<R: Read + Send + 'static, W: std::io::Write + Send + 'static>(
+        mut src: R,
+        mut dst: W,
+        cap: usize,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let state = Arc::new((
+            Mutex::new(SharedStreamState {
+                tail: Vec::new(),
+                truncated: false,
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let stop_forwarding = Arc::new(AtomicBool::new(false));
+        let state_bg = Arc::clone(&state);
+        let stop_bg = Arc::clone(&stop_forwarding);
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            let mut dst_ok = true;
+            loop {
+                match src.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if dst_ok && !stop_bg.load(Ordering::Acquire) {
+                            dst_ok = dst.write_all(&chunk[..n]).and_then(|_| dst.flush()).is_ok();
+                        }
+                        let mut guard = state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.tail.extend_from_slice(&chunk[..n]);
+                        if guard.tail.len() > cap.saturating_mul(2) {
+                            let cut = guard.tail.len() - cap;
+                            guard.tail.drain(..cut);
+                            guard.truncated = true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            let mut guard = state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.tail.len() > cap {
+                let cut = guard.tail.len() - cap;
+                guard.tail.drain(..cut);
+                guard.truncated = true;
+            }
+            guard.done = true;
+            state_bg.1.notify_all();
+        });
+        Self {
+            state,
+            stop_forwarding,
+            cap,
+            handle: Some(handle),
         }
     }
-    if tail.len() > cap {
-        let cut = tail.len() - cap;
-        tail.drain(..cut);
-        truncated = true;
+
+    fn finish_until(mut self, deadline: Option<std::time::Instant>) -> (Vec<u8>, bool) {
+        use std::sync::atomic::Ordering;
+
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.done {
+            let Some(dl) = deadline else {
+                break;
+            };
+            let Some(rem) = dl.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (next_guard, timeout_res) = cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if timeout_res.timed_out() && !guard.done {
+                break;
+            }
+        }
+        let finished = guard.done;
+        if !finished {
+            self.stop_forwarding.store(true, Ordering::Release);
+            if guard.tail.len() > self.cap {
+                let cut = guard.tail.len() - self.cap;
+                guard.tail.drain(..cut);
+                guard.truncated = true;
+            }
+        }
+        let res = (guard.tail.clone(), guard.truncated);
+        drop(guard);
+        if finished {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+        res
     }
-    (tail, truncated)
 }
 
 /// Text of a captured tail. When earlier output was dropped, the first (partial) line is
@@ -1524,21 +1611,40 @@ where
     O: std::io::Write + Send + 'static,
     E: std::io::Write + Send + 'static,
 {
+    run_streaming_with_drain_timeout(invocation, out, err, tail_cap, STREAM_DRAIN_TIMEOUT)
+}
+
+fn run_streaming_with_drain_timeout<O, E>(
+    invocation: &BazelWrappedInvocation,
+    out: O,
+    err: E,
+    tail_cap: usize,
+    drain_timeout: std::time::Duration,
+) -> Result<BazelProcessOutput>
+where
+    O: std::io::Write + Send + 'static,
+    E: std::io::Write + Send + 'static,
+{
     use std::process::Stdio;
-    let mut child = Command::new(&invocation.program)
-        .args(&invocation.args)
+    let mut cmd = Command::new(&invocation.program);
+    cmd.args(&invocation.args)
         .envs(&invocation.env)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn()?;
     let child_out = child.stdout.take().context("child stdout pipe missing")?;
     let child_err = child.stderr.take().context("child stderr pipe missing")?;
-    let t_out = std::thread::spawn(move || pump_stream(child_out, out, tail_cap));
-    let t_err = std::thread::spawn(move || pump_stream(child_err, err, tail_cap));
-    let status = child.wait()?;
-    let (out_tail, out_trunc) = t_out.join().unwrap_or_default();
-    let (err_tail, err_trunc) = t_err.join().unwrap_or_default();
+    let mut guard = crate::runner::ChildKillGuard::from_group_leader(child);
+    let t_out = StreamCollector::spawn(child_out, out, tail_cap);
+    let t_err = StreamCollector::spawn(child_err, err, tail_cap);
+    let status = guard.wait()?;
+    drop(guard);
+    let drain_deadline = std::time::Instant::now().checked_add(drain_timeout);
+    let (out_tail, out_trunc) = t_out.finish_until(drain_deadline);
+    let (err_tail, err_trunc) = t_err.finish_until(drain_deadline);
     let (exit_code, termination_signal) = exit_code_of(status);
     Ok(BazelProcessOutput {
         exit_code,
@@ -2665,6 +2771,77 @@ mod tests {
         assert!(out.stdout.starts_with("...[truncated]\n"), "{}", &out.stdout[..40]);
         assert!(out.stdout.ends_with("partial SENTI\nLAST_LINE\n"));
         assert!(!out.stdout.contains("xxxx\nxxxx"), "first partial line is dropped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_06_run_streaming_kills_group_descendants_and_bounds_detached_drain() {
+        let start = std::time::Instant::now();
+        let out = run_streaming(
+            &sh_invocation(
+                "sleep 300 >/dev/null 2>&1 & sleep 300 & echo child_ok; echo child_err >&2; exit 0",
+            ),
+            std::io::sink(),
+            std::io::sink(),
+            OUTPUT_TAIL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "child_ok\n");
+        assert_eq!(out.stderr, "child_err\n");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "run_streaming hung on background descendant: {:?}",
+            start.elapsed()
+        );
+
+        // Also verify bounded drain when a pipe writer never closes EOF within the deadline
+        // (e.g. a descendant that escaped the process group via setsid).
+        struct BlockingTailReader {
+            sent: bool,
+            release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl std::io::Read for BlockingTailReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let msg = b"captured_before_hang\n";
+                    buf[..msg.len()].copy_from_slice(msg);
+                    return Ok(msg.len());
+                }
+                let (lock, cvar) = &*self.release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cvar.wait(done).unwrap();
+                }
+                Ok(0)
+            }
+        }
+        let release = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let collector = StreamCollector::spawn(
+            BlockingTailReader {
+                sent: false,
+                release: std::sync::Arc::clone(&release),
+            },
+            std::io::sink(),
+            64,
+        );
+        let drain_start = std::time::Instant::now();
+        let (tail, trunc) = collector.finish_until(
+            std::time::Instant::now().checked_add(std::time::Duration::from_millis(50)),
+        );
+        assert!(
+            drain_start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded drain exceeded limit: {:?}",
+            drain_start.elapsed()
+        );
+        assert_eq!(tail, b"captured_before_hang\n");
+        assert!(!trunc);
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
     }
 
     #[test]

@@ -5,6 +5,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
@@ -23,9 +28,15 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.DosFileAttributeView;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.FileAttributeView;
+import java.nio.file.attribute.FileOwnerAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.UserDefinedFileAttributeView;
 import java.nio.file.attribute.UserPrincipalLookupService;
 import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
@@ -39,6 +50,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Pure-JDK {@link FileSystemProvider} wrapper installed via
@@ -55,6 +67,8 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
     private final ConcurrentHashMap<FileSystem, TracingFileSystem> wrappedFileSystems = new ConcurrentHashMap<>();
     private static final Set<String> recordedReads = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ConcurrentHashMap<String, Boolean> recordedReadEntries = new ConcurrentHashMap<>();
+    private static final Set<String> recordedDirEnumerations = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Pattern TERMINAL_PID_SUFFIX = Pattern.compile(".*-pid[0-9]+$");
     private static final AtomicBoolean hookRegistered = new AtomicBoolean(false);
 
     public RewindTaskIoFileSystemProvider(FileSystemProvider delegate) {
@@ -165,6 +179,32 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         recordedReadEntries.merge(key, isDirectory, (a, b) -> Boolean.TRUE.equals(a) && Boolean.TRUE.equals(b));
     }
 
+    private Path resolveAccessEntryPath(Path abs, boolean followLinks) {
+        if (hasParentSegment(abs)) {
+            try {
+                return followLinks
+                    ? abs.toRealPath()
+                    : abs.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            } catch (Throwable ignored) {
+                return abs;
+            }
+        }
+        if (followLinks) {
+            try {
+                return abs.toRealPath();
+            } catch (Throwable ignored) {
+                // Target may not exist yet; fall through to resolve existing symlink ancestors.
+            }
+        } else {
+            try {
+                return abs.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            } catch (Throwable ignored) {
+                // Missing leaf; fall through to resolve existing symlink ancestors.
+            }
+        }
+        return resolveExistingAncestorPlusSuffix(abs);
+    }
+
     private void recordReadPath(Path path, boolean followLinks) {
         if (path == null) {
             return;
@@ -200,25 +240,30 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
             }
         }
         recordedReads.add(abs.normalize().toString());
-        if (followLinks) {
-            try {
-                Path real = abs.toRealPath();
-                recordedReads.add(real.toString());
-                recordAccessEntry(real, isDir);
-                return;
-            } catch (Throwable ignored) {
-                // Target may not exist yet; resolve existing symlink ancestors at access time.
-            }
-        } else {
-            try {
-                Path realNoFollow = abs.toRealPath(LinkOption.NOFOLLOW_LINKS);
-                recordAccessEntry(realNoFollow, isDir);
-                return;
-            } catch (Throwable ignored) {
-                // Missing leaf; resolve existing symlink ancestors at access time.
-            }
+        Path resolved = resolveAccessEntryPath(abs, followLinks);
+        recordedReads.add(resolved.toString());
+        recordAccessEntry(resolved, isDir);
+    }
+
+    private void recordDirEnumerationPath(Path dir) {
+        if (dir == null) {
+            return;
         }
-        recordAccessEntry(resolveExistingAncestorPlusSuffix(abs), isDir);
+        String manifest = System.getProperty(PROP_MANIFEST);
+        if (manifest == null || manifest.isEmpty()) {
+            return;
+        }
+        ensureHookRegistered();
+        Path unwrapped = unwrap(dir);
+        Path abs;
+        try {
+            abs = unwrapped.toAbsolutePath();
+        } catch (Throwable t) {
+            recordedDirEnumerations.add(unwrapped.toString());
+            return;
+        }
+        Path resolved = resolveAccessEntryPath(abs, true);
+        recordedDirEnumerations.add(resolved.toString());
     }
 
     private static final Set<String> recordedEnvReads = ConcurrentHashMap.newKeySet();
@@ -236,9 +281,14 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         return Collections.unmodifiableSet(new LinkedHashSet<String>(recordedReads));
     }
 
+    public static Set<String> snapshotRecordedDirEnumerationsForTesting() {
+        return Collections.unmodifiableSet(new LinkedHashSet<String>(recordedDirEnumerations));
+    }
+
     public static void clearRecordedStateForTesting() {
         recordedReads.clear();
         recordedReadEntries.clear();
+        recordedDirEnumerations.clear();
         recordedEnvReads.clear();
         recordedSysPropReads.clear();
     }
@@ -264,7 +314,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         File file = new File(path);
         String name = file.getName();
         if (name.endsWith(".json")) name = name.substring(0, name.length() - 5);
-        if (!name.contains("-pid")) name += "-pid" + processId();
+        if (!TERMINAL_PID_SUFFIX.matcher(name).matches()) name += "-pid" + processId();
         return new File(file.getParentFile(), name + ".json");
     }
 
@@ -312,6 +362,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         }
         appendReads(sb, "readFiles", recordedReads);
         appendReadEntries(sb, recordedReadEntries);
+        appendReads(sb, "enumeratedDirs", recordedDirEnumerations);
         appendReads(sb, "readEnv", recordedEnvReads);
         appendReads(sb, "readSysProps", recordedSysPropReads);
         sb.append("\n}\n");
@@ -528,6 +579,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
             return filter.accept(wrapPath(entry));
         });
         recordReadPath(dir);
+        recordDirEnumerationPath(dir);
         return new DirectoryStream<Path>() {
             @Override
             public Iterator<Path> iterator() {
@@ -620,13 +672,80 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         }
     }
 
+    private static boolean isAttributeViewReadMethod(String methodName) {
+        if ("readAttributes".equals(methodName)
+            || "getOwner".equals(methodName)
+            || "getAcl".equals(methodName)
+            || "list".equals(methodName)
+            || "size".equals(methodName)
+            || "read".equals(methodName)) {
+            return true;
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <V extends FileAttributeView> V wrapAttributeView(Path path, Class<V> type, V view, boolean followLinks) {
+        if (view == null || type == null || !type.isInterface()) {
+            return view;
+        }
+        LinkedHashSet<Class<?>> interfaces = new LinkedHashSet<>();
+        if (Modifier.isPublic(type.getModifiers())) {
+            interfaces.add(type);
+        }
+        Class<?>[] knownStandardViews = new Class<?>[] {
+            BasicFileAttributeView.class,
+            DosFileAttributeView.class,
+            PosixFileAttributeView.class,
+            FileOwnerAttributeView.class,
+            AclFileAttributeView.class,
+            UserDefinedFileAttributeView.class
+        };
+        for (Class<?> candidate : knownStandardViews) {
+            if (candidate.isInstance(view)) {
+                interfaces.add(candidate);
+            }
+        }
+        if (interfaces.isEmpty()) {
+            if (!Modifier.isPublic(type.getModifiers())) {
+                interfaces.add(type);
+            } else {
+                return view;
+            }
+        }
+        ClassLoader loader = Modifier.isPublic(type.getModifiers())
+            ? RewindTaskIoFileSystemProvider.class.getClassLoader()
+            : type.getClassLoader();
+        try {
+            InvocationHandler handler = new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                    try {
+                        Object result = method.invoke(view, args);
+                        if (method.getDeclaringClass() != Object.class && isAttributeViewReadMethod(method.getName())) {
+                            recordReadPath(path, followLinks);
+                        }
+                        return result;
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+            };
+            Object proxy = Proxy.newProxyInstance(loader, interfaces.toArray(new Class<?>[0]), handler);
+            return (V) proxy;
+        } catch (Throwable ignored) {
+            return view;
+        }
+    }
+
     @Override
     public <V extends FileAttributeView> V getFileAttributeView(
         Path path,
         Class<V> type,
         LinkOption... options
     ) {
-        return delegate.getFileAttributeView(unwrap(path), type, options);
+        V view = delegate.getFileAttributeView(unwrap(path), type, options);
+        return wrapAttributeView(path, type, view, !hasNoFollowLinks(options));
     }
 
     @Override

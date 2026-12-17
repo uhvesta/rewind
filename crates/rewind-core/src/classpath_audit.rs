@@ -455,15 +455,14 @@ fn is_manifest_path(raw_name: &str) -> bool {
     raw_name.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
-/// Splits a JAR manifest into physical lines on `\r\n`, `\n`, and standalone `\r`.
-fn split_manifest_lines(text: &str) -> Vec<&str> {
+/// Splits raw JAR manifest bytes into physical lines on `\r\n`, `\n`, and standalone `\r`.
+fn split_manifest_byte_lines(bytes: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
-    let bytes = text.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\r' {
-            lines.push(&text[start..i]);
+            lines.push(&bytes[start..i]);
             if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                 i += 2;
             } else {
@@ -471,7 +470,7 @@ fn split_manifest_lines(text: &str) -> Vec<&str> {
             }
             start = i;
         } else if bytes[i] == b'\n' {
-            lines.push(&text[start..i]);
+            lines.push(&bytes[start..i]);
             i += 1;
             start = i;
         } else {
@@ -479,41 +478,52 @@ fn split_manifest_lines(text: &str) -> Vec<&str> {
         }
     }
     if start < bytes.len() {
-        lines.push(&text[start..]);
+        lines.push(&bytes[start..]);
     }
     lines
 }
 
 /// Checks whether a JAR `META-INF/MANIFEST.MF` main section declares `Multi-Release: true`
-/// per JEP 238, handling CRLF/LF/CR line endings and RFC-style continuation lines.
-fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    let mut logical_lines: Vec<String> = Vec::new();
-    for raw_line in split_manifest_lines(&text) {
+/// per JEP 238 and OpenJDK `Attributes.read` + `Boolean.parseBoolean` semantics:
+/// handles CRLF/LF/CR line endings and byte-level RFC continuation lines, requires the exact
+/// `": "` header separator without trimming trailing/extra whitespace from the value, and uses
+/// last-occurrence-wins semantics within the main attributes section.
+pub(crate) fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
+    let mut logical_lines: Vec<Vec<u8>> = Vec::new();
+    for raw_line in split_manifest_byte_lines(bytes) {
         if raw_line.is_empty() {
             if !logical_lines.is_empty() {
                 break;
             }
             continue;
         }
-        if let Some(cont) = raw_line.strip_prefix(' ') {
+        if let Some(cont) = raw_line.strip_prefix(b" ") {
             if let Some(last) = logical_lines.last_mut() {
-                last.push_str(cont);
+                last.extend_from_slice(cont);
             }
         } else {
-            logical_lines.push(raw_line.to_string());
+            logical_lines.push(raw_line.to_vec());
         }
     }
+    let mut is_mr = false;
     for line in logical_lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("Multi-Release")
-                && value.trim().eq_ignore_ascii_case("true")
-            {
-                return true;
-            }
+        let Some(colon_pos) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let Some(val_bytes) = line[colon_pos + 1..].strip_prefix(b" ") else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&line[..colon_pos]) else {
+            continue;
+        };
+        let Ok(value) = std::str::from_utf8(val_bytes) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("Multi-Release") {
+            is_mr = value.eq_ignore_ascii_case("true");
         }
     }
-    false
+    is_mr
 }
 
 /// Parse a canonical JEP 238 `META-INF/versions/<N>/<logical_path>` entry into
@@ -7413,5 +7423,96 @@ mod tests {
         assert_eq!(without_rt.resolutions[2].winner_has_member, Some(false));
         assert_eq!(without_rt.resolutions[3].winner_has_member, Some(true));
         assert_eq!(without_rt.resolutions[4].winner_has_member, Some(true));
+    }
+
+    #[test]
+    fn ag_stat_10_multi_release_header_matches_jvm_whitespace_and_duplicate_semantics() {
+        assert!(manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n"
+        ));
+        assert!(manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: TRUE\r\n"
+        ));
+        assert!(manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: True\r\n"
+        ));
+        assert!(manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release:\r\n  true\r\n"
+        ));
+        assert!(manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: tru\r\n e\r\n"
+        ));
+        assert!(manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: false\r\nMulti-Release: true\r\n"
+        ));
+
+        // OpenJDK `Attributes.read` + `Boolean.parseBoolean` rejects trailing/extra spaces,
+        // missing `": "` separator, and last-occurrence override to false or `"true "`.
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: true \r\n"
+        ));
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release:  true\r\n"
+        ));
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release:true\r\n"
+        ));
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release:\ttrue\r\n"
+        ));
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: true\r\nMulti-Release: false\r\n"
+        ));
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release: true\r\nMulti-Release: true \r\n"
+        ));
+        assert!(!manifest_declares_multi_release(
+            b"Manifest-Version: 1.0\r\nMulti-Release:\r\n true\r\n"
+        ));
+
+        // End-to-end JAR audit confirms `Multi-Release: true ` does NOT resolve versioned entries.
+        let dir = tempdir().unwrap();
+        let foo_base = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "baseMethod",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let foo_v17 = build_minimal_class(
+            "com/acme/Foo",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "v17Method",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        let trailing_space_jar = dir.path().join("mr-trailing-space.jar");
+        fs::write(
+            &trailing_space_jar,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMulti-Release: true \r\n"),
+                ("com/acme/Foo.class", &foo_base),
+                ("META-INF/versions/17/com/acme/Foo.class", &foo_v17),
+            ]),
+        )
+        .unwrap();
+        let rep = audit_classpath_with_release(
+            &[trailing_space_jar],
+            &["com.acme.Foo#v17Method()V".to_string()],
+            false,
+            Some(21),
+        )
+        .unwrap();
+        assert_eq!(rep.resolutions[0].winner_has_member, Some(false));
     }
 }

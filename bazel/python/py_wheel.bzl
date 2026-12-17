@@ -1,5 +1,23 @@
 """Deterministic pure-Python wheel Starlark rule."""
 
+def _normalize_arcname(raw_path):
+    cleaned = raw_path.replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or cleaned.endswith("/"):
+        fail("Invalid wheel archive path '{}' (must be a relative file path)".format(raw_path))
+    parts = []
+    for seg in cleaned.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if not parts:
+                fail("Invalid wheel archive path '{}' (escapes wheel root)".format(raw_path))
+            parts.pop()
+        else:
+            parts.append(seg)
+    if not parts:
+        fail("Invalid wheel archive path '{}'".format(raw_path))
+    return "/".join(parts)
+
 def _rewind_py_wheel_impl(ctx):
     out = ctx.outputs.out
     args = ctx.actions.args()
@@ -21,14 +39,42 @@ def _rewind_py_wheel_impl(ctx):
     if prefix and not prefix.endswith("/"):
         prefix = prefix + "/"
 
+    dist_info = "{}-{}.dist-info".format(ctx.attr.distribution, ctx.attr.version)
+    reserved_dist_info = {
+        dist_info + "/METADATA": True,
+        dist_info + "/WHEEL": True,
+        dist_info + "/RECORD": True,
+    }
+    if ctx.attr.entry_points:
+        reserved_dist_info[dist_info + "/entry_points.txt"] = True
+
     inputs = []
+    seen_arcnames = {}
     for f in ctx.files.srcs:
         inputs.append(f)
         rel = f.short_path
         if prefix and rel.startswith(prefix):
             rel = rel[len(prefix):]
+        norm_rel = _normalize_arcname(rel)
+        if norm_rel in reserved_dist_info:
+            fail(
+                "Duplicate wheel archive path '{}': collides between '{}' and generated wheel metadata '{}'".format(
+                    norm_rel,
+                    f.short_path,
+                    norm_rel,
+                ),
+            )
+        if norm_rel in seen_arcnames:
+            fail(
+                "Duplicate wheel archive path '{}': provided by '{}' and '{}'".format(
+                    norm_rel,
+                    seen_arcnames[norm_rel],
+                    f.short_path,
+                ),
+            )
+        seen_arcnames[norm_rel] = f.short_path
         args.add("--file")
-        args.add(rel)
+        args.add(norm_rel)
         args.add(f.path)
 
     ctx.actions.run(

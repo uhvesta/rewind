@@ -1066,8 +1066,11 @@ def test_m_py_09_socket_close_respects_io_refs_with_makefile(
             f_rec.close()
             assert cli_rec.fileno() == -1
             recorded = wire_rec.recorded_frames
-            assert len(recorded) == 2
-            assert recorded[0].conn_id == recorded[1].conn_id
+            data_frames = [f for f in recorded if f.outcome == "data"]
+            assert len(data_frames) == 2
+            assert [f.payload_bytes for f in data_frames] == [b"REC_PART1", b"_PART2"]
+            assert [f.outcome for f in recorded] == ["data", "data", "eof"]
+            assert {f.conn_id for f in recorded} == {recorded[0].conn_id}
     finally:
         for s in (srv_rec, cli_rec):
             try:

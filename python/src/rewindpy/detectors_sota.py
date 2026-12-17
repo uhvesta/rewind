@@ -60,6 +60,7 @@ class _FallbackWireFrame:
     seq: int
     payload_bytes: bytes
     peek: bool = False
+    outcome: str = "data"
 
 
 # ---------------------------------------------------------------------------
@@ -313,16 +314,40 @@ class _ShufflingCursorProxy:
         self._last_sql: str | None = last_sql
         self._buffered_rows: list[Any] | None = None
         self._buf_idx: int = 0
+        self._closed: bool = False
 
     def _reset_buffer(self, sql: str | None = None) -> None:
         self._last_sql = sql
         self._buffered_rows = None
         self._buf_idx = 0
 
+    def _raise_closed_cursor_error(self) -> None:
+        sqlite_mod = getattr(_orig, "_sqlite3", None)
+        prog_err = getattr(sqlite_mod, "ProgrammingError", None) if sqlite_mod is not None else None
+        if prog_err is not None:
+            raise prog_err("Cannot operate on a closed cursor.")
+        raise RuntimeError("Cannot operate on a closed cursor.")
+
+    def _check_open(self) -> None:
+        if self._closed:
+            try:
+                self._cursor.fetchone()
+            except BaseException:
+                raise
+            self._raise_closed_cursor_error()
+        if self._buffered_rows is not None:
+            # Underlying cursor is already exhausted after fetchall(); calling fetchone()
+            # lets sqlite3 verify both cursor and connection open state without consuming rows.
+            self._cursor.fetchone()
+        elif _is_sqlite3_cursor(self._cursor):
+            # iter(cursor) verifies open cursor and open connection without consuming rows.
+            iter(self._cursor)
+
     def _should_shuffle(self) -> bool:
         return self._last_sql is not None and sql_select_lacks_top_level_order_by(self._last_sql)
 
     def _ensure_buffered(self) -> list[Any]:
+        self._check_open()
         if self._buffered_rows is None:
             raw_rows = list(self._cursor.fetchall())
             if self._last_sql is not None:
@@ -331,6 +356,11 @@ class _ShufflingCursorProxy:
                 self._buffered_rows = raw_rows
             self._buf_idx = 0
         return self._buffered_rows
+
+    def close(self) -> Any:
+        self._closed = True
+        self._reset_buffer(None)
+        return self._cursor.close()
 
     def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
         self._reset_buffer(sql if isinstance(sql, str) else None)
@@ -370,6 +400,7 @@ class _ShufflingCursorProxy:
         self._cursor.row_factory = value
 
     def fetchone(self) -> Any:
+        self._check_open()
         if not self._should_shuffle():
             return self._cursor.fetchone()
         rows = self._ensure_buffered()
@@ -380,6 +411,7 @@ class _ShufflingCursorProxy:
         return row
 
     def fetchmany(self, size: int | None = None) -> list[Any]:
+        self._check_open()
         if not self._should_shuffle():
             if size is None:
                 return self._cursor.fetchmany()
@@ -413,6 +445,7 @@ class _ShufflingCursorProxy:
         return chunk
 
     def fetchall(self) -> list[Any]:
+        self._check_open()
         if not self._should_shuffle():
             return self._cursor.fetchall()
         rows = self._ensure_buffered()
@@ -421,11 +454,13 @@ class _ShufflingCursorProxy:
         return list(remaining)
 
     def __iter__(self) -> Iterator[Any]:
+        self._check_open()
         if not self._should_shuffle():
             return iter(self._cursor)
         return self
 
     def __next__(self) -> Any:
+        self._check_open()
         if not self._should_shuffle():
             return next(self._cursor)
         row = self.fetchone()
@@ -441,8 +476,8 @@ class _ShufflingConnectionProxy:
     """Transparent sqlite3.Connection proxy wrapping cursors with SqlRowShuffler."""
 
     def __init__(self, conn: Any, shuffler: SqlRowShuffler) -> None:
-        self._conn = conn
-        self._shuffler = shuffler
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_shuffler", shuffler)
 
     def cursor(self, *args: Any, **kwargs: Any) -> Any:
         return self._shuffler.wrap_cursor(self._conn.cursor(*args, **kwargs))
@@ -491,6 +526,14 @@ class _ShufflingConnectionProxy:
     def isolation_level(self, value: Any) -> None:
         self._conn.isolation_level = value
 
+    @property
+    def autocommit(self) -> Any:
+        return self._conn.autocommit
+
+    @autocommit.setter
+    def autocommit(self, value: Any) -> None:
+        self._conn.autocommit = value
+
     def backup(self, target: Any, *args: Any, **kwargs: Any) -> Any:
         raw_target = target._conn if isinstance(target, _ShufflingConnectionProxy) else target
         return self._conn.backup(raw_target, *args, **kwargs)
@@ -504,6 +547,18 @@ class _ShufflingConnectionProxy:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._conn, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("_conn", "_shuffler"):
+            object.__setattr__(self, name, value)
+            return
+        setattr(self._conn, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in ("_conn", "_shuffler"):
+            object.__delattr__(self, name)
+            return
+        delattr(self._conn, name)
 
 
 class SqlRowShuffler:
@@ -1875,6 +1930,44 @@ def _is_peek_frame(frame: Any) -> bool:
     return False
 
 
+_VALID_WIRE_OUTCOMES = frozenset(("data", "eof", "would_block", "timeout"))
+
+
+def _normalize_wire_outcome(raw: Any) -> str:
+    if raw is None:
+        return "data"
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        mapping = {0: "data", 1: "eof", 2: "would_block", 3: "timeout"}
+        if raw in mapping:
+            return mapping[raw]
+        raise ValueError(f"invalid WireFrame outcome code: {raw!r}")
+    if isinstance(raw, str):
+        key = raw.strip().lower().replace("-", "_")
+        if key in ("wouldblock", "eagain", "ewouldblock", "blockingioerror"):
+            return "would_block"
+        if key in _VALID_WIRE_OUTCOMES:
+            return key
+    raise ValueError(f"invalid WireFrame outcome: {raw!r}")
+
+
+def _frame_outcome(frame: Any) -> str:
+    return _normalize_wire_outcome(getattr(frame, "outcome", "data"))
+
+
+def _safe_socket_fileno(sock: Any) -> int | None:
+    if isinstance(sock, int) and not isinstance(sock, bool):
+        return sock
+    fileno_fn = getattr(sock, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            fd = fileno_fn()
+            if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
+                return fd
+        except (OSError, ValueError, TypeError):
+            return None
+    return None
+
+
 def _validate_wire_byte_list(raw: Any, *, field_name: str = "payloadBytes") -> bytes:
     try:
         from .capsule_v2 import validate_wire_byte_list
@@ -1951,6 +2044,7 @@ def _normalize_wire_frame(item: Any) -> Any:
             dir_peek
             or item.get("peek", item.get("is_peek", item.get("isPeek", False)))
         )
+        outcome = _normalize_wire_outcome(item.get("outcome", "data"))
         return wire_frame_cls(
             conn_id=cid,
             protocol=proto,
@@ -1958,6 +2052,7 @@ def _normalize_wire_frame(item: Any) -> Any:
             seq=seq,
             payload_bytes=payload,
             peek=is_peek,
+            outcome=outcome,
         )
     raise TypeError(f"Unsupported wire frame entry: {type(item).__name__}")
 
@@ -2146,6 +2241,9 @@ class WireFrameNetController:
         self._deferred_outbound_mismatches: list[tuple[str, str, str]] = []
         self._replay_sent: list[tuple[int, Any, bytes]] = []
         self._closed_socks: set[int] = set()
+        self._eof_socks: set[int] = set()
+        self._fd_to_sock_key: dict[int, int] = {}
+        self._sock_key_to_fd: dict[int, int] = {}
         self._allow_unrecorded_outbound: bool = False
 
     def record(
@@ -2156,6 +2254,7 @@ class WireFrameNetController:
         payload_bytes: bytes,
         *,
         peek: bool = False,
+        outcome: str = "data",
     ) -> Any:
         """Record a WireFrame and optionally forward it to the active capsule recorder."""
         wire_frame_cls, wire_proto_cls, wire_dir_cls, get_recorder_fn = (
@@ -2170,20 +2269,32 @@ class WireFrameNetController:
         norm_dir = _normalize_wire_enum(
             "INBOUND" if dir_peek else direction, wire_dir_cls, "OUTBOUND"
         )
+        norm_outcome = _normalize_wire_outcome(outcome)
         cid = int(conn_id)
         payload = bytes(payload_bytes)
 
         with self._lock:
             seq = self._seq_by_conn.get(cid, 0)
             self._seq_by_conn[cid] = seq + 1
-            frame = wire_frame_cls(
-                conn_id=cid,
-                protocol=norm_proto,
-                direction=norm_dir,
-                seq=seq,
-                payload_bytes=payload,
-                peek=is_peek,
-            )
+            try:
+                frame = wire_frame_cls(
+                    conn_id=cid,
+                    protocol=norm_proto,
+                    direction=norm_dir,
+                    seq=seq,
+                    payload_bytes=payload,
+                    peek=is_peek,
+                    outcome=norm_outcome,
+                )
+            except TypeError:
+                frame = wire_frame_cls(
+                    conn_id=cid,
+                    protocol=norm_proto,
+                    direction=norm_dir,
+                    seq=seq,
+                    payload_bytes=payload,
+                    peek=is_peek,
+                )
             self._recorded.append(frame)
 
         if get_recorder_fn is not None:
@@ -2192,12 +2303,23 @@ class WireFrameNetController:
                 if callable(getattr(recorder, "record_wire_frame", None)):
                     try:
                         recorder.record_wire_frame(
-                            cid, norm_proto, norm_dir, payload, seq=seq, peek=is_peek
+                            cid,
+                            norm_proto,
+                            norm_dir,
+                            payload,
+                            seq=seq,
+                            peek=is_peek,
+                            outcome=norm_outcome,
                         )
                     except TypeError:
-                        recorder.record_wire_frame(
-                            cid, norm_proto, norm_dir, payload, seq=seq
-                        )
+                        try:
+                            recorder.record_wire_frame(
+                                cid, norm_proto, norm_dir, payload, seq=seq, peek=is_peek
+                            )
+                        except TypeError:
+                            recorder.record_wire_frame(
+                                cid, norm_proto, norm_dir, payload, seq=seq
+                            )
                 elif callable(getattr(recorder, "add_wire_frame", None)):
                     recorder.add_wire_frame(frame)
 
@@ -2253,6 +2375,9 @@ class WireFrameNetController:
             self._deferred_outbound_mismatches.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
+            self._eof_socks.clear()
+            self._fd_to_sock_key.clear()
+            self._sock_key_to_fd.clear()
             self._allow_unrecorded_outbound = bool(allow_unrecorded_outbound)
 
     def get_or_assign_conn_id(self, sock: Any) -> int:
@@ -2273,6 +2398,10 @@ class WireFrameNetController:
         sock_key = id(sock)
         with self._lock:
             self._conn_id_by_sock.pop(sock_key, None)
+            self._eof_socks.discard(sock_key)
+            mapped_fd = self._sock_key_to_fd.pop(sock_key, None)
+            if mapped_fd is not None and self._fd_to_sock_key.get(mapped_fd) == sock_key:
+                self._fd_to_sock_key.pop(mapped_fd, None)
 
     def _check_socket_open_locked(self, sock: Any) -> None:
         if id(sock) in self._closed_socks or _is_socket_closed(sock):
@@ -2302,6 +2431,10 @@ class WireFrameNetController:
             if protocol is not None:
                 self._virtual_proto_filters[sock_key] = target_proto_key
             self._recv_buffers.setdefault(sock_key, bytearray())
+            fd = _safe_socket_fileno(sock)
+            if fd is not None and fd >= 0:
+                self._fd_to_sock_key[fd] = sock_key
+                self._sock_key_to_fd[sock_key] = fd
             return entry
 
         ordinal = self._conn_id_by_sock.get(sock_key)
@@ -2355,6 +2488,10 @@ class WireFrameNetController:
             target_proto_key if protocol is not None else None
         )
         self._recv_buffers.setdefault(sock_key, bytearray())
+        fd = _safe_socket_fileno(sock)
+        if fd is not None and fd >= 0:
+            self._fd_to_sock_key[fd] = sock_key
+            self._sock_key_to_fd[sock_key] = fd
         return entry
 
     def replay_connect(
@@ -2622,6 +2759,157 @@ class WireFrameNetController:
                 fallback_idx = idx
         return fallback_idx, matched_any
 
+    def _resolve_virtual_sock_key_locked(self, target: Any) -> int | None:
+        if isinstance(target, int) and not isinstance(target, bool):
+            sk = self._fd_to_sock_key.get(target)
+            if sk is not None and sk in self._virtual_conns:
+                return sk
+            return None
+        sk = id(target)
+        if sk in self._virtual_conns:
+            return sk
+        fd = _safe_socket_fileno(target)
+        if fd is not None and fd >= 0:
+            sk2 = self._fd_to_sock_key.get(fd)
+            if sk2 is not None and sk2 in self._virtual_conns:
+                return sk2
+        return None
+
+    def _is_virtual_readable_locked(self, sock_key: int) -> bool:
+        if self._recv_buffers.get(sock_key):
+            return True
+        if sock_key in self._eof_socks:
+            return True
+        vc = self._virtual_conns.get(sock_key)
+        if vc is None:
+            return False
+        conn_id, _, conn_proto = vc
+        proto_filter = self._virtual_proto_filters.get(sock_key)
+        target_proto_key = proto_filter if proto_filter is not None else _protocol_key(conn_proto)
+        allow_fallback = proto_filter is None
+        matched_idx, _ = self._find_next_replay_frame_locked(
+            conn_id,
+            target_proto_key,
+            allow_proto_fallback=allow_fallback,
+            peek_only=False,
+        )
+        if matched_idx is not None:
+            return _frame_outcome(self._replay_frames[matched_idx]) in ("data", "eof")
+        matched_peek_idx, _ = self._find_next_replay_frame_locked(
+            conn_id,
+            target_proto_key,
+            allow_proto_fallback=allow_fallback,
+            peek_only=True,
+        )
+        if matched_peek_idx is not None:
+            return _frame_outcome(self._replay_frames[matched_peek_idx]) in ("data", "eof")
+        return False
+
+    def _is_virtual_writable_locked(self, sock_key: int) -> bool:
+        return sock_key in self._virtual_conns and sock_key not in self._closed_socks
+
+    def _check_select_target_open_locked(self, target: Any) -> None:
+        if isinstance(target, int) and not isinstance(target, bool):
+            if target < 0:
+                raise ValueError("file descriptor cannot be a negative integer (-1)")
+            return
+        if id(target) in self._closed_socks:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        fileno_fn = getattr(target, "fileno", None)
+        if callable(fileno_fn):
+            fd = fileno_fn()
+            if isinstance(fd, int) and fd < 0:
+                raise ValueError("file descriptor cannot be a negative integer (-1)")
+
+    def has_virtual_targets(self, *target_seqs: Any) -> bool:
+        with self._lock:
+            for seq in target_seqs:
+                for item in seq:
+                    if self._resolve_virtual_sock_key_locked(item) is not None:
+                        return True
+                    if not isinstance(item, int) and id(item) in self._closed_socks:
+                        return True
+        return False
+
+    def poll_virtual_select(
+        self, rlist: list[Any], wlist: list[Any], xlist: list[Any]
+    ) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]]:
+        """Partition select lists into virtual vs real items and compute virtual readiness."""
+        ready_vr: list[Any] = []
+        ready_vw: list[Any] = []
+        real_r: list[Any] = []
+        real_w: list[Any] = []
+        real_x: list[Any] = []
+        virt_r_ids: set[int] = set()
+        virt_w_ids: set[int] = set()
+        with self._lock:
+            for item in rlist:
+                sk = self._resolve_virtual_sock_key_locked(item)
+                if sk is not None or (not isinstance(item, int) and id(item) in self._closed_socks):
+                    self._check_select_target_open_locked(item)
+                    assert sk is not None
+                    virt_r_ids.add(id(item))
+                    if self._is_virtual_readable_locked(sk):
+                        ready_vr.append(item)
+                else:
+                    real_r.append(item)
+            for item in wlist:
+                sk = self._resolve_virtual_sock_key_locked(item)
+                if sk is not None or (not isinstance(item, int) and id(item) in self._closed_socks):
+                    self._check_select_target_open_locked(item)
+                    assert sk is not None
+                    virt_w_ids.add(id(item))
+                    if self._is_virtual_writable_locked(sk):
+                        ready_vw.append(item)
+                else:
+                    real_w.append(item)
+            for item in xlist:
+                sk = self._resolve_virtual_sock_key_locked(item)
+                if sk is not None or (not isinstance(item, int) and id(item) in self._closed_socks):
+                    self._check_select_target_open_locked(item)
+                else:
+                    real_x.append(item)
+        return ready_vr, ready_vw, real_r, real_w, real_x, [virt_r_ids, virt_w_ids]
+
+    def selector_has_virtual_keys(self, fd_map: Any) -> bool:
+        if not fd_map:
+            return False
+        with self._lock:
+            for key in fd_map.values():
+                if self._resolve_virtual_sock_key_locked(key.fileobj) is not None:
+                    return True
+                if self._resolve_virtual_sock_key_locked(key.fd) is not None:
+                    return True
+                if not isinstance(key.fileobj, int) and id(key.fileobj) in self._closed_socks:
+                    return True
+        return False
+
+    def poll_virtual_selector_keys(
+        self, keys: list[Any], *, event_read: int, event_write: int
+    ) -> tuple[list[tuple[Any, int]], list[Any]]:
+        """Compute virtual selector key readiness and return (virt_ready, real_keys)."""
+        virt_ready: list[tuple[Any, int]] = []
+        real_keys: list[Any] = []
+        with self._lock:
+            for key in keys:
+                sk = self._resolve_virtual_sock_key_locked(key.fileobj)
+                if sk is None:
+                    sk = self._resolve_virtual_sock_key_locked(key.fd)
+                if sk is not None or (not isinstance(key.fileobj, int) and id(key.fileobj) in self._closed_socks):
+                    if id(key.fileobj) in self._closed_socks or key.fd < 0:
+                        raise OSError(errno.EBADF, "Bad file descriptor")
+                    assert sk is not None
+                    ev = 0
+                    if (key.events & event_read) and self._is_virtual_readable_locked(sk):
+                        ev |= event_read
+                    if (key.events & event_write) and self._is_virtual_writable_locked(sk):
+                        ev |= event_write
+                    if ev:
+                        virt_ready.append((key, ev))
+                else:
+                    real_keys.append(key)
+        return virt_ready, real_keys
+
     def replay_recv(
         self,
         sock: Any,
@@ -2634,12 +2922,27 @@ class WireFrameNetController:
         if req_bufsize < 0:
             raise ValueError("negative buffersize in recv")
         peek = bool(flags & getattr(socket, "MSG_PEEK", 0))
+        dontwait_flag = getattr(socket, "MSG_DONTWAIT", 0)
+        has_dontwait = bool(dontwait_flag and (flags & dontwait_flag))
+        gettimeout_fn = getattr(sock, "gettimeout", None)
+        has_timeout_attr = callable(gettimeout_fn)
+        timeout_val = gettimeout_fn() if has_timeout_attr else None
+        is_nonblocking = has_dontwait or (timeout_val is not None and timeout_val == 0)
+        is_timed_blocking = (not has_dontwait) and (timeout_val is not None and timeout_val > 0)
+
+        divergence_info: tuple[str, str, str | None] | None = None
         with self._lock:
+            self._check_socket_open_locked(sock)
+            if not self._replay_loaded:
+                raise OSError(
+                    errno.ENETUNREACH,
+                    "net_replay enabled without recorded wire frames",
+                )
+            if req_bufsize == 0:
+                return b""
             conn_id, _, conn_proto = self._pin_virtual_socket_locked(
                 sock, None, protocol
             )
-            if req_bufsize == 0:
-                return b""
             sock_key = id(sock)
             buf = self._recv_buffers.setdefault(sock_key, bytearray())
             if protocol is not None:
@@ -2649,9 +2952,16 @@ class WireFrameNetController:
             else:
                 target_proto_key = _protocol_key(conn_proto)
 
+            if buf:
+                chunk = bytes(buf[:req_bufsize])
+                if not peek:
+                    del buf[:req_bufsize]
+                return chunk
+
+            if sock_key in self._eof_socks:
+                return b""
+
             if peek:
-                if buf:
-                    return bytes(buf[:req_bufsize])
                 matched_peek_idx, has_explicit_peeks = self._find_next_replay_frame_locked(
                     conn_id,
                     target_proto_key,
@@ -2659,16 +2969,44 @@ class WireFrameNetController:
                     peek_only=True,
                 )
                 if matched_peek_idx is not None:
-                    self._replay_consumed.add(matched_peek_idx)
-                    self._advance_conn_cursor_locked(conn_id)
-                    peek_bytes = bytes(
-                        getattr(self._replay_frames[matched_peek_idx], "payload_bytes", b"")
-                    )
-                    return peek_bytes[:req_bufsize]
-                if has_explicit_peeks:
+                    p_frame = self._replay_frames[matched_peek_idx]
+                    p_outcome = _frame_outcome(p_frame)
+                    if p_outcome == "would_block":
+                        if has_timeout_attr and not is_nonblocking:
+                            divergence_info = (
+                                "nonblocking recv(MSG_PEEK) for recorded would_block",
+                                f"blocking recv(MSG_PEEK) with timeout={timeout_val!r}",
+                                f"net_replay outcome mismatch on conn_id={conn_id}: recorded would_block requires nonblocking socket",
+                            )
+                        else:
+                            self._replay_consumed.add(matched_peek_idx)
+                            self._advance_conn_cursor_locked(conn_id)
+                            raise BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+                    elif p_outcome == "timeout":
+                        if has_timeout_attr and not is_timed_blocking:
+                            divergence_info = (
+                                "timed recv(MSG_PEEK) for recorded timeout",
+                                f"recv(MSG_PEEK) with timeout={timeout_val!r}",
+                                f"net_replay outcome mismatch on conn_id={conn_id}: recorded timeout requires finite timeout > 0",
+                            )
+                        else:
+                            self._replay_consumed.add(matched_peek_idx)
+                            self._advance_conn_cursor_locked(conn_id)
+                            raise TimeoutError("timed out")
+                    elif p_outcome == "eof":
+                        self._replay_consumed.add(matched_peek_idx)
+                        self._advance_conn_cursor_locked(conn_id)
+                        self._eof_socks.add(sock_key)
+                        return b""
+                    else:
+                        self._replay_consumed.add(matched_peek_idx)
+                        self._advance_conn_cursor_locked(conn_id)
+                        peek_bytes = bytes(getattr(p_frame, "payload_bytes", b""))
+                        return peek_bytes[:req_bufsize]
+                elif has_explicit_peeks:
                     return b""
 
-            if not buf:
+            if divergence_info is None:
                 matched_idx, _ = self._find_next_replay_frame_locked(
                     conn_id,
                     target_proto_key,
@@ -2676,35 +3014,139 @@ class WireFrameNetController:
                     peek_only=False,
                 )
                 if matched_idx is not None:
-                    cursor = self._conn_replay_cursors.get(conn_id, 0)
-                    for j in range(cursor, matched_idx):
-                        prior = self._replay_frames[j]
-                        if (
-                            int(getattr(prior, "conn_id", -1)) == conn_id
-                            and _is_inbound_direction(getattr(prior, "direction", None))
-                            and _is_peek_frame(prior)
-                            and (
-                                protocol is None
-                                or _protocol_key(getattr(prior, "protocol", None))
-                                == target_proto_key
+                    frame = self._replay_frames[matched_idx]
+                    outcome = _frame_outcome(frame)
+                    if outcome == "would_block":
+                        if has_timeout_attr and not is_nonblocking:
+                            divergence_info = (
+                                "nonblocking recv() for recorded would_block",
+                                f"blocking recv() with timeout={timeout_val!r}",
+                                f"net_replay outcome mismatch on conn_id={conn_id}: recorded would_block requires nonblocking socket",
                             )
-                        ):
-                            self._replay_consumed.add(j)
-                    self._replay_consumed.add(matched_idx)
-                    self._advance_conn_cursor_locked(conn_id)
-                    frame_bytes = bytes(
-                        getattr(self._replay_frames[matched_idx], "payload_bytes", b"")
-                    )
-                    if frame_bytes:
-                        buf.extend(frame_bytes)
+                        else:
+                            if not peek:
+                                cursor = self._conn_replay_cursors.get(conn_id, 0)
+                                for j in range(cursor, matched_idx):
+                                    prior = self._replay_frames[j]
+                                    if (
+                                        int(getattr(prior, "conn_id", -1)) == conn_id
+                                        and _is_inbound_direction(getattr(prior, "direction", None))
+                                        and _is_peek_frame(prior)
+                                        and (
+                                            protocol is None
+                                            or _protocol_key(getattr(prior, "protocol", None))
+                                            == target_proto_key
+                                        )
+                                    ):
+                                        self._replay_consumed.add(j)
+                                self._replay_consumed.add(matched_idx)
+                                self._advance_conn_cursor_locked(conn_id)
+                            raise BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+                    elif outcome == "timeout":
+                        if has_timeout_attr and not is_timed_blocking:
+                            divergence_info = (
+                                "timed recv() for recorded timeout",
+                                f"recv() with timeout={timeout_val!r}",
+                                f"net_replay outcome mismatch on conn_id={conn_id}: recorded timeout requires finite timeout > 0",
+                            )
+                        else:
+                            if not peek:
+                                cursor = self._conn_replay_cursors.get(conn_id, 0)
+                                for j in range(cursor, matched_idx):
+                                    prior = self._replay_frames[j]
+                                    if (
+                                        int(getattr(prior, "conn_id", -1)) == conn_id
+                                        and _is_inbound_direction(getattr(prior, "direction", None))
+                                        and _is_peek_frame(prior)
+                                        and (
+                                            protocol is None
+                                            or _protocol_key(getattr(prior, "protocol", None))
+                                            == target_proto_key
+                                        )
+                                    ):
+                                        self._replay_consumed.add(j)
+                                self._replay_consumed.add(matched_idx)
+                                self._advance_conn_cursor_locked(conn_id)
+                            raise TimeoutError("timed out")
+                    elif outcome == "eof":
+                        if not peek:
+                            cursor = self._conn_replay_cursors.get(conn_id, 0)
+                            for j in range(cursor, matched_idx):
+                                prior = self._replay_frames[j]
+                                if (
+                                    int(getattr(prior, "conn_id", -1)) == conn_id
+                                    and _is_inbound_direction(getattr(prior, "direction", None))
+                                    and _is_peek_frame(prior)
+                                    and (
+                                        protocol is None
+                                        or _protocol_key(getattr(prior, "protocol", None))
+                                        == target_proto_key
+                                    )
+                                ):
+                                    self._replay_consumed.add(j)
+                            self._replay_consumed.add(matched_idx)
+                            self._advance_conn_cursor_locked(conn_id)
+                            self._eof_socks.add(sock_key)
+                        return b""
+                    else:
+                        cursor = self._conn_replay_cursors.get(conn_id, 0)
+                        for j in range(cursor, matched_idx):
+                            prior = self._replay_frames[j]
+                            if (
+                                int(getattr(prior, "conn_id", -1)) == conn_id
+                                and _is_inbound_direction(getattr(prior, "direction", None))
+                                and _is_peek_frame(prior)
+                                and (
+                                    protocol is None
+                                    or _protocol_key(getattr(prior, "protocol", None))
+                                    == target_proto_key
+                                )
+                            ):
+                                self._replay_consumed.add(j)
+                        self._replay_consumed.add(matched_idx)
+                        self._advance_conn_cursor_locked(conn_id)
+                        frame_bytes = bytes(getattr(frame, "payload_bytes", b""))
+                        if frame_bytes:
+                            buf.extend(frame_bytes)
 
-            if not buf:
-                return b""
+            if divergence_info is None:
+                if not buf:
+                    if is_nonblocking:
+                        raise BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+                    if has_timeout_attr:
+                        conn_frames = [
+                            f
+                            for f in self._replay_frames
+                            if int(getattr(f, "conn_id", -1)) == conn_id
+                            and _is_inbound_direction(getattr(f, "direction", None))
+                        ]
+                        has_non_eof_outcome = any(
+                            _frame_outcome(f) in ("would_block", "timeout") for f in conn_frames
+                        )
+                        has_eof_outcome = any(
+                            _frame_outcome(f) == "eof" for f in conn_frames
+                        )
+                        if has_non_eof_outcome and not has_eof_outcome:
+                            divergence_info = (
+                                "recorded wire outcome (eof/data/would_block/timeout)",
+                                "<blocking recv past non-EOF wire history>",
+                                f"net_replay blocking recv on conn_id={conn_id} after non-EOF wire history ended",
+                            )
+                        else:
+                            return b""
+                    else:
+                        return b""
+                else:
+                    chunk = bytes(buf[:req_bufsize])
+                    if not peek:
+                        del buf[:req_bufsize]
+                    return chunk
 
-            chunk = bytes(buf[:req_bufsize])
-            if not peek:
-                del buf[:req_bufsize]
-            return chunk
+        assert divergence_info is not None
+        self._raise_replay_divergence(
+            divergence_info[0], divergence_info[1], msg=divergence_info[2]
+        )
+        return b""  # unreachable
 
     def replay_recv_into(
         self,
@@ -2807,6 +3249,10 @@ class WireFrameNetController:
             send_buf = self._send_buffers.pop(sock_key, None)
             self._send_frame_queues.pop(sock_key, None)
             self._conn_id_by_sock.pop(sock_key, None)
+            self._eof_socks.discard(sock_key)
+            mapped_fd = self._sock_key_to_fd.pop(sock_key, None)
+            if mapped_fd is not None and self._fd_to_sock_key.get(mapped_fd) == sock_key:
+                self._fd_to_sock_key.pop(mapped_fd, None)
             if sock_key not in self._closed_socks:
                 self._closed_socks.add(sock_key)
                 try:
@@ -2905,6 +3351,9 @@ class WireFrameNetController:
             self._deferred_outbound_mismatches.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
+            self._eof_socks.clear()
+            self._fd_to_sock_key.clear()
+            self._sock_key_to_fd.clear()
             self._allow_unrecorded_outbound = False
 
 
@@ -2932,7 +3381,7 @@ def get_sota_config() -> SotaRuntimeConfig:
 
 def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
     """Set the active SotaRuntimeConfig and update the O(1) enabled flag."""
-    global _SOTA_CONFIG, _SOTA_ENABLED
+    global _SOTA_CONFIG, _SOTA_ENABLED, _ACTIVE_WIRE
     new_cfg = SotaRuntimeConfig() if cfg is None else cfg
     # Load and validate replay frames BEFORE publishing new_cfg globally.
     loaded_frames: list[Any] | None = None
@@ -2943,32 +3392,59 @@ def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
             loaded_frames = load_net_replay_frames(new_cfg.net_replay_path)
     with _SOTA_LOCK:
         prev_cfg = _SOTA_CONFIG
-        wire = _ACTIVE_WIRE
+        prev_wire = _ACTIVE_WIRE
     if (
         prev_cfg.net_replay
-        and not new_cfg.net_replay
-        and wire.has_replay_session
+        and prev_wire.has_replay_session
         and not _is_unwinding_exception()
     ):
         try:
-            wire.validate_session_complete()
+            prev_wire.validate_session_complete()
         except BaseException:
+            prev_wire.clear()
             with _SOTA_LOCK:
                 _SOTA_CONFIG = new_cfg
                 _SOTA_ENABLED = bool(new_cfg.any_enabled)
-            wire.clear()
+                if new_cfg.net_replay:
+                    next_wire = WireFrameNetController()
+                    if loaded_frames is not None:
+                        next_wire.load_replay_frames(
+                            loaded_frames,
+                            allow_unrecorded_outbound=bool(
+                                new_cfg.net_replay_allow_unrecorded_outbound
+                            ),
+                        )
+                    elif new_cfg.net_replay_allow_unrecorded_outbound:
+                        with next_wire._lock:
+                            next_wire._allow_unrecorded_outbound = True
+                    _ACTIVE_WIRE = next_wire
             raise
-    with _SOTA_LOCK:
-        _SOTA_CONFIG = new_cfg
-        _SOTA_ENABLED = bool(new_cfg.any_enabled)
-    if loaded_frames is not None:
-        wire.load_replay_frames(
-            loaded_frames,
-            allow_unrecorded_outbound=bool(new_cfg.net_replay_allow_unrecorded_outbound),
-        )
-    elif new_cfg.net_replay and new_cfg.net_replay_allow_unrecorded_outbound:
-        with wire._lock:
-            wire._allow_unrecorded_outbound = True
+    if prev_cfg.net_replay:
+        prev_wire.clear()
+    if new_cfg.net_replay:
+        if loaded_frames is None and not prev_cfg.net_replay and prev_wire.has_replay_session:
+            next_wire = prev_wire
+            if new_cfg.net_replay_allow_unrecorded_outbound:
+                with next_wire._lock:
+                    next_wire._allow_unrecorded_outbound = True
+        else:
+            next_wire = WireFrameNetController()
+            if loaded_frames is not None:
+                next_wire.load_replay_frames(
+                    loaded_frames,
+                    allow_unrecorded_outbound=bool(new_cfg.net_replay_allow_unrecorded_outbound),
+                )
+            elif new_cfg.net_replay_allow_unrecorded_outbound:
+                with next_wire._lock:
+                    next_wire._allow_unrecorded_outbound = True
+        with _SOTA_LOCK:
+            _ACTIVE_WIRE = next_wire
+            _SOTA_CONFIG = new_cfg
+            _SOTA_ENABLED = bool(new_cfg.any_enabled)
+    else:
+        with _SOTA_LOCK:
+            _SOTA_CONFIG = new_cfg
+            _SOTA_ENABLED = bool(new_cfg.any_enabled)
     return new_cfg
 
 
@@ -2980,49 +3456,72 @@ def is_sota_enabled() -> bool:
 @contextlib.contextmanager
 def sota_context(**kwargs: Any) -> Iterator[SotaRuntimeConfig]:
     """Context manager temporarily activating a SotaRuntimeConfig and restoring the prior one."""
-    global _ACTIVE_FS_CHAOS, _ACTIVE_DNS_CHAOS, _SOTA_CONFIG, _SOTA_ENABLED
+    global _ACTIVE_FS_CHAOS, _ACTIVE_DNS_CHAOS, _ACTIVE_WIRE, _SOTA_CONFIG, _SOTA_ENABLED
     cfg = SotaRuntimeConfig(**kwargs)
+    ctx_wire: WireFrameNetController | None = None
+    if cfg.net_replay:
+        loaded_frames: list[Any] | None = None
+        if cfg.net_replay_frames is not None:
+            loaded_frames = load_net_replay_frames(cfg.net_replay_frames)
+        elif cfg.net_replay_path is not None:
+            loaded_frames = load_net_replay_frames(cfg.net_replay_path)
+        ctx_wire = WireFrameNetController()
+        if loaded_frames is not None:
+            ctx_wire.load_replay_frames(
+                loaded_frames,
+                allow_unrecorded_outbound=bool(cfg.net_replay_allow_unrecorded_outbound),
+            )
+        elif cfg.net_replay_allow_unrecorded_outbound:
+            with ctx_wire._lock:
+                ctx_wire._allow_unrecorded_outbound = True
     with _SOTA_LOCK:
         prev = _SOTA_CONFIG
+        prev_wire = _ACTIVE_WIRE
         prev_fs = _ACTIVE_FS_CHAOS
         prev_dns = _ACTIVE_DNS_CHAOS
-    try:
-        set_sota_config(cfg)
+        if ctx_wire is not None:
+            next_wire = ctx_wire
+        elif prev.net_replay:
+            next_wire = WireFrameNetController()
+        else:
+            next_wire = prev_wire
+        _ACTIVE_WIRE = next_wire
+        _SOTA_CONFIG = cfg
+        _SOTA_ENABLED = bool(cfg.any_enabled)
         if "seed" in kwargs:
-            with _SOTA_LOCK:
-                _ACTIVE_FS_CHAOS = FsChaosController(seed=cfg.seed)
-                _ACTIVE_DNS_CHAOS = DnsChaosController(seed=cfg.seed)
-    except BaseException:
-        with _SOTA_LOCK:
-            _ACTIVE_FS_CHAOS = prev_fs
-            _ACTIVE_DNS_CHAOS = prev_dns
-            _SOTA_CONFIG = prev
-            _SOTA_ENABLED = bool(prev.any_enabled)
-        raise
+            _ACTIVE_FS_CHAOS = FsChaosController(seed=cfg.seed)
+            _ACTIVE_DNS_CHAOS = DnsChaosController(seed=cfg.seed)
     exc_active = False
+    validation_exc: BaseException | None = None
     try:
         yield cfg
     except BaseException:
         exc_active = True
         raise
     finally:
-        try:
+        departing_wire = get_active_wire_controller()
+        if (
+            cfg.net_replay
+            and not exc_active
+            and departing_wire.has_replay_session
+            and not _is_unwinding_exception()
+        ):
             try:
-                if exc_active:
-                    with _SOTA_LOCK:
-                        _SOTA_CONFIG = prev
-                        _SOTA_ENABLED = bool(prev.any_enabled)
-                    if prev.net_replay:
-                        set_sota_config(prev)
-                else:
-                    set_sota_config(prev)
-            finally:
-                with _SOTA_LOCK:
-                    _ACTIVE_FS_CHAOS = prev_fs
-                    _ACTIVE_DNS_CHAOS = prev_dns
-        finally:
-            if cfg.net_replay and not prev.net_replay:
-                get_active_wire_controller().clear()
+                departing_wire.validate_session_complete()
+            except BaseException as v_exc:
+                validation_exc = v_exc
+        if cfg.net_replay or prev.net_replay:
+            departing_wire.clear()
+            if next_wire is not departing_wire:
+                next_wire.clear()
+        with _SOTA_LOCK:
+            _ACTIVE_WIRE = prev_wire
+            _SOTA_CONFIG = prev
+            _SOTA_ENABLED = bool(prev.any_enabled)
+            _ACTIVE_FS_CHAOS = prev_fs
+            _ACTIVE_DNS_CHAOS = prev_dns
+        if validation_exc is not None:
+            raise validation_exc
 
 
 def get_active_fs_case_detector() -> FsCaseMismatchDetector:

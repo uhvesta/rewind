@@ -39,8 +39,27 @@
 #define REWIND_DEDUP_MAX_PROBES 8u
 #define REWIND_MAX_EVENT_SLOTS 44u
 
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+#define REWIND_SCRATCH_BUF_SIZE ((size_t)(PATH_MAX > 4096 ? PATH_MAX : 4096))
+#define REWIND_SCRATCH_BUF_COUNT 16u
+#define REWIND_SCRATCH_MAX_DEPTH 16u
+
+typedef struct {
+    uint32_t top;
+    uint32_t depth;
+    char bufs[REWIND_SCRATCH_BUF_COUNT][REWIND_SCRATCH_BUF_SIZE];
+} RewindThreadScratch;
+
 static _Thread_local int t_in_hook = 0;
 static _Thread_local uint32_t t_trace_fd_writer_depth = 0u;
+static _Thread_local RewindThreadScratch *t_scratch = NULL;
+static _Thread_local int t_scratch_init_guard = 0;
+static pthread_key_t g_scratch_key;
+static pthread_once_t g_scratch_key_once = PTHREAD_ONCE_INIT;
+static _Atomic bool g_scratch_key_ready = false;
 
 static _Atomic uint64_t g_dedup_table[REWIND_DEDUP_SIZE];
 static _Atomic uint32_t g_cached_pid = 0;
@@ -64,11 +83,105 @@ static _Atomic uint32_t g_trace_fd_writers = 0;
 static _Atomic uint64_t g_file_seq = 0;
 static _Atomic bool g_trace_sink_error = false;
 static _Atomic bool g_file_sink_configured = false;
+static _Atomic bool g_fd_table_unshared = false;
 static bool g_dropped_during_fd_swap = false;
 static char g_trace_file_path[4096] = {0};
 static char g_trace_file_env_raw[4096] = {0};
 static char g_trace_file_env_abs[4096] = {0};
 static bool g_is_fork_child = false;
+
+static void rewind_destroy_thread_scratch(void *ptr) {
+    RewindThreadScratch *s = (RewindThreadScratch *)ptr;
+    if (s != NULL) {
+        if (t_scratch == s) {
+            t_scratch = NULL;
+        }
+        (void)munmap(s, sizeof(*s));
+    }
+}
+
+static void rewind_init_scratch_key(void) {
+    if (pthread_key_create(&g_scratch_key, rewind_destroy_thread_scratch) == 0) {
+        atomic_store_explicit(&g_scratch_key_ready, true, memory_order_release);
+    }
+}
+
+static RewindThreadScratch *rewind_get_thread_scratch(void) {
+    RewindThreadScratch *s = t_scratch;
+    if (s != NULL) {
+        return s;
+    }
+    if (t_scratch_init_guard != 0) {
+        return NULL;
+    }
+    t_scratch_init_guard = 1;
+    int prev_in_hook = t_in_hook;
+    t_in_hook = 1;
+    int saved_errno = errno;
+    pthread_once(&g_scratch_key_once, rewind_init_scratch_key);
+    void *mem = mmap(NULL, sizeof(RewindThreadScratch), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem != MAP_FAILED) {
+        s = (RewindThreadScratch *)mem;
+        s->top = 0u;
+        s->depth = 0u;
+        t_scratch = s;
+        if (atomic_load_explicit(&g_scratch_key_ready, memory_order_acquire)) {
+            if (pthread_setspecific(g_scratch_key, s) != 0) {
+                t_scratch = NULL;
+                (void)munmap(s, sizeof(*s));
+                s = NULL;
+            }
+        } else {
+            t_scratch = NULL;
+            (void)munmap(s, sizeof(*s));
+            s = NULL;
+        }
+    }
+    errno = saved_errno;
+    t_in_hook = prev_in_hook;
+    t_scratch_init_guard = 0;
+    return s;
+}
+
+static inline size_t rewind_scratch_enter(bool *entered_out) {
+    *entered_out = false;
+    RewindThreadScratch *s = rewind_get_thread_scratch();
+    if (s == NULL || s->depth >= REWIND_SCRATCH_MAX_DEPTH) {
+        return (size_t)REWIND_SCRATCH_BUF_COUNT;
+    }
+    s->depth++;
+    *entered_out = true;
+    return (size_t)s->top;
+}
+
+static inline void rewind_scratch_leave(size_t mark, bool entered) {
+    if (!entered || t_scratch == NULL) {
+        return;
+    }
+    RewindThreadScratch *s = t_scratch;
+    if (mark <= REWIND_SCRATCH_BUF_COUNT) {
+        s->top = (uint32_t)mark;
+    }
+    if (s->depth > 0u) {
+        s->depth--;
+    }
+}
+
+static inline char *rewind_scratch_alloc(size_t *cap_out) {
+    RewindThreadScratch *s = t_scratch;
+    if (s == NULL || s->top >= REWIND_SCRATCH_BUF_COUNT) {
+        if (cap_out != NULL) {
+            *cap_out = 0u;
+        }
+        return NULL;
+    }
+    char *buf = s->bufs[s->top++];
+    if (cap_out != NULL) {
+        *cap_out = REWIND_SCRATCH_BUF_SIZE;
+    }
+    return buf;
+}
 
 static inline bool rewind_open_needs_mode(int oflag) {
     if ((oflag & O_CREAT) != 0) {
@@ -120,6 +233,7 @@ typedef int (*rewind_real_renameat_t)(int, const char *, int, const char *);
 typedef int (*rewind_real_close_t)(int);
 typedef int (*rewind_real_dup2_t)(int, int);
 typedef int (*rewind_real_dup3_t)(int, int, int);
+typedef int (*rewind_real_unshare_t)(int);
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
 typedef int (*rewind_real_close_range_t)(unsigned int, unsigned int, int);
 #endif
@@ -175,6 +289,7 @@ REWIND_DEFINE_RESOLVER(rewind_real_renameat_t, renameat, "renameat")
 REWIND_DEFINE_RESOLVER(rewind_real_close_t, close, "close")
 REWIND_DEFINE_RESOLVER(rewind_real_dup2_t, dup2, "dup2")
 REWIND_DEFINE_RESOLVER(rewind_real_dup3_t, dup3, "dup3")
+REWIND_DEFINE_RESOLVER(rewind_real_unshare_t, unshare, "unshare")
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
 REWIND_DEFINE_RESOLVER(rewind_real_close_range_t, close_range, "close_range")
 #endif
@@ -242,17 +357,45 @@ static int rewind_move_to_high_fd_cloexec(int fd) {
     return fd;
 }
 
-static int rewind_dup_header_fd(int hfd) {
+static int rewind_dup_header_fd(int hfd, int avoid_fd) {
     if (hfd < 0) {
         return -1;
     }
 #ifdef F_DUPFD_CLOEXEC
+    if (avoid_fd >= 100 && avoid_fd < INT_MAX) {
+        int high_fd = fcntl(hfd, F_DUPFD_CLOEXEC, avoid_fd + 1);
+        if (high_fd >= 0) {
+            return high_fd;
+        }
+    }
     int high_fd = fcntl(hfd, F_DUPFD_CLOEXEC, 100);
     if (high_fd >= 0) {
-        return high_fd;
+        if (high_fd != avoid_fd) {
+            return high_fd;
+        }
+        (void)rewind_raw_close(high_fd);
+    }
+    int any_fd = fcntl(hfd, F_DUPFD_CLOEXEC, 0);
+    if (any_fd >= 0) {
+        if (any_fd != avoid_fd) {
+            return any_fd;
+        }
+        (void)rewind_raw_close(any_fd);
+        if (avoid_fd >= 0 && avoid_fd < INT_MAX) {
+            int after_fd = fcntl(hfd, F_DUPFD_CLOEXEC, avoid_fd + 1);
+            if (after_fd >= 0) {
+                return after_fd;
+            }
+        }
+        return -1;
     }
 #endif
     int dup_fd = dup(hfd);
+    if (dup_fd >= 0 && dup_fd == avoid_fd) {
+        int next_fd = dup(hfd);
+        (void)rewind_raw_close(dup_fd);
+        dup_fd = next_fd;
+    }
     if (dup_fd >= 0) {
         int flags = fcntl(dup_fd, F_GETFD);
         if (flags >= 0) {
@@ -473,9 +616,14 @@ static void rewind_atfork_child(void) {
     if (header_fd >= 0) {
         rewind_raw_close(header_fd);
     }
+    if (t_scratch != NULL) {
+        t_scratch->top = 0u;
+        t_scratch->depth = 0u;
+    }
     if (g_shm_ring == NULL) {
         atomic_store_explicit(&g_trace_sink_error, false, memory_order_release);
         atomic_store_explicit(&g_file_sink_configured, false, memory_order_release);
+        atomic_store_explicit(&g_fd_table_unshared, false, memory_order_release);
         g_dropped_during_fd_swap = false;
         g_trace_file_path[0] = '\0';
         atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
@@ -554,6 +702,23 @@ static bool rewind_shm_magic_ready(const RewindTraceRingHeader *hdr) {
            memcmp(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0;
 }
 
+static bool rewind_reserve_shm_backing(int fd, size_t size) {
+    if (fd < 0 || size == 0u) {
+        return false;
+    }
+#if defined(__linux__)
+    int rc;
+    do {
+        rc = posix_fallocate(fd, 0, (off_t)size);
+    } while (rc == EINTR);
+    return rc == 0;
+#else
+    (void)fd;
+    (void)size;
+    return true;
+#endif
+}
+
 static bool rewind_init_shm(void) {
     const char *shm_name = getenv(REWIND_TRACE_ENV_SHM);
     if (shm_name == NULL || shm_name[0] == '\0') {
@@ -566,7 +731,8 @@ static bool rewind_init_shm(void) {
     for (uint32_t attempt = 0; attempt < 4u; attempt++) {
         int fd = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd >= 0) {
-            if (ftruncate(fd, (off_t)expected_size) != 0) {
+            if (ftruncate(fd, (off_t)expected_size) != 0 ||
+                !rewind_reserve_shm_backing(fd, expected_size)) {
                 rewind_raw_close(fd);
                 (void)shm_unlink(shm_name);
                 return false;
@@ -656,6 +822,10 @@ static bool rewind_init_shm(void) {
         }
 
         size_t ring_bytes = rewind_trace_ring_byte_size(active_slots);
+        if (!rewind_reserve_shm_backing(fd, ring_bytes)) {
+            rewind_raw_close(fd);
+            return false;
+        }
         void *addr = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         rewind_raw_close(fd);
         if (addr == MAP_FAILED) {
@@ -912,7 +1082,9 @@ static void rewind_init_fd_guard(RewindFdGuard *guard) {
     guard->pre_patched_header = false;
 }
 
-static void rewind_prepare_single_fd_op_locked(int target_fd, RewindFdGuard *guard) {
+static void rewind_prepare_single_fd_op_locked(int target_fd,
+                                               int avoid_fd,
+                                               RewindFdGuard *guard) {
     rewind_init_fd_guard(guard);
     guard->invalidated_trace_fd = rewind_invalidate_trace_fd_if_matches(target_fd);
     if (target_fd < 0) {
@@ -922,7 +1094,7 @@ static void rewind_prepare_single_fd_op_locked(int target_fd, RewindFdGuard *gua
     if (hfd >= 0 && target_fd == hfd) {
         int saved_errno = errno;
         guard->target_header_fd = hfd;
-        int backup = rewind_dup_header_fd(hfd);
+        int backup = rewind_dup_header_fd(hfd, avoid_fd);
         if (backup >= 0) {
             guard->backup_header_fd = backup;
         } else {
@@ -974,7 +1146,7 @@ static int rewind_close_impl(int fd, int (*close_fn)(int)) {
     rewind_lock_trace_fd();
     pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     RewindFdGuard guard;
-    rewind_prepare_single_fd_op_locked(fd, &guard);
+    rewind_prepare_single_fd_op_locked(fd, -1, &guard);
     rc = close_fn(fd);
     /* Linux (and POSIX/XNU) close() can release fd before returning a delayed
      * error (e.g. EIO/EINTR/ENOSPC), so never treat fd as intact on close()
@@ -993,6 +1165,8 @@ typedef struct {
     bool pre_patched_header;
     bool trace_in_range;
     bool header_in_range;
+    bool cloexec_only;
+    bool unshare_requested;
 } RewindRangeFdGuard;
 
 static void rewind_prepare_range_fd_op_locked(unsigned int first,
@@ -1010,7 +1184,16 @@ static void rewind_prepare_range_fd_op_locked(unsigned int first,
 #else
     const unsigned int cloexec_flag = (1U << 2);
 #endif
-    if (((unsigned int)flags & cloexec_flag) != 0u || first > last) {
+#ifdef CLOSE_RANGE_UNSHARE
+    const unsigned int unshare_flag = (unsigned int)CLOSE_RANGE_UNSHARE;
+#else
+    const unsigned int unshare_flag = (1U << 1);
+#endif
+    bool cloexec_only = (((unsigned int)flags & cloexec_flag) != 0u);
+    bool unshare_requested = (((unsigned int)flags & unshare_flag) != 0u);
+    guard->cloexec_only = cloexec_only;
+    guard->unshare_requested = unshare_requested;
+    if (first > last || (cloexec_only && !unshare_requested)) {
         return;
     }
     int saved_errno = errno;
@@ -1018,12 +1201,12 @@ static void rewind_prepare_range_fd_op_locked(unsigned int first,
     int hfd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
     bool t_in = (tfd >= 0 && (unsigned int)tfd >= first && (unsigned int)tfd <= last);
     bool h_in = (hfd >= 0 && (unsigned int)hfd >= first && (unsigned int)hfd <= last);
-    if (t_in || h_in) {
+    if (unshare_requested || (!cloexec_only && (t_in || h_in))) {
         if (tfd >= 0) {
             guard->invalidated_trace_fd = rewind_invalidate_trace_fd_if_matches(tfd);
         }
         guard->trace_in_range = t_in;
-        if (h_in) {
+        if (!cloexec_only && h_in) {
             guard->header_fd = hfd;
             guard->header_in_range = true;
             (void)rewind_prepatch_header_incomplete_fd(
@@ -1037,6 +1220,25 @@ static void rewind_finish_range_fd_op_locked(const RewindRangeFdGuard *guard,
                                              int rc,
                                              bool fd_definitely_intact) {
     int saved_errno = errno;
+    if (rc == 0 && guard->unshare_requested) {
+        atomic_store_explicit(&g_fd_table_unshared, true, memory_order_release);
+        if (guard->header_in_range && !guard->cloexec_only) {
+            int expected = guard->header_fd;
+            (void)atomic_compare_exchange_strong_explicit(
+                &g_trace_header_fd, &expected, -1,
+                memory_order_acq_rel, memory_order_relaxed);
+            rewind_disable_file_sink_locked();
+        } else {
+            rewind_mark_file_sink_incomplete_locked();
+        }
+        if (guard->invalidated_trace_fd >= 0 &&
+            (!guard->trace_in_range || guard->cloexec_only) &&
+            fcntl(guard->invalidated_trace_fd, F_GETFD) >= 0) {
+            (void)rewind_raw_close(guard->invalidated_trace_fd);
+        }
+        errno = saved_errno;
+        return;
+    }
     if (!guard->header_in_range) {
         if (guard->invalidated_trace_fd >= 0) {
             rewind_handle_trace_fd_invalidation_locked(
@@ -1093,24 +1295,34 @@ static bool rewind_absolutize_trace_env(const char *file_env,
     }
 
     int saved_errno = errno;
-    char abs_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t abs_cap = 0u;
+    size_t rp_cap = 0u;
+    size_t aux_cap = 0u;
+    char *abs_buf = scratch_entered ? rewind_scratch_alloc(&abs_cap) : NULL;
+    char *rp = scratch_entered ? rewind_scratch_alloc(&rp_cap) : NULL;
+    char *aux_buf = scratch_entered ? rewind_scratch_alloc(&aux_cap) : NULL;
+    if (abs_buf == NULL || rp == NULL || aux_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        errno = saved_errno;
+        return false;
+    }
+
+    bool ok = false;
     if (file_env[0] == '/') {
-        size_t len = strnlen(file_env, sizeof(abs_buf));
-        if (len == 0u || len >= sizeof(abs_buf)) {
-            errno = saved_errno;
-            return false;
+        size_t len = strnlen(file_env, abs_cap);
+        if (len == 0u || len >= abs_cap) {
+            goto out;
         }
         memcpy(abs_buf, file_env, len + 1u);
     } else {
-        char cwd_buf[4096];
-        if (getcwd(cwd_buf, sizeof(cwd_buf)) == NULL || cwd_buf[0] != '/') {
-            errno = saved_errno;
-            return false;
+        if (getcwd(aux_buf, aux_cap) == NULL || aux_buf[0] != '/') {
+            goto out;
         }
-        if (!rewind_join_dir_path_internal(cwd_buf, file_env, abs_buf,
-                                           sizeof(abs_buf), false)) {
-            errno = saved_errno;
-            return false;
+        if (!rewind_join_dir_path_internal(aux_buf, file_env, abs_buf,
+                                           abs_cap, false)) {
+            goto out;
         }
     }
 
@@ -1121,7 +1333,6 @@ static bool rewind_absolutize_trace_env(const char *file_env,
     }
 
     bool resolved = false;
-    char rp[PATH_MAX > 4096 ? PATH_MAX : 4096];
     if (realpath(abs_buf, rp) != NULL && rp[0] == '/') {
         size_t rlen = strnlen(rp, out_cap);
         if (rlen > 0u && rlen < out_cap) {
@@ -1134,17 +1345,16 @@ static bool rewind_absolutize_trace_env(const char *file_env,
             size_t plen = (size_t)(slash - abs_buf);
             const char *leaf = slash + 1;
             if (leaf[0] != '\0' && strcmp(leaf, ".") != 0 && strcmp(leaf, "..") != 0) {
-                char parent_buf[4096];
                 if (plen == 0u) {
-                    parent_buf[0] = '/';
-                    parent_buf[1] = '\0';
-                } else if (plen < sizeof(parent_buf)) {
-                    memcpy(parent_buf, abs_buf, plen);
-                    parent_buf[plen] = '\0';
+                    aux_buf[0] = '/';
+                    aux_buf[1] = '\0';
+                } else if (plen < aux_cap) {
+                    memcpy(aux_buf, abs_buf, plen);
+                    aux_buf[plen] = '\0';
                 } else {
-                    parent_buf[0] = '\0';
+                    aux_buf[0] = '\0';
                 }
-                if (parent_buf[0] != '\0' && realpath(parent_buf, rp) != NULL && rp[0] == '/') {
+                if (aux_buf[0] != '\0' && realpath(aux_buf, rp) != NULL && rp[0] == '/') {
                     resolved = rewind_join_dir_path_internal(rp, leaf, out_buf, out_cap, false);
                 }
             }
@@ -1153,23 +1363,33 @@ static bool rewind_absolutize_trace_env(const char *file_env,
 
     if (!resolved) {
         if (abs_len == 0u || abs_len >= out_cap) {
-            errno = saved_errno;
-            return false;
+            goto out;
         }
         memcpy(out_buf, abs_buf, abs_len + 1u);
     }
+    ok = true;
 
+out:
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     errno = saved_errno;
-    return true;
+    return ok;
 }
 
 static bool rewind_cache_and_update_trace_file_env(const char *file_env) {
     if (file_env == NULL || file_env[0] == '\0') {
         return false;
     }
-    char resolved_buf[4096];
-    if (!rewind_absolutize_trace_env(file_env, resolved_buf, sizeof(resolved_buf))) {
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t resolved_cap = 0u;
+    char *resolved_buf = scratch_entered ? rewind_scratch_alloc(&resolved_cap) : NULL;
+    if (resolved_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return false;
+    }
+    bool ok = false;
+    if (!rewind_absolutize_trace_env(file_env, resolved_buf, resolved_cap)) {
+        goto out;
     }
     size_t raw_len = strnlen(file_env, sizeof(g_trace_file_env_raw));
     if (raw_len < sizeof(g_trace_file_env_raw)) {
@@ -1179,7 +1399,7 @@ static bool rewind_cache_and_update_trace_file_env(const char *file_env) {
     }
     size_t abs_len = strlen(resolved_buf);
     if (abs_len >= sizeof(g_trace_file_env_abs)) {
-        return false;
+        goto out;
     }
     memcpy(g_trace_file_env_abs, resolved_buf, abs_len + 1u);
     if (!g_is_fork_child && strcmp(file_env, g_trace_file_env_abs) != 0) {
@@ -1187,10 +1407,18 @@ static bool rewind_cache_and_update_trace_file_env(const char *file_env) {
         (void)setenv(REWIND_TRACE_ENV_FILE, g_trace_file_env_abs, 1);
         errno = saved_errno;
     }
-    return true;
+    ok = true;
+
+out:
+    rewind_scratch_leave(scratch_mark, scratch_entered);
+    return ok;
 }
 
 static bool rewind_init_file(void) {
+    if (atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire)) {
+        atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+        return false;
+    }
     const char *file_env = getenv(REWIND_TRACE_ENV_FILE);
     const char *resolved_file_env = NULL;
 
@@ -1217,8 +1445,19 @@ static bool rewind_init_file(void) {
         resolved_file_env = g_trace_file_env_abs;
     }
 
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t path_cap = 0u;
+    char *path_buf = scratch_entered ? rewind_scratch_alloc(&path_cap) : NULL;
+    if (path_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return false;
+    }
+    if (path_cap > sizeof(g_trace_file_path)) {
+        path_cap = sizeof(g_trace_file_path);
+    }
+
     uint32_t pid = rewind_get_pid();
-    char path_buf[4096];
     struct stat st;
     int n;
 
@@ -1228,20 +1467,27 @@ static bool rewind_init_file(void) {
             dir_len--;
         }
         if (dir_len == 1u && resolved_file_env[0] == '/') {
-            n = snprintf(path_buf, sizeof(path_buf), "/rewind-trace.%u.bin", pid);
+            n = snprintf(path_buf, path_cap, "/rewind-trace.%u.bin", pid);
         } else {
-            n = snprintf(path_buf, sizeof(path_buf), "%.*s/rewind-trace.%u.bin",
+            n = snprintf(path_buf, path_cap, "%.*s/rewind-trace.%u.bin",
                          (int)dir_len, resolved_file_env, pid);
         }
     } else {
-        n = snprintf(path_buf, sizeof(path_buf), "%s.%u", resolved_file_env, pid);
+        n = snprintf(path_buf, path_cap, "%s.%u", resolved_file_env, pid);
     }
 
-    if (n <= 0 || (size_t)n >= sizeof(path_buf)) {
+    if (n <= 0 || (size_t)n >= path_cap) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return false;
     }
 
     rewind_lock_trace_fd();
+    if (atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire)) {
+        atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+        rewind_unlock_trace_fd();
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return false;
+    }
     int fd = -1;
     int hfd = -1;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -1286,6 +1532,7 @@ static bool rewind_init_file(void) {
         }
         atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
         rewind_unlock_trace_fd();
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return false;
     }
 
@@ -1304,6 +1551,7 @@ static bool rewind_init_file(void) {
             (void)rewind_raw_close(fd);
             atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
             rewind_unlock_trace_fd();
+            rewind_scratch_leave(scratch_mark, scratch_entered);
             return false;
         }
     }
@@ -1315,6 +1563,7 @@ static bool rewind_init_file(void) {
     atomic_store_explicit(&g_trace_header_fd, hfd, memory_order_release);
     atomic_store_explicit(&g_file_sink_configured, true, memory_order_release);
     rewind_unlock_trace_fd();
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return true;
 }
 
@@ -1333,6 +1582,7 @@ static void rewind_ensure_init(void) {
         (void)resolve_real_close();
         (void)resolve_real_dup2();
         (void)resolve_real_dup3();
+        (void)resolve_real_unshare();
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
         (void)resolve_real_close_range();
 #endif
@@ -1457,7 +1707,8 @@ static bool rewind_trace_sink_ready(void) {
     if (g_shm_ring != NULL) {
         return true;
     }
-    if (atomic_load_explicit(&g_trace_sink_error, memory_order_acquire) ||
+    if (atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire) ||
+        atomic_load_explicit(&g_trace_sink_error, memory_order_acquire) ||
         !atomic_load_explicit(&g_file_sink_configured, memory_order_acquire)) {
         return false;
     }
@@ -1468,7 +1719,8 @@ static bool rewind_trace_sink_ready(void) {
         pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     rewind_lock_trace_fd();
     bool ready = false;
-    if (!atomic_load_explicit(&g_trace_sink_error, memory_order_acquire) &&
+    if (!atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire) &&
+        !atomic_load_explicit(&g_trace_sink_error, memory_order_acquire) &&
         atomic_load_explicit(&g_file_sink_configured, memory_order_acquire)) {
         if (atomic_load_explicit(&g_trace_fd, memory_order_acquire) >= 0) {
             ready = true;
@@ -1492,7 +1744,25 @@ static void rewind_trace_emit_pair(uint8_t opcode,
         return;
     }
 
-    char payload[REWIND_MAX_EVENT_SLOTS * REWIND_TRACE_SLOT_PATH_CAP];
+    _Static_assert(
+        (size_t)REWIND_MAX_EVENT_SLOTS * (size_t)REWIND_TRACE_SLOT_PATH_CAP <=
+            REWIND_SCRATCH_BUF_SIZE,
+        "Scratch buffer must fit max trace event payload");
+    _Static_assert(
+        (size_t)REWIND_MAX_EVENT_SLOTS * sizeof(RewindTraceSlot) <=
+            REWIND_SCRATCH_BUF_SIZE,
+        "Scratch buffer must fit max trace slot batch");
+
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t payload_cap = 0u;
+    char *payload = scratch_entered ? rewind_scratch_alloc(&payload_cap) : NULL;
+    if (payload == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return;
+    }
+    const size_t max_payload = REWIND_MAX_EVENT_SLOTS * REWIND_TRACE_SLOT_PATH_CAP;
+
     size_t req_len = strnlen(requested, REWIND_TRACE_MAX_PATH_LEN + 1u);
     bool truncated = (req_len > REWIND_TRACE_MAX_PATH_LEN);
     if (truncated) {
@@ -1507,7 +1777,7 @@ static void rewind_trace_emit_pair(uint8_t opcode,
             res_len = REWIND_TRACE_MAX_PATH_LEN;
             truncated = true;
         }
-        if (req_len + 1u + res_len <= sizeof(payload)) {
+        if (req_len + 1u + res_len <= max_payload) {
             memcpy(payload, requested, req_len);
             payload[req_len] = '\0';
             memcpy(payload + req_len + 1u, resolved, res_len);
@@ -1524,6 +1794,7 @@ static void rewind_trace_emit_pair(uint8_t opcode,
     if (!truncated) {
         dedup_hash = rewind_fnv1a_path(opcode, payload, len);
         if (rewind_dedup_contains(dedup_hash)) {
+            rewind_scratch_leave(scratch_mark, scratch_entered);
             return;
         }
     }
@@ -1549,6 +1820,7 @@ static void rewind_trace_emit_pair(uint8_t opcode,
 
         if (!rewind_shm_acquire_slots(hdr, slots, mask, base, n_slots)) {
             atomic_fetch_add_explicit(&hdr->dropped, 1u, memory_order_relaxed);
+            rewind_scratch_leave(scratch_mark, scratch_entered);
             return;
         }
 
@@ -1572,12 +1844,18 @@ static void rewind_trace_emit_pair(uint8_t opcode,
             rewind_dedup_insert(dedup_hash);
         }
     } else {
+        RewindTraceSlot *batch = (RewindTraceSlot *)rewind_scratch_alloc(NULL);
+        if (batch == NULL) {
+            rewind_scratch_leave(scratch_mark, scratch_entered);
+            return;
+        }
         bool write_ok = false;
         int old_cancel_state = PTHREAD_CANCEL_ENABLE;
         int cancel_rc =
             pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
         rewind_lock_trace_fd();
-        if (!atomic_load_explicit(&g_trace_sink_error, memory_order_acquire)) {
+        if (!atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire) &&
+            !atomic_load_explicit(&g_trace_sink_error, memory_order_acquire)) {
             int fd = atomic_load_explicit(&g_trace_fd, memory_order_seq_cst);
             if (fd >= 0) {
                 t_trace_fd_writer_depth++;
@@ -1585,7 +1863,6 @@ static void rewind_trace_emit_pair(uint8_t opcode,
                 atomic_fetch_add_explicit(&g_trace_fd_writers, 1u, memory_order_seq_cst);
                 fd = atomic_load_explicit(&g_trace_fd, memory_order_seq_cst);
                 if (fd >= 0) {
-                    RewindTraceSlot batch[REWIND_MAX_EVENT_SLOTS];
                     uint64_t base = atomic_fetch_add_explicit(&g_file_seq, (uint64_t)n_slots,
                                                               memory_order_relaxed);
 
@@ -1635,6 +1912,7 @@ static void rewind_trace_emit_pair(uint8_t opcode,
             rewind_dedup_insert(dedup_hash);
         }
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
 }
 
 __attribute__((unused)) static inline void rewind_trace_emit_resolved(
@@ -1647,12 +1925,20 @@ static bool rewind_join_dir_path_internal(const char *dir_buf,
                                           char *buf,
                                           size_t buf_cap,
                                           bool allow_truncation) {
-    if (buf == NULL || buf_cap == 0u) {
+    if (buf == NULL || buf_cap == 0u || dir_buf == NULL || path == NULL) {
         return false;
     }
-    char dir_copy[4096];
-    size_t dlen = strnlen(dir_buf, sizeof(dir_copy));
-    if (dlen == 0u || dlen >= sizeof(dir_copy) || dir_buf[0] != '/') {
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t dir_cap = 0u;
+    char *dir_copy = scratch_entered ? rewind_scratch_alloc(&dir_cap) : NULL;
+    if (dir_copy == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return false;
+    }
+    size_t dlen = strnlen(dir_buf, dir_cap);
+    if (dlen == 0u || dlen >= dir_cap || dir_buf[0] != '/') {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return false;
     }
     memcpy(dir_copy, dir_buf, dlen);
@@ -1678,6 +1964,7 @@ static bool rewind_join_dir_path_internal(const char *dir_buf,
     } else {
         n = snprintf(buf, buf_cap, "%s/%s", dir_copy, rel);
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     if (n <= 0) {
         return false;
     }
@@ -1707,15 +1994,20 @@ static const char *rewind_resolve_cwd_path(const char *path,
         return NULL;
     }
 
-    char cwd_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t cwd_cap = 0u;
+    char *cwd_buf = scratch_entered ? rewind_scratch_alloc(&cwd_cap) : NULL;
     int saved_errno = errno;
-    if (getcwd(cwd_buf, sizeof(cwd_buf)) != NULL && cwd_buf[0] == '/') {
+    if (cwd_buf != NULL && getcwd(cwd_buf, cwd_cap) != NULL && cwd_buf[0] == '/') {
         const char *joined = rewind_join_dir_path(cwd_buf, path, buf, buf_cap);
         if (joined != NULL) {
+            rewind_scratch_leave(scratch_mark, scratch_entered);
             errno = saved_errno;
             return joined;
         }
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     errno = saved_errno;
 
     int n = snprintf(buf, buf_cap, "<unresolved-cwd>/%s", path);
@@ -1744,35 +2036,42 @@ static const char *rewind_resolve_at_path(int dirfd,
         return NULL;
     }
 
-    char dir_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t dir_cap = 0u;
+    char *dir_buf = scratch_entered ? rewind_scratch_alloc(&dir_cap) : NULL;
     bool dir_ok = false;
 
+    if (dir_buf != NULL) {
 #if defined(__APPLE__)
-    if (dirfd >= 0 && fcntl(dirfd, F_GETPATH, dir_buf) != -1 && dir_buf[0] == '/') {
-        dir_ok = true;
-    }
+        if (dirfd >= 0 && fcntl(dirfd, F_GETPATH, dir_buf) != -1 && dir_buf[0] == '/') {
+            dir_ok = true;
+        }
 #elif defined(__linux__)
-    if (dirfd >= 0) {
-        char proc_fd[64];
-        int pn = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", dirfd);
-        if (pn > 0 && (size_t)pn < sizeof(proc_fd)) {
-            ssize_t rlen = readlink(proc_fd, dir_buf, sizeof(dir_buf) - 1u);
-            if (rlen > 0 && (size_t)rlen < sizeof(dir_buf) - 1u) {
-                dir_buf[rlen] = '\0';
-                if (dir_buf[0] == '/') {
-                    dir_ok = true;
+        if (dirfd >= 0) {
+            char proc_fd[64];
+            int pn = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", dirfd);
+            if (pn > 0 && (size_t)pn < sizeof(proc_fd)) {
+                ssize_t rlen = readlink(proc_fd, dir_buf, dir_cap - 1u);
+                if (rlen > 0 && (size_t)rlen < dir_cap - 1u) {
+                    dir_buf[rlen] = '\0';
+                    if (dir_buf[0] == '/') {
+                        dir_ok = true;
+                    }
                 }
             }
         }
-    }
 #endif
+    }
 
     if (dir_ok) {
         const char *joined = rewind_join_dir_path(dir_buf, path, buf, buf_cap);
         if (joined != NULL) {
+            rewind_scratch_leave(scratch_mark, scratch_entered);
             return joined;
         }
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
 
     int n = snprintf(buf, buf_cap, "<unresolved-dirfd:%d>/%s", dirfd, path);
     if (n > 0) {
@@ -1836,14 +2135,18 @@ static bool rewind_resolve_fd_path(int fd, char *buf, size_t buf_cap) {
     int saved_errno = errno;
     bool ok = false;
 #if defined(__APPLE__)
-    char tmp[4096];
-    if (fcntl(fd, F_GETPATH, tmp) != -1 && tmp[0] == '/') {
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t tmp_cap = 0u;
+    char *tmp = scratch_entered ? rewind_scratch_alloc(&tmp_cap) : NULL;
+    if (tmp != NULL && fcntl(fd, F_GETPATH, tmp) != -1 && tmp[0] == '/') {
         size_t len = strnlen(tmp, buf_cap);
         if (len > 0u && len < buf_cap) {
             memcpy(buf, tmp, len + 1u);
             ok = true;
         }
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
 #elif defined(__linux__)
     char proc_fd[64];
     int pn = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", fd);
@@ -1870,7 +2173,20 @@ static RewindResolveStatus rewind_resolve_realpath_status(const char *effective,
     }
     int saved_errno = errno;
     RewindResolveStatus status = REWIND_RESOLVE_UNRESOLVED;
-    char rp[PATH_MAX > 4096 ? PATH_MAX : 4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t rp_cap = 0u;
+    size_t parent_cap = 0u;
+    size_t leaf_cap = 0u;
+    char *rp = scratch_entered ? rewind_scratch_alloc(&rp_cap) : NULL;
+    char *parent_buf = scratch_entered ? rewind_scratch_alloc(&parent_cap) : NULL;
+    char *leaf_buf = scratch_entered ? rewind_scratch_alloc(&leaf_cap) : NULL;
+    if (rp == NULL || parent_buf == NULL || leaf_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        errno = saved_errno;
+        return REWIND_RESOLVE_UNRESOLVED;
+    }
+
     size_t orig_len = strlen(effective);
     /* POSIX pathname resolution follows a symlink before a trailing '/', even for lstat(). */
     bool effective_follow_last =
@@ -1884,14 +2200,13 @@ static RewindResolveStatus rewind_resolve_realpath_status(const char *effective,
                 status = REWIND_RESOLVE_OK;
             }
         } else {
-            char parent_buf[4096];
-            char leaf_buf[4096];
-            if (rewind_split_parent_leaf(effective, parent_buf, sizeof(parent_buf),
-                                         leaf_buf, sizeof(leaf_buf)) &&
+            if (rewind_split_parent_leaf(effective, parent_buf, parent_cap,
+                                         leaf_buf, leaf_cap) &&
                 strcmp(leaf_buf, ".") != 0 && strcmp(leaf_buf, "..") != 0 &&
                 realpath(parent_buf, rp) != NULL && rp[0] == '/') {
-                char cand_buf[4096];
-                if (rewind_join_dir_path_internal(rp, leaf_buf, cand_buf, sizeof(cand_buf), false)) {
+                char *cand_buf = parent_buf;
+                size_t cand_cap = parent_cap;
+                if (rewind_join_dir_path_internal(rp, leaf_buf, cand_buf, cand_cap, false)) {
                     struct stat lst;
                     int lrc = lstat(cand_buf, &lst);
                     if (lrc == -1 && errno == ENOENT) {
@@ -1908,10 +2223,8 @@ static RewindResolveStatus rewind_resolve_realpath_status(const char *effective,
             }
         }
     } else {
-        char parent_buf[4096];
-        char leaf_buf[4096];
-        if (!rewind_split_parent_leaf(effective, parent_buf, sizeof(parent_buf),
-                                      leaf_buf, sizeof(leaf_buf)) ||
+        if (!rewind_split_parent_leaf(effective, parent_buf, parent_cap,
+                                      leaf_buf, leaf_cap) ||
             strcmp(leaf_buf, ".") == 0 || strcmp(leaf_buf, "..") == 0) {
             if (realpath(effective, rp) != NULL && rp[0] == '/') {
                 size_t rlen = strnlen(rp, buf_cap);
@@ -1927,6 +2240,7 @@ static RewindResolveStatus rewind_resolve_realpath_status(const char *effective,
         }
     }
 
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     errno = saved_errno;
     return status;
 }
@@ -1956,15 +2270,23 @@ static void rewind_trace_emit_with_follow(uint8_t opcode, const char *path, bool
     if (!rewind_trace_sink_ready()) {
         return;
     }
-    char req_buf[4096];
-    const char *effective = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
-    if (effective == NULL) {
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t req_cap = 0u;
+    size_t target_cap = 0u;
+    char *req_buf = scratch_entered ? rewind_scratch_alloc(&req_cap) : NULL;
+    char *target_buf = scratch_entered ? rewind_scratch_alloc(&target_cap) : NULL;
+    if (req_buf == NULL || target_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return;
     }
-    char target_buf[4096];
-    const char *resolved =
-        rewind_resolve_for_emit(effective, follow_last, target_buf, sizeof(target_buf));
-    rewind_trace_emit_pair(opcode, effective, resolved);
+    const char *effective = rewind_resolve_cwd_path(path, req_buf, req_cap);
+    if (effective != NULL) {
+        const char *resolved =
+            rewind_resolve_for_emit(effective, follow_last, target_buf, target_cap);
+        rewind_trace_emit_pair(opcode, effective, resolved);
+    }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
 }
 
 static void rewind_trace_emit(uint8_t opcode, const char *path) {
@@ -1981,15 +2303,36 @@ static void rewind_trace_emit_at_with_follow(uint8_t opcode,
     if (!rewind_trace_sink_ready()) {
         return;
     }
-    char req_buf[4096];
-    const char *effective = rewind_resolve_at_path(dirfd, path, req_buf, sizeof(req_buf));
-    if (effective == NULL) {
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t req_cap = 0u;
+    size_t target_cap = 0u;
+    char *req_buf = scratch_entered ? rewind_scratch_alloc(&req_cap) : NULL;
+    char *target_buf = scratch_entered ? rewind_scratch_alloc(&target_cap) : NULL;
+    if (req_buf == NULL || target_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return;
     }
-    char target_buf[4096];
-    const char *resolved =
-        rewind_resolve_for_emit(effective, follow_last, target_buf, sizeof(target_buf));
-    rewind_trace_emit_pair(opcode, effective, resolved);
+    const char *effective = rewind_resolve_at_path(dirfd, path, req_buf, req_cap);
+    if (effective != NULL) {
+        const char *resolved =
+            rewind_resolve_for_emit(effective, follow_last, target_buf, target_cap);
+        rewind_trace_emit_pair(opcode, effective, resolved);
+    }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
+}
+
+static inline bool rewind_open_follow_last(int oflag) {
+    bool follow_last = true;
+#ifdef O_NOFOLLOW
+    if ((oflag & O_NOFOLLOW) != 0) {
+        follow_last = false;
+    }
+#endif
+    if ((oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        follow_last = false;
+    }
+    return follow_last;
 }
 
 static void rewind_trace_emit_fd_resolved(uint8_t opcode,
@@ -2002,23 +2345,23 @@ static void rewind_trace_emit_fd_resolved(uint8_t opcode,
     if (!rewind_trace_sink_ready()) {
         return;
     }
-    char target_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t target_cap = 0u;
+    char *target_buf = scratch_entered ? rewind_scratch_alloc(&target_cap) : NULL;
+    if (target_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return;
+    }
     const char *resolved = NULL;
-    if (fd >= 0 && rewind_resolve_fd_path(fd, target_buf, sizeof(target_buf))) {
+    if (fd >= 0 && rewind_resolve_fd_path(fd, target_buf, target_cap)) {
         resolved = target_buf;
     } else {
-        bool follow_last = true;
-#ifdef O_NOFOLLOW
-        if ((oflag & O_NOFOLLOW) != 0) {
-            follow_last = false;
-        }
-#endif
-        if ((oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
-            follow_last = false;
-        }
-        resolved = rewind_resolve_for_emit(effective_req, follow_last, target_buf, sizeof(target_buf));
+        resolved = rewind_resolve_for_emit(
+            effective_req, rewind_open_follow_last(oflag), target_buf, target_cap);
     }
     rewind_trace_emit_pair(opcode, effective_req, resolved);
+    rewind_scratch_leave(scratch_mark, scratch_entered);
 }
 
 static inline uint8_t rewind_open_opcode(int oflag) {
@@ -2066,6 +2409,17 @@ static inline int rewind_fopen_oflag(const char *mode) {
 }
 
 #define REWIND_SPAWN_ACTIONS_CAP 64u
+#define REWIND_SPAWN_OPEN_POOL_CAP 512u
+
+typedef struct {
+    bool in_use;
+    int next_idx;
+    int oflag;
+    bool cwd_unresolved;
+    bool anchored_abs;
+    int base_fd;
+    char path[4096];
+} RewindSpawnOpenAction;
 
 typedef struct {
     const posix_spawn_file_actions_t *key;
@@ -2076,10 +2430,13 @@ typedef struct {
     int base_fd;
     uint64_t overridden_low_fds;
     bool has_overridden_high_fd;
+    int first_open_idx;
+    int last_open_idx;
     char dir_buf[4096];
 } RewindSpawnActionsEntry;
 
 static RewindSpawnActionsEntry g_spawn_actions[REWIND_SPAWN_ACTIONS_CAP];
+static RewindSpawnOpenAction g_spawn_open_pool[REWIND_SPAWN_OPEN_POOL_CAP];
 
 static RewindSpawnActionsEntry *rewind_spawn_actions_find_locked(
     const posix_spawn_file_actions_t *fa) {
@@ -2094,13 +2451,31 @@ static RewindSpawnActionsEntry *rewind_spawn_actions_find_locked(
     return NULL;
 }
 
+static void rewind_spawn_free_opens_locked(RewindSpawnActionsEntry *slot) {
+    if (slot == NULL) {
+        return;
+    }
+    int idx = slot->first_open_idx;
+    while (idx >= 0 && (size_t)idx < REWIND_SPAWN_OPEN_POOL_CAP) {
+        RewindSpawnOpenAction *node = &g_spawn_open_pool[idx];
+        int next = node->next_idx;
+        memset(node, 0, sizeof(*node));
+        node->next_idx = -1;
+        idx = next;
+    }
+    slot->first_open_idx = -1;
+    slot->last_open_idx = -1;
+}
+
 static void rewind_spawn_record_init(const posix_spawn_file_actions_t *fa) {
     if (fa == NULL) {
         return;
     }
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
-    if (slot == NULL) {
+    if (slot != NULL) {
+        rewind_spawn_free_opens_locked(slot);
+    } else {
         for (size_t i = 0; i < REWIND_SPAWN_ACTIONS_CAP; i++) {
             if (!g_spawn_actions[i].in_use) {
                 slot = &g_spawn_actions[i];
@@ -2113,6 +2488,8 @@ static void rewind_spawn_record_init(const posix_spawn_file_actions_t *fa) {
         slot->key = fa;
         slot->in_use = true;
         slot->base_fd = -1;
+        slot->first_open_idx = -1;
+        slot->last_open_idx = -1;
     }
     rewind_unlock_spawn();
 }
@@ -2124,7 +2501,11 @@ static void rewind_spawn_record_destroy(const posix_spawn_file_actions_t *fa) {
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
     if (slot != NULL) {
+        rewind_spawn_free_opens_locked(slot);
         memset(slot, 0, sizeof(*slot));
+        slot->base_fd = -1;
+        slot->first_open_idx = -1;
+        slot->last_open_idx = -1;
     }
     rewind_unlock_spawn();
 }
@@ -2140,6 +2521,92 @@ static void rewind_spawn_record_fd_override(const posix_spawn_file_actions_t *fa
             slot->overridden_low_fds |= (1ULL << fd);
         } else if (fd >= 64) {
             slot->has_overridden_high_fd = true;
+        }
+    }
+    rewind_unlock_spawn();
+}
+
+static void rewind_spawn_record_open(const posix_spawn_file_actions_t *fa,
+                                     const char *path,
+                                     int oflag) {
+    if (fa == NULL || path == NULL || path[0] == '\0') {
+        return;
+    }
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
+    if (slot != NULL) {
+        int free_idx = -1;
+        for (size_t i = 0; i < REWIND_SPAWN_OPEN_POOL_CAP; i++) {
+            if (!g_spawn_open_pool[i].in_use) {
+                free_idx = (int)i;
+                break;
+            }
+        }
+        if (free_idx >= 0) {
+            RewindSpawnOpenAction *node = &g_spawn_open_pool[free_idx];
+            memset(node, 0, sizeof(*node));
+            node->in_use = true;
+            node->next_idx = -1;
+            node->oflag = oflag;
+            node->base_fd = -1;
+            if (path[0] == '/') {
+                size_t len = strnlen(path, sizeof(node->path));
+                if (len < sizeof(node->path)) {
+                    memcpy(node->path, path, len + 1u);
+                    node->anchored_abs = true;
+                } else {
+                    memcpy(node->path, path, sizeof(node->path) - 1u);
+                    node->path[sizeof(node->path) - 1u] = '\0';
+                    node->cwd_unresolved = true;
+                }
+            } else {
+                node->cwd_unresolved = slot->cwd_unresolved;
+                node->anchored_abs = slot->anchored_abs;
+                node->base_fd = slot->base_fd;
+                if (slot->cwd_unresolved || !slot->has_cwd_change || slot->dir_buf[0] == '\0') {
+                    size_t len = strnlen(path, sizeof(node->path));
+                    if (len < sizeof(node->path)) {
+                        memcpy(node->path, path, len + 1u);
+                    } else {
+                        memcpy(node->path, path, sizeof(node->path) - 1u);
+                        node->path[sizeof(node->path) - 1u] = '\0';
+                        node->cwd_unresolved = true;
+                    }
+                } else if (slot->anchored_abs) {
+                    if (!rewind_join_dir_path_internal(slot->dir_buf, path, node->path,
+                                                       sizeof(node->path), false)) {
+                        size_t len = strnlen(path, sizeof(node->path));
+                        size_t copy_len = len < sizeof(node->path) ? len : (sizeof(node->path) - 1u);
+                        memcpy(node->path, path, copy_len);
+                        node->path[copy_len] = '\0';
+                        node->cwd_unresolved = true;
+                    }
+                } else {
+                    size_t cur_len = strlen(slot->dir_buf);
+                    size_t add_len = strnlen(path, sizeof(node->path));
+                    bool need_slash = !(cur_len > 0u && slot->dir_buf[cur_len - 1u] == '/');
+                    size_t extra = (need_slash ? 1u : 0u) + add_len;
+                    if (add_len >= sizeof(node->path) || cur_len + extra >= sizeof(node->path)) {
+                        size_t copy_len = add_len < sizeof(node->path) ? add_len : (sizeof(node->path) - 1u);
+                        memcpy(node->path, path, copy_len);
+                        node->path[copy_len] = '\0';
+                        node->cwd_unresolved = true;
+                    } else {
+                        memcpy(node->path, slot->dir_buf, cur_len);
+                        if (need_slash) {
+                            node->path[cur_len++] = '/';
+                        }
+                        memcpy(node->path + cur_len, path, add_len + 1u);
+                    }
+                }
+            }
+            if (slot->first_open_idx < 0) {
+                slot->first_open_idx = free_idx;
+                slot->last_open_idx = free_idx;
+            } else {
+                g_spawn_open_pool[slot->last_open_idx].next_idx = free_idx;
+                slot->last_open_idx = free_idx;
+            }
         }
     }
     rewind_unlock_spawn();
@@ -2229,83 +2696,121 @@ static bool rewind_spawn_resolve_cwd_buf(const posix_spawn_file_actions_t *file_
         return getcwd(cwd_out, cwd_cap) != NULL && cwd_out[0] == '/';
     }
 
-    RewindSpawnActionsEntry snap;
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    size_t dir_cap = 0u;
+    size_t base_cap = 0u;
+    char *snap_dir = scratch_entered ? rewind_scratch_alloc(&dir_cap) : NULL;
+    char *base_dir = scratch_entered ? rewind_scratch_alloc(&base_cap) : NULL;
+    if (snap_dir == NULL || base_dir == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return false;
+    }
+
     bool found = false;
+    bool has_cwd_change = false;
+    bool cwd_unresolved = false;
+    bool anchored_abs = false;
+    int base_fd = -1;
+    snap_dir[0] = '\0';
+
     rewind_lock_spawn();
     RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(file_actions);
     if (slot != NULL) {
-        snap = *slot;
         found = true;
+        has_cwd_change = slot->has_cwd_change;
+        cwd_unresolved = slot->cwd_unresolved;
+        anchored_abs = slot->anchored_abs;
+        base_fd = slot->base_fd;
+        size_t dlen = strnlen(slot->dir_buf, dir_cap);
+        if (dlen >= dir_cap) {
+            cwd_unresolved = true;
+        } else {
+            memcpy(snap_dir, slot->dir_buf, dlen + 1u);
+        }
     }
     rewind_unlock_spawn();
 
-    if (!found || snap.cwd_unresolved) {
-        return false;
+    bool ok = false;
+    if (!found || cwd_unresolved) {
+        goto out;
     }
-    if (!snap.has_cwd_change) {
-        return getcwd(cwd_out, cwd_cap) != NULL && cwd_out[0] == '/';
+    if (!has_cwd_change) {
+        ok = getcwd(cwd_out, cwd_cap) != NULL && cwd_out[0] == '/';
+        goto out;
     }
-    if (snap.anchored_abs) {
-        size_t len = strnlen(snap.dir_buf, cwd_cap);
-        if (len == 0u || len >= cwd_cap || snap.dir_buf[0] != '/') {
-            return false;
+    if (anchored_abs) {
+        size_t len = strnlen(snap_dir, cwd_cap);
+        if (len == 0u || len >= cwd_cap || snap_dir[0] != '/') {
+            goto out;
         }
-        memcpy(cwd_out, snap.dir_buf, len + 1u);
-        return true;
+        memcpy(cwd_out, snap_dir, len + 1u);
+        ok = true;
+        goto out;
     }
 
-    char base_dir[4096];
-    if (snap.base_fd >= 0) {
-        if (!rewind_resolve_fd_path(snap.base_fd, base_dir, sizeof(base_dir))) {
-            return false;
+    if (base_fd >= 0) {
+        if (!rewind_resolve_fd_path(base_fd, base_dir, base_cap)) {
+            goto out;
         }
     } else {
-        if (getcwd(base_dir, sizeof(base_dir)) == NULL || base_dir[0] != '/') {
-            return false;
+        if (getcwd(base_dir, base_cap) == NULL || base_dir[0] != '/') {
+            goto out;
         }
     }
 
-    if (snap.dir_buf[0] == '\0') {
+    if (snap_dir[0] == '\0') {
         size_t blen = strnlen(base_dir, cwd_cap);
         if (blen == 0u || blen >= cwd_cap) {
-            return false;
+            goto out;
         }
         memcpy(cwd_out, base_dir, blen + 1u);
-        return true;
+        ok = true;
+        goto out;
     }
 
-    return rewind_join_dir_path_internal(base_dir, snap.dir_buf, cwd_out, cwd_cap, false);
+    ok = rewind_join_dir_path_internal(base_dir, snap_dir, cwd_out, cwd_cap, false);
+
+out:
+    rewind_scratch_leave(scratch_mark, scratch_entered);
+    return ok;
 }
 
-static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file_actions,
-                                          const char *path,
-                                          bool search_path) {
-    if (path == NULL || path[0] == '\0') {
-        return;
-    }
-    if (!rewind_trace_sink_ready()) {
-        return;
-    }
+static void rewind_trace_emit_posix_spawn_exec(const posix_spawn_file_actions_t *file_actions,
+                                                const char *path,
+                                                bool search_path) {
     if (path[0] == '/') {
         rewind_trace_emit_with_follow(REWIND_TRACE_OP_EXEC, path, true);
         return;
     }
 
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    if (!scratch_entered) {
+        return;
+    }
+
     if (!search_path || strchr(path, '/') != NULL) {
-        char spawn_cwd[4096];
-        char req_buf[4096];
-        if (rewind_spawn_resolve_cwd_buf(file_actions, spawn_cwd, sizeof(spawn_cwd)) &&
-            rewind_join_dir_path_internal(spawn_cwd, path, req_buf, sizeof(req_buf), false)) {
-            char target_buf[4096];
-            const char *resolved =
-                rewind_resolve_for_emit(req_buf, true, target_buf, sizeof(target_buf));
-            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, req_buf, resolved);
-            return;
+        size_t spawn_cap = 0u;
+        size_t req_cap = 0u;
+        size_t target_cap = 0u;
+        char *spawn_cwd = rewind_scratch_alloc(&spawn_cap);
+        char *req_buf = rewind_scratch_alloc(&req_cap);
+        char *target_buf = rewind_scratch_alloc(&target_cap);
+        if (spawn_cwd != NULL && req_buf != NULL && target_buf != NULL) {
+            if (rewind_spawn_resolve_cwd_buf(file_actions, spawn_cwd, spawn_cap) &&
+                rewind_join_dir_path_internal(spawn_cwd, path, req_buf, req_cap, false)) {
+                const char *resolved =
+                    rewind_resolve_for_emit(req_buf, true, target_buf, target_cap);
+                rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, req_buf, resolved);
+            } else {
+                int n = snprintf(req_buf, req_cap, "<unresolved-spawn-cwd>/%s", path);
+                if (n > 0) {
+                    rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, req_buf, NULL);
+                }
+            }
         }
-        int n = snprintf(req_buf, sizeof(req_buf), "<unresolved-spawn-cwd>/%s", path);
-        if (n > 0) {
-            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, req_buf, NULL);
-        }
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         return;
     }
 
@@ -2313,12 +2818,32 @@ static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file
      * against the caller's cwd, then passes "<dir_seg>/<file>" to __posix_spawn where
      * file_actions (chdir/fchdir) run before exec; on Linux glibc, file_actions execute
      * before PATH lookup so relative PATH entries resolve directly in spawn_cwd. */
-    char spawn_cwd[4096];
-    bool have_spawn_cwd = rewind_spawn_resolve_cwd_buf(file_actions, spawn_cwd, sizeof(spawn_cwd));
+    size_t spawn_cap = 0u;
+    size_t dir_cap = 0u;
+    size_t resolved_dir_cap = 0u;
+    size_t cand_cap = 0u;
+    size_t target_cap = 0u;
+    char *spawn_cwd = rewind_scratch_alloc(&spawn_cap);
+    char *dir_seg = rewind_scratch_alloc(&dir_cap);
+    char *resolved_dir = rewind_scratch_alloc(&resolved_dir_cap);
+    char *cand = rewind_scratch_alloc(&cand_cap);
+    char *target_buf = rewind_scratch_alloc(&target_cap);
 #if defined(__APPLE__)
-    char caller_cwd[4096];
-    bool have_caller_cwd = (getcwd(caller_cwd, sizeof(caller_cwd)) != NULL && caller_cwd[0] == '/');
+    size_t caller_cap = 0u;
+    char *caller_cwd = rewind_scratch_alloc(&caller_cap);
+    if (caller_cwd == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return;
+    }
+    bool have_caller_cwd = (getcwd(caller_cwd, caller_cap) != NULL && caller_cwd[0] == '/');
 #endif
+    if (spawn_cwd == NULL || dir_seg == NULL || resolved_dir == NULL ||
+        cand == NULL || target_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return;
+    }
+
+    bool have_spawn_cwd = rewind_spawn_resolve_cwd_buf(file_actions, spawn_cwd, spawn_cap);
     const char *path_env = getenv("PATH");
     if (path_env == NULL) {
         path_env = "/bin:/usr/bin";
@@ -2329,11 +2854,8 @@ static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file
     while (true) {
         const char *colon = strchr(cur, ':');
         size_t seg_len = colon != NULL ? (size_t)(colon - cur) : strlen(cur);
-        char dir_seg[4096];
-        char resolved_dir[4096];
-        char cand[4096];
 
-        if (seg_len < sizeof(dir_seg)) {
+        if (seg_len < dir_cap) {
             if (seg_len == 0u) {
                 dir_seg[0] = '.';
                 dir_seg[1] = '\0';
@@ -2343,14 +2865,14 @@ static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file
             }
 
             if (dir_seg[0] == '/') {
-                if (rewind_join_dir_path_internal(dir_seg, path, cand, sizeof(cand), false)) {
+                if (rewind_join_dir_path_internal(dir_seg, path, cand, cand_cap, false)) {
                     struct stat st;
                     if (rewind_raw_stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
                         access(cand, X_OK) == 0) {
-                        char target_buf[4096];
                         const char *resolved =
-                            rewind_resolve_for_emit(cand, true, target_buf, sizeof(target_buf));
+                            rewind_resolve_for_emit(cand, true, target_buf, target_cap);
                         rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, resolved);
+                        rewind_scratch_leave(scratch_mark, scratch_entered);
                         return;
                     }
                 }
@@ -2359,55 +2881,52 @@ static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file
 #if defined(__APPLE__)
                 if (have_caller_cwd &&
                     rewind_join_dir_path_internal(caller_cwd, dir_seg, resolved_dir,
-                                                  sizeof(resolved_dir), false) &&
-                    rewind_join_dir_path_internal(resolved_dir, path, cand, sizeof(cand), false)) {
+                                                  resolved_dir_cap, false) &&
+                    rewind_join_dir_path_internal(resolved_dir, path, cand, cand_cap, false)) {
                     struct stat st;
                     if (rewind_raw_stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
                         access(cand, X_OK) == 0) {
                         if (!have_spawn_cwd) {
-                            char unresolved_buf[4096];
                             int n = (strcmp(dir_seg, ".") == 0)
-                                ? snprintf(unresolved_buf, sizeof(unresolved_buf),
-                                           "<unresolved-spawn-cwd>/%s", path)
-                                : snprintf(unresolved_buf, sizeof(unresolved_buf),
-                                           "<unresolved-spawn-cwd>/%s/%s", dir_seg, path);
+                                ? snprintf(cand, cand_cap, "<unresolved-spawn-cwd>/%s", path)
+                                : snprintf(cand, cand_cap, "<unresolved-spawn-cwd>/%s/%s",
+                                           dir_seg, path);
                             if (n > 0) {
-                                rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, unresolved_buf, NULL);
+                                rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, NULL);
                             }
+                            rewind_scratch_leave(scratch_mark, scratch_entered);
                             return;
                         }
-                        char exec_dir[4096];
-                        char exec_cand[4096];
-                        if (rewind_join_dir_path_internal(spawn_cwd, dir_seg, exec_dir,
-                                                          sizeof(exec_dir), false) &&
-                            rewind_join_dir_path_internal(exec_dir, path, exec_cand,
-                                                          sizeof(exec_cand), false)) {
-                            char target_buf[4096];
+                        if (rewind_join_dir_path_internal(spawn_cwd, dir_seg, resolved_dir,
+                                                          resolved_dir_cap, false) &&
+                            rewind_join_dir_path_internal(resolved_dir, path, cand, cand_cap, false)) {
                             const char *resolved = rewind_resolve_for_emit(
-                                exec_cand, true, target_buf, sizeof(target_buf));
-                            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, exec_cand, resolved);
+                                cand, true, target_buf, target_cap);
+                            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, resolved);
+                            rewind_scratch_leave(scratch_mark, scratch_entered);
                             return;
                         }
                     }
                 }
 #else
                 if (!have_spawn_cwd) {
-                    int n = snprintf(cand, sizeof(cand), "<unresolved-spawn-cwd>/%s", path);
+                    int n = snprintf(cand, cand_cap, "<unresolved-spawn-cwd>/%s", path);
                     if (n > 0) {
                         rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, NULL);
                     }
+                    rewind_scratch_leave(scratch_mark, scratch_entered);
                     return;
                 }
                 if (rewind_join_dir_path_internal(spawn_cwd, dir_seg, resolved_dir,
-                                                  sizeof(resolved_dir), false) &&
-                    rewind_join_dir_path_internal(resolved_dir, path, cand, sizeof(cand), false)) {
+                                                  resolved_dir_cap, false) &&
+                    rewind_join_dir_path_internal(resolved_dir, path, cand, cand_cap, false)) {
                     struct stat st;
                     if (rewind_raw_stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
                         access(cand, X_OK) == 0) {
-                        char target_buf[4096];
                         const char *resolved =
-                            rewind_resolve_for_emit(cand, true, target_buf, sizeof(target_buf));
+                            rewind_resolve_for_emit(cand, true, target_buf, target_cap);
                         rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, resolved);
+                        rewind_scratch_leave(scratch_mark, scratch_entered);
                         return;
                     }
                 }
@@ -2421,14 +2940,151 @@ static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file
         cur = colon + 1;
     }
 
-    char fallback_buf[4096];
     if (!have_spawn_cwd && (has_relative_entry || file_actions != NULL)) {
-        if (snprintf(fallback_buf, sizeof(fallback_buf), "<unresolved-spawn-cwd>/%s", path) > 0) {
-            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, fallback_buf, NULL);
+        if (snprintf(cand, cand_cap, "<unresolved-spawn-cwd>/%s", path) > 0) {
+            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, NULL);
         }
-    } else if (snprintf(fallback_buf, sizeof(fallback_buf), "<unresolved-path>/%s", path) > 0) {
-        rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, fallback_buf, NULL);
+    } else if (snprintf(cand, cand_cap, "<unresolved-path>/%s", path) > 0) {
+        rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, NULL);
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
+}
+
+static void rewind_trace_emit_posix_spawn_opens(const posix_spawn_file_actions_t *file_actions) {
+    if (file_actions == NULL) {
+        return;
+    }
+    bool scratch_entered = false;
+    size_t scratch_mark = rewind_scratch_enter(&scratch_entered);
+    if (!scratch_entered) {
+        return;
+    }
+    size_t act_cap = 0u;
+    size_t req_cap = 0u;
+    size_t base_cap = 0u;
+    size_t target_cap = 0u;
+    char *act_path = rewind_scratch_alloc(&act_cap);
+    char *req_buf = rewind_scratch_alloc(&req_cap);
+    char *base_dir = rewind_scratch_alloc(&base_cap);
+    char *target_buf = rewind_scratch_alloc(&target_cap);
+    if (act_path == NULL || req_buf == NULL || base_dir == NULL || target_buf == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
+        return;
+    }
+
+    int cur_idx = -1;
+    for (size_t step = 0; step < REWIND_SPAWN_OPEN_POOL_CAP; step++) {
+        int oflag = 0;
+        bool cwd_unresolved = false;
+        bool anchored_abs = false;
+        int base_fd = -1;
+        bool have_action = false;
+
+        rewind_lock_spawn();
+        RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(file_actions);
+        if (step == 0u) {
+            cur_idx = (slot != NULL) ? slot->first_open_idx : -1;
+        }
+        if (slot != NULL && cur_idx >= 0 && (size_t)cur_idx < REWIND_SPAWN_OPEN_POOL_CAP) {
+            const RewindSpawnOpenAction *node = &g_spawn_open_pool[cur_idx];
+            if (node->in_use) {
+                oflag = node->oflag;
+                cwd_unresolved = node->cwd_unresolved;
+                anchored_abs = node->anchored_abs;
+                base_fd = node->base_fd;
+                size_t plen = strnlen(node->path, act_cap);
+                if (plen < act_cap) {
+                    memcpy(act_path, node->path, plen + 1u);
+                } else {
+                    memcpy(act_path, node->path, act_cap - 1u);
+                    act_path[act_cap - 1u] = '\0';
+                    cwd_unresolved = true;
+                }
+                cur_idx = node->next_idx;
+                have_action = true;
+            }
+        }
+        rewind_unlock_spawn();
+
+        if (!have_action) {
+            break;
+        }
+
+        uint8_t opcode = rewind_open_opcode(oflag);
+        bool follow_last = rewind_open_follow_last(oflag);
+        if (cwd_unresolved) {
+            if (snprintf(req_buf, req_cap, "<unresolved-spawn-cwd>/%s", act_path) > 0) {
+                rewind_trace_emit_pair(opcode, req_buf, NULL);
+            }
+        } else if (anchored_abs) {
+            const char *resolved =
+                rewind_resolve_for_emit(act_path, follow_last, target_buf, target_cap);
+            rewind_trace_emit_pair(opcode, act_path, resolved);
+        } else {
+            bool have_base = false;
+            if (base_fd >= 0) {
+                have_base = rewind_resolve_fd_path(base_fd, base_dir, base_cap);
+            } else {
+                have_base = (getcwd(base_dir, base_cap) != NULL && base_dir[0] == '/');
+            }
+            if (have_base &&
+                rewind_join_dir_path_internal(base_dir, act_path, req_buf, req_cap, false)) {
+                const char *resolved =
+                    rewind_resolve_for_emit(req_buf, follow_last, target_buf, target_cap);
+                rewind_trace_emit_pair(opcode, req_buf, resolved);
+            } else if (snprintf(req_buf, req_cap, "<unresolved-spawn-cwd>/%s", act_path) > 0) {
+                rewind_trace_emit_pair(opcode, req_buf, NULL);
+            }
+        }
+    }
+
+    rewind_scratch_leave(scratch_mark, scratch_entered);
+}
+
+static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file_actions,
+                                          const char *path,
+                                          bool search_path) {
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    if (!rewind_trace_sink_ready()) {
+        return;
+    }
+    rewind_trace_emit_posix_spawn_exec(file_actions, path, search_path);
+    rewind_trace_emit_posix_spawn_opens(file_actions);
+}
+
+static const char *rewind_resolve_open_req_scratch(const char *path,
+                                                   int dirfd,
+                                                   bool use_at,
+                                                   bool *entered_out,
+                                                   size_t *mark_out) {
+    *entered_out = false;
+    *mark_out = 0u;
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    if (path[0] == '/') {
+        return path;
+    }
+    *mark_out = rewind_scratch_enter(entered_out);
+    if (!*entered_out) {
+        return NULL;
+    }
+    size_t req_cap = 0u;
+    char *req_buf = rewind_scratch_alloc(&req_cap);
+    if (req_buf == NULL) {
+        rewind_scratch_leave(*mark_out, *entered_out);
+        *entered_out = false;
+        return NULL;
+    }
+    const char *res = use_at ? rewind_resolve_at_path(dirfd, path, req_buf, req_cap)
+                             : rewind_resolve_cwd_path(path, req_buf, req_cap);
+    if (res == NULL) {
+        rewind_scratch_leave(*mark_out, *entered_out);
+        *entered_out = false;
+    }
+    return res;
 }
 
 #if defined(__APPLE__)
@@ -2495,12 +3151,14 @@ static int rewind_open(const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2512,6 +3170,7 @@ static int rewind_open(const char *path, int oflag, ...) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fd;
 }
 
@@ -2524,12 +3183,14 @@ static int rewind_openat(int dirfd, const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
-        effective_req = rewind_resolve_at_path(dirfd, path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, dirfd, true, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2541,18 +3202,21 @@ static int rewind_openat(int dirfd, const char *path, int oflag, ...) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fd;
 }
 
 extern FILE *rewind_darwin_fopen(const char *path, const char *mode) __asm("_fopen");
 
 static FILE *rewind_fopen(const char *path, const char *mode) {
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2566,16 +3230,19 @@ static FILE *rewind_fopen(const char *path, const char *mode) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fp;
 }
 
 static FILE *rewind_fopen_plain(const char *path, const char *mode) {
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2589,6 +3256,7 @@ static FILE *rewind_fopen_plain(const char *path, const char *mode) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fp;
 }
 
@@ -2647,6 +3315,7 @@ static int rewind_posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *f
     int rc = posix_spawn_file_actions_addopen(file_actions, fd, path, oflag, mode);
     if (rc == 0) {
         int saved_errno = errno;
+        rewind_spawn_record_open(file_actions, path, oflag);
         rewind_spawn_record_fd_override(file_actions, fd);
         errno = saved_errno;
     }
@@ -2769,7 +3438,7 @@ static int rewind_dup2(int oldfd, int newfd) {
     RewindFdGuard guard;
     rewind_init_fd_guard(&guard);
     if (oldfd != newfd) {
-        rewind_prepare_single_fd_op_locked(newfd, &guard);
+        rewind_prepare_single_fd_op_locked(newfd, oldfd, &guard);
     }
     rc = dup2(oldfd, newfd);
     if (guard.invalidated_trace_fd >= 0 || guard.target_header_fd >= 0) {
@@ -2838,19 +3507,22 @@ int open(const char *path, int oflag, ...) {
     }
 
     rewind_real_open_t real_fn;
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         real_fn = resolve_real_open();
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     } else {
         real_fn = resolve_real_open();
     }
     if (real_fn == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         errno = ENOSYS;
         return -1;
     }
@@ -2862,6 +3534,7 @@ int open(const char *path, int oflag, ...) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fd;
 }
 
@@ -2877,19 +3550,22 @@ int openat(int dirfd, const char *path, int oflag, ...) {
     }
 
     rewind_real_openat_t real_fn;
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         real_fn = resolve_real_openat();
-        effective_req = rewind_resolve_at_path(dirfd, path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, dirfd, true, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     } else {
         real_fn = resolve_real_openat();
     }
     if (real_fn == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         errno = ENOSYS;
         return -1;
     }
@@ -2901,25 +3577,29 @@ int openat(int dirfd, const char *path, int oflag, ...) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fd;
 }
 
 __attribute__((visibility("default")))
 FILE *fopen(const char *path, const char *mode) {
     rewind_real_fopen_t real_fn;
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         real_fn = resolve_real_fopen();
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     } else {
         real_fn = resolve_real_fopen();
     }
     if (real_fn == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         errno = ENOSYS;
         return NULL;
     }
@@ -2933,6 +3613,7 @@ FILE *fopen(const char *path, const char *mode) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fp;
 }
 
@@ -2973,19 +3654,22 @@ int open64(const char *path, int oflag, ...) {
     }
 
     rewind_real_open64_t real_fn;
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         real_fn = resolve_real_open64();
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     } else {
         real_fn = resolve_real_open64();
     }
     if (real_fn == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         errno = ENOSYS;
         return -1;
     }
@@ -2997,6 +3681,7 @@ int open64(const char *path, int oflag, ...) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fd;
 }
 
@@ -3012,19 +3697,22 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     }
 
     rewind_real_openat64_t real_fn;
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         real_fn = resolve_real_openat64();
-        effective_req = rewind_resolve_at_path(dirfd, path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, dirfd, true, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     } else {
         real_fn = resolve_real_openat64();
     }
     if (real_fn == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         errno = ENOSYS;
         return -1;
     }
@@ -3036,25 +3724,29 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fd;
 }
 
 __attribute__((visibility("default")))
 FILE *fopen64(const char *path, const char *mode) {
     rewind_real_fopen64_t real_fn;
-    char req_buf[4096];
+    bool scratch_entered = false;
+    size_t scratch_mark = 0u;
     const char *effective_req = NULL;
     if (!t_in_hook) {
         int saved_errno = errno;
         t_in_hook = 1;
         real_fn = resolve_real_fopen64();
-        effective_req = rewind_resolve_cwd_path(path, req_buf, sizeof(req_buf));
+        effective_req = rewind_resolve_open_req_scratch(
+            path, -1, false, &scratch_entered, &scratch_mark);
         t_in_hook = 0;
         errno = saved_errno;
     } else {
         real_fn = resolve_real_fopen64();
     }
     if (real_fn == NULL) {
+        rewind_scratch_leave(scratch_mark, scratch_entered);
         errno = ENOSYS;
         return NULL;
     }
@@ -3068,6 +3760,7 @@ FILE *fopen64(const char *path, const char *mode) {
         t_in_hook = 0;
         errno = saved_errno;
     }
+    rewind_scratch_leave(scratch_mark, scratch_entered);
     return fp;
 }
 
@@ -3183,6 +3876,7 @@ int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *file_actions,
     int rc = real_fn(file_actions, fd, path, oflag, mode);
     if (rc == 0) {
         int saved_errno = errno;
+        rewind_spawn_record_open(file_actions, path, oflag);
         rewind_spawn_record_fd_override(file_actions, fd);
         errno = saved_errno;
     }
@@ -3307,7 +4001,7 @@ int dup2(int oldfd, int newfd) {
     RewindFdGuard guard;
     rewind_init_fd_guard(&guard);
     if (oldfd != newfd) {
-        rewind_prepare_single_fd_op_locked(newfd, &guard);
+        rewind_prepare_single_fd_op_locked(newfd, oldfd, &guard);
     }
     rc = real_fn(oldfd, newfd);
     if (guard.invalidated_trace_fd >= 0 || guard.target_header_fd >= 0) {
@@ -3333,7 +4027,7 @@ int dup3(int oldfd, int newfd, int flags) {
     RewindFdGuard guard;
     rewind_init_fd_guard(&guard);
     if (oldfd != newfd) {
-        rewind_prepare_single_fd_op_locked(newfd, &guard);
+        rewind_prepare_single_fd_op_locked(newfd, oldfd, &guard);
     }
     rc = real_fn(oldfd, newfd, flags);
     if (guard.invalidated_trace_fd >= 0 || guard.target_header_fd >= 0) {
@@ -3342,6 +4036,37 @@ int dup3(int oldfd, int newfd, int flags) {
         rewind_finish_single_fd_op_locked(&guard, rc, intact);
         errno = saved_errno;
     }
+    pthread_cleanup_pop(1);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int unshare(int flags) {
+    rewind_real_unshare_t real_fn = resolve_real_unshare();
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if ((flags & CLONE_FILES) == 0) {
+        return real_fn(flags);
+    }
+    int rc = -1;
+    rewind_lock_trace_fd();
+    pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
+    int tfd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    int invalidated_tfd = rewind_invalidate_trace_fd_if_matches(tfd);
+    rc = real_fn(flags);
+    int saved_errno = errno;
+    if (rc == 0) {
+        atomic_store_explicit(&g_fd_table_unshared, true, memory_order_release);
+        rewind_mark_file_sink_incomplete_locked();
+        if (invalidated_tfd >= 0 && fcntl(invalidated_tfd, F_GETFD) >= 0) {
+            (void)rewind_raw_close(invalidated_tfd);
+        }
+    } else if (invalidated_tfd >= 0) {
+        rewind_handle_trace_fd_invalidation_locked(invalidated_tfd, rc, true);
+    }
+    errno = saved_errno;
     pthread_cleanup_pop(1);
     return rc;
 }
@@ -3360,7 +4085,7 @@ int close_range(unsigned int first, unsigned int last, int flags) {
     RewindRangeFdGuard guard;
     rewind_prepare_range_fd_op_locked(first, last, flags, &guard);
     rc = real_fn(first, last, flags);
-    if (guard.invalidated_trace_fd >= 0 || guard.header_in_range) {
+    if (guard.invalidated_trace_fd >= 0 || guard.header_in_range || guard.unshare_requested) {
         int saved_errno = errno;
         bool intact = rc < 0 && rewind_close_range_error_leaves_fd_intact(saved_errno);
         rewind_finish_range_fd_op_locked(&guard, rc, intact);

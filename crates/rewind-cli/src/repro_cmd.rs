@@ -464,7 +464,7 @@ impl ReproExecutor for JvmReproExecutor {
         let child = cmd
             .spawn()
             .context("failed to execute uninstrumented test command")?;
-        let mut guard = rewind_core::runner::ChildKillGuard::from_child(child);
+        let mut guard = rewind_core::runner::ChildKillGuard::from_group_leader(child);
         let wait = guard.wait_with_timeout(deadline)?;
         drop(guard);
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -2050,5 +2050,87 @@ exit 1
             rendered.contains("<unattributed> (java.lang.IllegalStateException)"),
             "rendered={rendered}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_10_uninstrumented_executor_kills_background_descendant_on_leader_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("rewind-agent-all.jar");
+        fs::write(&agent, b"fake").unwrap();
+        let work_dir = dir.path().join("ws");
+        fs::create_dir_all(&work_dir).unwrap();
+        let pid_file = dir.path().join("descendant.pid");
+        let java_bin = dir.path().join("fast_leader_java");
+        fs::write(
+            &java_bin,
+            format!(
+                r#"#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo "$!" > "{pid}"
+cat > "$REWIND_RUN_DIR/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"targetReached":true}}
+EOF
+exit 0
+"#,
+                pid = pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&java_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = ReproLaunchPlan {
+            task_path: ":test".to_string(),
+            target: "com.example.FastTest#t".to_string(),
+            failing_class: Some("com.example.FastTest".to_string()),
+            failing_method: Some("t".to_string()),
+            failing_fork: None,
+            test_order: Vec::new(),
+            jdk_version: None,
+            jdk_home: None,
+            executable: Some(java_bin.to_string_lossy().into_owned()),
+            jvm_args: Vec::new(),
+            classpath: Vec::new(),
+            system_properties: std::collections::BTreeMap::new(),
+            working_dir: Some(work_dir.to_string_lossy().into_owned()),
+            max_parallel_forks: None,
+            fork_every: None,
+            redacted_args_filtered: 0,
+            redacted_props_filtered: 0,
+            capsule_path: PathBuf::from("capsule-v1.json"),
+        };
+        let executor = JvmReproExecutor {
+            jobs: None,
+            expected_signature: None,
+            project_dir: dir.path().to_path_buf(),
+            store_dir: dir.path().join("runs"),
+            agent_jar_override: Some(agent),
+            cp_override: None,
+            trust_policy: None,
+            java_home_override: None,
+        };
+        let out = executor.run_uninstrumented(&plan).unwrap();
+        assert!(out.passed);
+        let child_pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let dead = (0..50).any(|_| {
+            let status = std::process::Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .status()
+                .unwrap();
+            if !status.success() {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        });
+        if !dead {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &child_pid.to_string()])
+                .status();
+        }
+        assert!(dead, "background descendant pid {child_pid} outlived group leader");
     }
 }

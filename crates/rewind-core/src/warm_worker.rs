@@ -294,8 +294,8 @@ fn is_jvm_warm_server_command(cmd_spec: &WorkerCommand) -> bool {
 }
 
 fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while !handle.is_finished() && Instant::now() < deadline {
+    let deadline = Instant::now().checked_add(timeout);
+    while !handle.is_finished() && deadline.is_some_and(|d| Instant::now() < d) {
         std::thread::sleep(Duration::from_millis(2));
     }
     if handle.is_finished() {
@@ -707,7 +707,14 @@ impl WarmWorkerClient {
             .wall_timeout_ms
             .saturating_add(watchdog_kill_grace_ms(self.wall_timeout_ms));
         let timeout = Duration::from_millis(ping_timeout_ms);
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            self.stdin_tx.take();
+            self.guard.kill_and_reap();
+            bail!(
+                "warm worker ping timeout {}ms exceeds representable Instant deadline",
+                ping_timeout_ms
+            );
+        };
         let mut skipped_lines: Vec<String> = Vec::new();
         if let Err(e) = self.send_request_with_deadline(
             &WarmWorkerRequest::Ping {
@@ -817,7 +824,14 @@ impl WarmWorkerClient {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> std::result::Result<WarmRunReply, WarmRunError> {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            self.stdin_tx.take();
+            self.guard.kill_and_reap();
+            return Err(WarmRunError::Transport(anyhow::anyhow!(
+                "warm worker run timeout {:?} exceeds representable Instant deadline",
+                timeout
+            )));
+        };
         let req_id = generate_request_id();
         self.send_request_with_deadline(
             &WarmWorkerRequest::Run {
@@ -4548,5 +4562,120 @@ run_dir = pathlib.Path(cfg["runDir"])
         assert_eq!(cold_seen["envSleepScale"], "0x");
         assert_eq!(cold_seen["cfgClockEpochMs"], 1_750_000_000_123_i64);
         assert_eq!(cold_seen["cfgClockEpoch"], "y2038");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_07_warm_worker_ping_and_run_reject_overflow_timeout_without_panicking() {
+        let cmd = WorkerCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "while IFS= read -r line; do case \"$line\" in *ping*) printf '{\"op\":\"pong\"}\\n' ;; esac; done".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd, u64::MAX).unwrap();
+        // Depending on platform Instant bounds, Duration::from_millis(u64::MAX) may fit in
+        // Instant (Timespec i64 secs -> Ok) or overflow (None -> Err), but must never panic.
+        if let Err(ping_err) = client.ping() {
+            assert!(
+                ping_err.to_string().contains("exceeds representable Instant"),
+                "{ping_err}"
+            );
+        }
+        join_thread_bounded(std::thread::spawn(|| {}), Duration::from_secs(u64::MAX));
+
+        let mut client2 = WarmWorkerClient::spawn_with_timeout(&cmd, 5_000).unwrap();
+        client2.ping().unwrap();
+        let cfg = WorkerConfig {
+            run_id: "r1".to_string(),
+            run_dir: "/tmp/r1".to_string(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: "t".to_string(),
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: true,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
+        };
+        let run_err = client2
+            .run_reply(&cfg, &BTreeMap::new(), Duration::from_secs(u64::MAX))
+            .expect_err("Duration::from_secs(u64::MAX) must return Err, not panic");
+        assert!(
+            run_err.to_string().contains("exceeds representable Instant"),
+            "{run_err}"
+        );
     }
 }

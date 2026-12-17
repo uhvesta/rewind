@@ -725,6 +725,36 @@ mod child_group {
             None
         }
     }
+
+    /// Block until `pid` has exited WITHOUT reaping it (`WNOWAIT`), returning `Some(true)` on
+    /// exit, `Some(false)` if interrupted while `pid` is still running (`EINTR`), or `None`
+    /// where unsupported / on error.
+    pub(super) fn wait_exited_unreaped(pid: u32) -> Option<bool> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            const P_PID: u32 = 1;
+            const WEXITED: i32 = 4;
+            #[cfg(target_os = "macos")]
+            const WNOWAIT: i32 = 0x20;
+            #[cfg(not(target_os = "macos"))]
+            const WNOWAIT: i32 = 0x0100_0000;
+            let mut info = SigInfoBuf([0; 64]);
+            let rc = unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT) };
+            if rc == 0 {
+                return Some(info.0[0] != 0);
+            }
+            match exited_unreaped(pid) {
+                Some(false) => Some(false),
+                Some(true) => Some(true),
+                None => None,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
 }
 
 /// RAII guard that keeps a child's piped stdin open and kills + reaps the child on drop or timeout.
@@ -849,14 +879,58 @@ impl ChildKillGuard {
         }
     }
 
+    /// Wait for the child leader to exit (without a timeout), kill its process group before
+    /// reaping when `group_leader` is true, and return its `ExitStatus`.
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(std::io::Error::other("child process handle is absent"));
+        };
+        let pid = child.id();
+        #[cfg(unix)]
+        let mut killed_before_reap = false;
+        #[cfg(unix)]
+        if self.group_leader && !self.leader_reaped {
+            loop {
+                match child_group::wait_exited_unreaped(pid) {
+                    Some(true) => {
+                        child_group::kill_group(pid);
+                        killed_before_reap = true;
+                        break;
+                    }
+                    Some(false) => continue,
+                    None => break,
+                }
+            }
+        }
+        let status = child.wait()?;
+        #[cfg(unix)]
+        if self.group_leader && !self.leader_reaped {
+            if !killed_before_reap {
+                child_group::kill_group(pid);
+            }
+            self.leader_reaped = true;
+        }
+        #[cfg(not(unix))]
+        {
+            self.leader_reaped = true;
+        }
+        Ok(status)
+    }
+
     pub fn wait_with_timeout(&mut self, timeout: std::time::Duration) -> Result<WaitOutcome> {
         if self.child.is_none() {
             anyhow::bail!("child process handle is absent");
         }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            self.kill_and_reap();
+            anyhow::bail!(
+                "wall-clock timeout {:?} exceeds representable Instant deadline",
+                timeout
+            );
+        };
         if let Some(status) = self.try_wait()? {
             return Ok(WaitOutcome::Exited(status));
         }
-        let deadline = Instant::now() + timeout;
         if let Some(notify) = self.exit_notify.clone() {
             let (lock, cvar) = &*notify;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -9520,6 +9594,45 @@ fi
         }
         assert!(survived, "only the child itself is killed, not processes of our own group");
         assert!(kill_group_test_gone_within(grandchild, Duration::from_secs(10)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_07_wait_with_timeout_rejects_overflow_without_panicking() {
+        use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut guard = ChildKillGuard::from_group_leader(child);
+        let err = guard
+            .wait_with_timeout(Duration::from_secs(u64::MAX))
+            .expect_err("overflowing timeout must return Err, not panic");
+        assert!(
+            err.to_string().contains("exceeds representable Instant"),
+            "{err}"
+        );
+        assert!(
+            kill_group_test_gone_within(pid, Duration::from_secs(10)),
+            "child must be killed and reaped when timeout overflows"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_06_wait_kills_group_descendants_when_leader_exits() {
+        use std::time::Duration;
+        let (child, grandchild) = kill_group_test_spawn("sleep 300 & echo $!; exit 0", true);
+        let mut guard = ChildKillGuard::from_group_leader(child);
+        let status = guard.wait().unwrap();
+        assert!(status.success());
+        assert!(
+            kill_group_test_gone_within(grandchild, Duration::from_secs(10)),
+            "grandchild {grandchild} survived ChildKillGuard::wait"
+        );
     }
 
     #[test]

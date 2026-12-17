@@ -1009,6 +1009,7 @@ class LockState:
     waiters: deque[int] = field(default_factory=deque)
     preactivated_fallback: bool = False
     preactivated_fallback_count: int = 0
+    synced_to_fallback: bool = False
     release_vc: list[int] = field(default_factory=list)
 
 
@@ -2029,6 +2030,7 @@ class RewindScheduler:
         self._sem_states: dict[int, SemaphoreState] = {}
         self._barrier_states: dict[int, BarrierState] = {}
         self._lock_objects: list[Any] = []  # keep strong refs while session is active
+        self._lock_objs_by_id: dict[int, Any] = {}
 
         # Watchdog state
         self._watchdog_stop = _orig.orig_Event()
@@ -2649,6 +2651,7 @@ class RewindScheduler:
             self._abort_requested = True
             self._finished = True
             self._in_turbo_prefix = False
+            self._sync_outstanding_locks_to_fallback_locked()
             self._active_tid = None
             for t in self._threads.values():
                 t.cond.notify_all()
@@ -2972,6 +2975,7 @@ class RewindScheduler:
             aborted_early = self._abort_requested
             self._finished = True
             self._in_turbo_prefix = False
+            self._sync_outstanding_locks_to_fallback_locked()
             if self.result_status is None:
                 if isinstance(exc, RewindAbortError):
                     # Status should already be set; fallback to error if not
@@ -3237,6 +3241,7 @@ class RewindScheduler:
 
     def _clear_heavy_state_after_finish(self) -> None:
         self._lock_objects.clear()
+        self._lock_objs_by_id.clear()
         self._race_obj_keepalive.clear()
         if self.pass_fast or self.exit_on_hang:
             self._race_accesses.clear()
@@ -9380,6 +9385,7 @@ class RewindScheduler:
         st = self._lock_states.get(key)
         if st is None:
             self._lock_objects.append(lock_obj)
+            self._lock_objs_by_id[key] = lock_obj
             st = LockState(res_id=self._alloc_res_id("lock"), is_reentrant=is_reentrant)
             if not is_reentrant:
                 fb = getattr(lock_obj, "_fallback", None)
@@ -9393,17 +9399,21 @@ class RewindScheduler:
                     if mt is not None and st.res_id not in mt.holds:
                         mt.holds.append(st.res_id)
             else:
-                fb_count = int(getattr(lock_obj, "_fallback_count", 0) or 0)
+                fb_count = int(getattr(lock_obj, "_detached_count", 0) or 0)
+                owner_ident = getattr(lock_obj, "_detached_owner_ident", None) if fb_count > 0 else None
+                if fb_count <= 0:
+                    fb_count = int(getattr(lock_obj, "_fallback_count", 0) or 0)
+                    owner_ident = getattr(lock_obj, "_fallback_owner_ident", None) if fb_count > 0 else None
                 if fb_count <= 0:
                     fb = getattr(lock_obj, "_fallback", None)
                     if fb is not None:
                         try:
                             if fb._is_owned():
                                 fb_count = int(fb._recursion_count() or 1)
+                                owner_ident = getattr(lock_obj, "_fallback_owner_ident", None)
                         except Exception:
                             pass
                 if fb_count > 0:
-                    owner_ident = getattr(lock_obj, "_fallback_owner_ident", None)
                     mt = self._os_to_managed.get(owner_ident) if owner_ident is not None else None
                     st.owner = mt.tid if mt is not None else -1
                     st.count = fb_count
@@ -9413,6 +9423,38 @@ class RewindScheduler:
                         mt.holds.append(st.res_id)
             self._lock_states[key] = st
         return st
+
+    def _sync_outstanding_locks_to_fallback_locked(self) -> None:
+        """Preserve held lock ownership/recursion onto underlying fallback primitives on session exit."""
+        for key, st in self._lock_states.items():
+            if st.owner is None or st.synced_to_fallback:
+                continue
+            lock_obj = self._lock_objs_by_id.get(key)
+            if lock_obj is None:
+                continue
+            sync_fn = getattr(lock_obj, "_sync_from_scheduler", None)
+            if sync_fn is None:
+                continue
+            owner_mt = self._threads.get(st.owner)
+            if owner_mt is not None and owner_mt.os_thread_ident is not None:
+                owner_ident: int | None = owner_mt.os_thread_ident
+            else:
+                owner_ident = getattr(lock_obj, "_fallback_owner_ident", None)
+            if st.is_reentrant:
+                sync_fn(
+                    count=max(1, int(st.count or 1)),
+                    owner_ident=owner_ident,
+                    preactivated_count=(
+                        st.preactivated_fallback_count if st.preactivated_fallback else 0
+                    ),
+                )
+            else:
+                sync_fn(
+                    locked=True,
+                    owner_ident=owner_ident,
+                    preactivated=st.preactivated_fallback,
+                )
+            st.synced_to_fallback = True
 
     def _release_preactivated_fallback_locked(self, lock_obj: Any, st: LockState) -> None:
         if not st.preactivated_fallback:
@@ -9701,7 +9743,12 @@ class RewindScheduler:
             ):
                 return False
 
-            if self.detect_lock_cycles and blocking and not self._in_turbo_prefix:
+            if (
+                self.detect_lock_cycles
+                and blocking
+                and (timeout is None or timeout == -1 or timeout > 0)
+                and not self._in_turbo_prefix
+            ):
                 for held_res in caller.holds:
                     if held_res != st.res_id:
                         self._record_lock_order_edge_locked(

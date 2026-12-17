@@ -3480,6 +3480,7 @@ public final class RewindHooks {
     }
 
     public static int tlrNextInt(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
         if (!RewindScheduler.isActive()) return tlr.nextInt();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextInt();
@@ -3488,6 +3489,10 @@ public final class RewindHooks {
     }
 
     public static int tlrNextInt(ThreadLocalRandom tlr, int bound) {
+        if (tlr == null) throw new NullPointerException();
+        if (bound <= 0) {
+            throw new IllegalArgumentException("bound must be positive");
+        }
         if (!RewindScheduler.isActive()) return tlr.nextInt(bound);
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextInt(bound);
@@ -3496,14 +3501,19 @@ public final class RewindHooks {
     }
 
     public static int tlrNextInt(ThreadLocalRandom tlr, int origin, int bound) {
+        if (tlr == null) throw new NullPointerException();
+        if (origin >= bound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
         if (!RewindScheduler.isActive()) return tlr.nextInt(origin, bound);
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextInt(origin, bound);
         recordEntropyManifest(1L);
-        return origin + sched.nextUserInt(bound - origin);
+        return sched.nextUserIntRange(origin, bound);
     }
 
     public static long tlrNextLong(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
         if (!RewindScheduler.isActive()) return tlr.nextLong();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextLong();
@@ -3512,6 +3522,10 @@ public final class RewindHooks {
     }
 
     public static long tlrNextLong(ThreadLocalRandom tlr, long bound) {
+        if (tlr == null) throw new NullPointerException();
+        if (bound <= 0L) {
+            throw new IllegalArgumentException("bound must be positive");
+        }
         if (!RewindScheduler.isActive()) return tlr.nextLong(bound);
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextLong(bound);
@@ -3519,7 +3533,20 @@ public final class RewindHooks {
         return sched.nextUserLongBound(bound);
     }
 
+    public static long tlrNextLong(ThreadLocalRandom tlr, long origin, long bound) {
+        if (tlr == null) throw new NullPointerException();
+        if (origin >= bound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive()) return tlr.nextLong(origin, bound);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return tlr.nextLong(origin, bound);
+        recordEntropyManifest(1L);
+        return sched.nextUserLongRange(origin, bound);
+    }
+
     public static double tlrNextDouble(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
         if (!RewindScheduler.isActive()) return tlr.nextDouble();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextDouble();
@@ -3527,7 +3554,64 @@ public final class RewindHooks {
         return sched.nextUserDouble();
     }
 
+    public static double tlrNextDouble(ThreadLocalRandom tlr, double bound) {
+        if (tlr == null) throw new NullPointerException();
+        if (!Double.isFinite(bound) || !(bound > 0.0)) {
+            throw new IllegalArgumentException("bound must be positive");
+        }
+        if (!RewindScheduler.isActive()) return tlr.nextDouble(bound);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return tlr.nextDouble(bound);
+        recordEntropyManifest(1L);
+        double r = sched.nextUserDouble() * bound;
+        if (r >= bound) {
+            r = Math.nextDown(bound);
+        }
+        return r;
+    }
+
+    public static double tlrNextDouble(ThreadLocalRandom tlr, double origin, double bound) {
+        if (tlr == null) throw new NullPointerException();
+        if (!Double.isFinite(origin) || !Double.isFinite(bound) || !(origin < bound)) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        if (!RewindScheduler.isActive()) return tlr.nextDouble(origin, bound);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return tlr.nextDouble(origin, bound);
+        recordEntropyManifest(1L);
+        double r = sched.nextUserDouble();
+        double diff = bound - origin;
+        if (Double.isInfinite(diff)) {
+            r = 2.0 * (0.5 * origin + r * (0.5 * bound - 0.5 * origin));
+        } else {
+            r = origin + r * diff;
+        }
+        if (r >= bound) {
+            r = Math.nextDown(bound);
+        }
+        return r;
+    }
+
+    public static float tlrNextFloat(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
+        if (!RewindScheduler.isActive()) return tlr.nextFloat();
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return tlr.nextFloat();
+        recordEntropyManifest(1L);
+        return sched.nextUserFloat();
+    }
+
+    public static double tlrNextGaussian(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
+        if (!RewindScheduler.isActive()) return tlr.nextGaussian();
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return tlr.nextGaussian();
+        recordEntropyManifest(1L);
+        return sched.nextUserGaussian();
+    }
+
     public static boolean tlrNextBoolean(ThreadLocalRandom tlr) {
+        if (tlr == null) throw new NullPointerException();
         if (!RewindScheduler.isActive()) return tlr.nextBoolean();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextBoolean();

@@ -260,6 +260,20 @@ pub enum ExtraOutputSnapshot {
     Absent,
 }
 
+/// State of the project's root `build/` directory at prefix snapshot capture time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RootBuildSnapshotState {
+    /// Root `build/` existed (and was not protected) and was cloned into `build_snapshot_dir`.
+    #[default]
+    Present,
+    /// Root `build/` did not exist at capture time; restore must remove any existing root `build/`.
+    Absent,
+    /// Root `build/` was excluded (e.g., protected nested Gradle project, symlink, or non-directory);
+    /// restore must leave it untouched.
+    Excluded,
+}
+
 /// Captured CoW snapshot of `build/` (and optional `.gradle/` plus subproject
 /// `*/build/` directories) after executing a prefix of Gradle tasks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -267,6 +281,8 @@ pub enum ExtraOutputSnapshot {
 pub struct BuildPrefixSnapshot {
     pub prefix_tasks: Vec<String>,
     pub build_snapshot_dir: PathBuf,
+    #[serde(default)]
+    pub root_build_state: RootBuildSnapshotState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradle_snapshot_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1090,14 +1106,27 @@ impl BuildPrefixSnapshotCache {
 
         let build_snap_dir = slot_dir.join("build");
         let mut total_ms = 0u64;
-        if build_dir.is_dir() {
-            if !crate::bisect_tasks::try_is_protected_build_dir(build_dir)? {
-                let outcome = clone_dir_cow(build_dir, &build_snap_dir)?;
-                total_ms += outcome.duration_ms;
+        let root_build_state = match fs::symlink_metadata(build_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => RootBuildSnapshotState::Absent,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to inspect root build dir '{}'", build_dir.display())
+                });
             }
-        } else {
-            fs::create_dir_all(&build_snap_dir)?;
-        }
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    if !crate::bisect_tasks::try_is_protected_build_dir(build_dir)? {
+                        let outcome = clone_dir_cow(build_dir, &build_snap_dir)?;
+                        total_ms += outcome.duration_ms;
+                        RootBuildSnapshotState::Present
+                    } else {
+                        RootBuildSnapshotState::Excluded
+                    }
+                } else {
+                    RootBuildSnapshotState::Excluded
+                }
+            }
+        };
 
         let gradle_snap_dir = match gradle_dir {
             Some(g) if g.is_dir() => {
@@ -1245,6 +1274,7 @@ impl BuildPrefixSnapshotCache {
         let snap = BuildPrefixSnapshot {
             prefix_tasks: prefix_tasks.to_vec(),
             build_snapshot_dir: build_snap_dir,
+            root_build_state,
             gradle_snapshot_dir: gradle_snap_dir,
             subproject_build_snapshots,
             extra_output_snapshots,
@@ -1352,27 +1382,47 @@ impl BuildPrefixSnapshotCache {
         let mut planned: Vec<PlannedRestoreAction> = Vec::new();
         let mut planned_dsts: BTreeSet<PathBuf> = BTreeSet::new();
 
-        if snap.build_snapshot_dir.is_dir() {
-            let rel_build = Path::new("build");
-            let (src_clean, dst_clean) = crate::bisect_tasks::validate_and_resolve_cow_restore_paths(
-                &snap.build_snapshot_dir,
-                &project_root_canon,
-                rel_build,
-            )?;
-            ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
-            if !crate::bisect_tasks::try_is_protected_build_dir(&dst_clean)? {
-                if !planned_dsts.insert(dst_clean.clone()) {
-                    bail!(
-                        "duplicate snapshot restore destination '{}'",
-                        dst_clean.display()
-                    );
+        match snap.root_build_state {
+            RootBuildSnapshotState::Present => {
+                let rel_build = Path::new("build");
+                let (src_clean, dst_clean) =
+                    crate::bisect_tasks::validate_and_resolve_cow_restore_paths(
+                        &snap.build_snapshot_dir,
+                        &project_root_canon,
+                        rel_build,
+                    )?;
+                ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
+                if !crate::bisect_tasks::try_is_protected_build_dir(&dst_clean)? {
+                    if !planned_dsts.insert(dst_clean.clone()) {
+                        bail!(
+                            "duplicate snapshot restore destination '{}'",
+                            dst_clean.display()
+                        );
+                    }
+                    planned.push(PlannedRestoreAction::Clone {
+                        src_clean,
+                        dst_clean,
+                        record_strategy: true,
+                    });
                 }
-                planned.push(PlannedRestoreAction::Clone {
-                    src_clean,
-                    dst_clean,
-                    record_strategy: true,
-                });
             }
+            RootBuildSnapshotState::Absent => {
+                let dst_clean = crate::bisect_tasks::validate_project_restore_destination(
+                    &project_root_canon,
+                    Path::new("build"),
+                )?;
+                ensure_existing_restore_destination_is_real_dir(&dst_clean)?;
+                if !crate::bisect_tasks::try_is_protected_build_dir(&dst_clean)? {
+                    if !planned_dsts.insert(dst_clean.clone()) {
+                        bail!(
+                            "duplicate snapshot restore destination '{}'",
+                            dst_clean.display()
+                        );
+                    }
+                    planned.push(PlannedRestoreAction::RemoveExisting { dst_clean });
+                }
+            }
+            RootBuildSnapshotState::Excluded => {}
         }
 
         if let Some(gradle_snap) = &snap.gradle_snapshot_dir {
@@ -1519,7 +1569,9 @@ impl BuildPrefixSnapshotCache {
                     }
                 }
                 PlannedRestoreAction::RemoveExisting { dst_clean } => {
+                    let started = Instant::now();
                     remove_existing_restore_dir(&dst_clean)?;
+                    total_ms += started.elapsed().as_millis() as u64;
                 }
                 PlannedRestoreAction::RestoreExtraFile { src_file, dst_file } => {
                     let started = Instant::now();
@@ -1734,7 +1786,7 @@ where
         .map(|opt| opt.expect("unbudgeted snapshot evaluation always yields an outcome"))
 }
 
-fn maybe_confirm_unsplit_turbo_pass<F>(
+fn maybe_confirm_unsplit_turbo_eval<F>(
     req: &AcceleratedEvalRequest<'_>,
     stats: &mut BuildSnapshotStats,
     remaining_runs: &mut Option<&mut usize>,
@@ -1746,9 +1798,10 @@ where
 {
     // Turbo snapshots only copy build/.gradle filesystem state across separate Gradle invocations,
     // so invocation-local JVM/Gradle state between prefix and suffix tasks is lost when split.
-    // Never accept a passing split or suffix-only evaluation under Turbo without confirming the
-    // full unsplit order cleanly so a real failure cannot be concealed as `failing_order_passed`.
-    if req.snapshot.mode != SnapshotMode::Turbo || !split_eval.passed {
+    // Never accept ANY split or suffix-only evaluation (pass OR fail) under Turbo without
+    // confirming the complete unsplit order cleanly so neither false passes nor split-induced
+    // failures are reported as authoritative.
+    if req.snapshot.mode != SnapshotMode::Turbo {
         return Ok(Some(split_eval));
     }
     if !try_consume_run(remaining_runs) {
@@ -1782,9 +1835,9 @@ where
     let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(3).max(1) as usize;
     let cache_lookup_min_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
     let req_ctx = SnapshotCacheContext::from_request(req)?;
-    let requires_unsplit_pass_confirm = req.snapshot.mode == SnapshotMode::Turbo;
-    let min_cache_hit_suffix_budget = if requires_unsplit_pass_confirm { 2 } else { 1 };
-    let min_split_budget = 2usize;
+    let requires_unsplit_turbo_confirm = req.snapshot.mode == SnapshotMode::Turbo;
+    let min_cache_hit_suffix_budget = if requires_unsplit_turbo_confirm { 2 } else { 1 };
+    let min_split_budget = if requires_unsplit_turbo_confirm { 3 } else { 2 };
 
     if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len, Some(&req_ctx)) {
         let snap = entry.snapshot.clone();
@@ -1828,7 +1881,7 @@ where
             }
 
             let suffix_eval = runner(&req.order[k..], false)?;
-            return maybe_confirm_unsplit_turbo_pass(
+            return maybe_confirm_unsplit_turbo_eval(
                 req,
                 stats,
                 &mut remaining_runs,
@@ -1851,7 +1904,13 @@ where
             stats.full_runs += 1;
             let prefix_eval = runner(prefix, true)?;
             if !prefix_eval.passed {
-                return Ok(Some(prefix_eval));
+                return maybe_confirm_unsplit_turbo_eval(
+                    req,
+                    stats,
+                    &mut remaining_runs,
+                    prefix_eval,
+                    &mut runner,
+                );
             }
 
             let build_dir = req.project_dir.join("build");
@@ -1876,7 +1935,7 @@ where
                 return Ok(None);
             }
             let suffix_eval = runner(&req.order[k..], false)?;
-            return maybe_confirm_unsplit_turbo_pass(
+            return maybe_confirm_unsplit_turbo_eval(
                 req,
                 stats,
                 &mut remaining_runs,
@@ -9304,5 +9363,400 @@ mod tests {
                 "inputs/link-openat2.txt",
             ]
         );
+    }
+
+    #[test]
+    fn ag_stat_01_turbo_confirms_split_failures_unsplit_and_respects_budget() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"ag01\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+
+        let turbo_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Turbo,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        // Case 1: Uncached split prefix failure `[":a", ":b"]` MUST still be confirmed against full
+        // unsplit order `[":a", ":b", ":c", ":d"]` under Turbo (spurious split fail -> real unsplit pass).
+        let cache_dir1 = tempdir().unwrap();
+        let mut cache1 = BuildPrefixSnapshotCache::new(cache_dir1.path().to_path_buf());
+        let mut stats1 = BuildSnapshotStats::default();
+        let full_order1 = vec![
+            ":a".to_string(),
+            ":b".to_string(),
+            ":c".to_string(),
+            ":d".to_string(),
+        ];
+        let mut calls1 = Vec::new();
+        let eval1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache1,
+            &mut stats1,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &full_order1,
+                gradle_args: &[],
+                output_files: &[],
+                order: &full_order1,
+                snapshot: &turbo_cfg,
+            },
+            |tasks, clean| {
+                calls1.push((tasks.to_vec(), clean));
+                let is_prefix_only = tasks.len() == 2 && tasks == [":a", ":b"];
+                Ok(TaskOrderEval {
+                    passed: !is_prefix_only,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if is_prefix_only {
+                        "Execution failed for task ':b': split-only failure".to_string()
+                    } else {
+                        String::new()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert!(
+            eval1.passed,
+            "Turbo must confirm uncached split prefix failure unsplit and observe real pass"
+        );
+        assert_eq!(
+            calls1,
+            vec![
+                (vec![":a".into(), ":b".into()], true),
+                (full_order1.clone(), true),
+            ]
+        );
+
+        // Case 2: Uncached split suffix failure AND cache-hit suffix failure MUST both be confirmed
+        // against the full unsplit order under Turbo.
+        let cache_dir2 = tempdir().unwrap();
+        let mut cache2 = BuildPrefixSnapshotCache::new(cache_dir2.path().to_path_buf());
+        let mut stats2 = BuildSnapshotStats::default();
+        let seed_order = vec![
+            ":prep".to_string(),
+            ":mid".to_string(),
+            ":ok1".to_string(),
+            ":ok2".to_string(),
+        ];
+        let mut calls2 = Vec::new();
+        let eval_uncached_suffix_fail = evaluate_task_order_with_snapshot_cache(
+            &mut cache2,
+            &mut stats2,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &seed_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &seed_order,
+                snapshot: &turbo_cfg,
+            },
+            |tasks, clean| {
+                calls2.push((tasks.to_vec(), clean));
+                let split_suffix_only = !clean;
+                Ok(TaskOrderEval {
+                    passed: !split_suffix_only,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if split_suffix_only {
+                        "Execution failed for task ':ok2': lost invocation-local state".to_string()
+                    } else {
+                        String::new()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert!(
+            eval_uncached_suffix_fail.passed,
+            "Turbo must confirm uncached split suffix failure unsplit"
+        );
+        assert_eq!(
+            calls2,
+            vec![
+                (vec![":prep".into(), ":mid".into()], true),
+                (vec![":ok1".into(), ":ok2".into()], false),
+                (seed_order.clone(), true),
+            ]
+        );
+
+        // Now reuse the cached `[":prep", ":mid"]` prefix on a different order whose suffix fails
+        // in split mode only; Turbo must confirm unsplit and accept the unsplit pass.
+        let hit_order = vec![
+            ":prep".to_string(),
+            ":mid".to_string(),
+            ":ok2".to_string(),
+            ":ok1".to_string(),
+        ];
+        calls2.clear();
+        let eval_cache_hit_suffix_fail = evaluate_task_order_with_snapshot_cache(
+            &mut cache2,
+            &mut stats2,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &hit_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &hit_order,
+                snapshot: &turbo_cfg,
+            },
+            |tasks, clean| {
+                calls2.push((tasks.to_vec(), clean));
+                let split_suffix_only = !clean;
+                Ok(TaskOrderEval {
+                    passed: !split_suffix_only,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if split_suffix_only {
+                        "Execution failed for task ':ok1': lost invocation-local state".to_string()
+                    } else {
+                        String::new()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert!(
+            eval_cache_hit_suffix_fail.passed,
+            "Turbo must confirm cache-hit suffix failure unsplit"
+        );
+        assert_eq!(
+            calls2,
+            vec![
+                (vec![":ok2".into(), ":ok1".into()], false),
+                (hit_order.clone(), true),
+            ]
+        );
+
+        // Case 3: Genuine failure occurring only unsplit (`split` fails differently or passes):
+        // confirmation returns the genuine unsplit failure, never stale split status.
+        let mut calls3 = Vec::new();
+        let eval_real_fail = evaluate_task_order_with_snapshot_cache(
+            &mut cache2,
+            &mut stats2,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &hit_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &hit_order,
+                snapshot: &turbo_cfg,
+            },
+            |tasks, clean| {
+                calls3.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if !clean {
+                        "split-suffix-error".to_string()
+                    } else {
+                        "unsplit-real-error".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert!(!eval_real_fail.passed);
+        assert_eq!(eval_real_fail.excerpt, "unsplit-real-error");
+
+        // Case 4: Budget constraints under Turbo:
+        // - Budget = 1 on cache-hit skips split+confirm (`min_cache_hit_suffix_budget = 2`) and runs full unsplit once.
+        // - Budget = 2 on uncached split skips split+confirm (`min_split_budget = 3`) and runs full unsplit once.
+        let mut rem_cache_1 = 1usize;
+        calls3.clear();
+        let res_b1 = evaluate_task_order_with_snapshot_cache_budgeted(
+            &mut cache2,
+            &mut stats2,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &hit_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &hit_order,
+                snapshot: &turbo_cfg,
+            },
+            &mut rem_cache_1,
+            |tasks, clean| {
+                calls3.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: clean,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap()
+        .expect("budget=1 on cache-hit runs unsplit directly instead of unconfirmed suffix");
+        assert!(res_b1.passed);
+        assert_eq!(rem_cache_1, 0);
+        assert_eq!(calls3, vec![(hit_order.clone(), true)]);
+
+        let uncached_order2 = vec![
+            ":x1".to_string(),
+            ":x2".to_string(),
+            ":x3".to_string(),
+            ":x4".to_string(),
+        ];
+        let mut rem_uncached_2 = 2usize;
+        calls3.clear();
+        let res_b2 = evaluate_task_order_with_snapshot_cache_budgeted(
+            &mut cache2,
+            &mut stats2,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &uncached_order2,
+                gradle_args: &[],
+                output_files: &[],
+                order: &uncached_order2,
+                snapshot: &turbo_cfg,
+            },
+            &mut rem_uncached_2,
+            |tasks, clean| {
+                calls3.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: clean && tasks.len() == 4,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap()
+        .expect("budget=2 on uncached split runs unsplit directly instead of unconfirmed split");
+        assert!(res_b2.passed);
+        assert_eq!(rem_uncached_2, 1);
+        assert_eq!(calls3, vec![(uncached_order2, true)]);
+
+        // Budget = 0 must return `Ok(None)` (inconclusive/budget exhausted).
+        let mut rem_zero = 0usize;
+        let res_b0 = evaluate_task_order_with_snapshot_cache_budgeted(
+            &mut cache2,
+            &mut stats2,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &hit_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &hit_order,
+                snapshot: &turbo_cfg,
+            },
+            &mut rem_zero,
+            |_, _| -> Result<TaskOrderEval> { unreachable!("budget 0 must not invoke runner") },
+        )
+        .unwrap();
+        assert!(res_b0.is_none());
+    }
+
+    #[test]
+    fn ag_stat_02_root_build_absent_present_excluded_states() {
+        let _env_lock = crate::runner::tests::lock_clear_no_cache();
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"ag02\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "// ok\n").unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let build_dir = proj.path().join("build");
+        assert!(!build_dir.exists());
+
+        // 1. Capture when root `build/` is absent: must record Absent and NOT create `slot/build`,
+        //    and restoring must remove any stale `build/` created after capture instead of leaving an
+        //    empty `build/` dir behind.
+        let prefix_absent = vec![":help".to_string()];
+        let out_files = vec!["build".to_string()];
+        let ctx_absent = SnapshotCacheContext::from_manual_capture(&build_dir);
+        let snap_absent = cache
+            .capture_prefix_snapshot_with_context(
+                &prefix_absent,
+                &build_dir,
+                None,
+                &out_files,
+                ctx_absent,
+                Some(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(snap_absent.root_build_state, RootBuildSnapshotState::Absent);
+        assert!(
+            !snap_absent.build_snapshot_dir.exists(),
+            "absent root build dir must not create an empty snapshot dir"
+        );
+
+        // Create a stale `build/` directory, then restore `snap_absent`: stale `build/` must be removed.
+        fs::create_dir_all(build_dir.join("stale")).unwrap();
+        fs::write(build_dir.join("stale/file.txt"), "stale").unwrap();
+        cache.restore_prefix_snapshot(&snap_absent, proj.path()).unwrap();
+        assert!(
+            !build_dir.exists(),
+            "restoring Absent snapshot must remove stale build/ and not materialize an empty dir"
+        );
+
+        // Exact cache-hit lookup on `evaluate_task_order_with_snapshot_cache` with `output_files = ["build"]`
+        // must report `"missing"` instead of `"sha256-tree:..."`.
+        let mut stats = BuildSnapshotStats::default();
+        let criu_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Criu,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+        let cache_hit_eval = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &prefix_absent,
+                gradle_args: &[],
+                output_files: &out_files,
+                order: &prefix_absent,
+                snapshot: &criu_cfg,
+            },
+            |_, _| -> Result<TaskOrderEval> {
+                unreachable!("exact prefix hit with cached_eval should reuse cached result")
+            },
+        )
+        .unwrap();
+        assert!(cache_hit_eval.passed);
+        assert_eq!(
+            cache_hit_eval.output_hashes.get("build").map(String::as_str),
+            Some("missing")
+        );
+        assert!(!build_dir.exists());
+
+        // Preflight safety: if `build` is replaced by a regular file (or symlink on Unix), restoring
+        // Absent must fail validation without deleting it.
+        fs::write(&build_dir, "not a directory").unwrap();
+        let non_dir_err = cache.restore_prefix_snapshot(&snap_absent, proj.path());
+        assert!(
+            non_dir_err.is_err(),
+            "restoring Absent over non-dir root build must fail preflight"
+        );
+        assert!(build_dir.is_file());
+        fs::remove_file(&build_dir).unwrap();
+
+        // 2. Capture when root `build/` IS an empty existing directory: must record Present and
+        //    re-materialize the empty directory on restore even after deletion.
+        fs::create_dir_all(&build_dir).unwrap();
+        let snap_present = cache
+            .capture_prefix_snapshot(&[":emptyBuild".to_string()], &build_dir, None)
+            .unwrap();
+        assert_eq!(snap_present.root_build_state, RootBuildSnapshotState::Present);
+        assert!(snap_present.build_snapshot_dir.is_dir());
+        fs::remove_dir_all(&build_dir).unwrap();
+        cache.restore_prefix_snapshot(&snap_present, proj.path()).unwrap();
+        assert!(
+            build_dir.is_dir(),
+            "Present empty build/ must materialize on restore"
+        );
+
+        // 3. Capture when root `build/` is protected/excluded (contains nested `settings.gradle`):
+        //    must record Excluded, leave protected directory untouched on restore.
+        fs::write(build_dir.join("settings.gradle"), "// protected nested project\n").unwrap();
+        let snap_excluded = cache
+            .capture_prefix_snapshot(&[":protectedBuild".to_string()], &build_dir, None)
+            .unwrap();
+        assert_eq!(snap_excluded.root_build_state, RootBuildSnapshotState::Excluded);
+        assert!(!snap_excluded.build_snapshot_dir.exists());
+        cache.restore_prefix_snapshot(&snap_excluded, proj.path()).unwrap();
+        assert!(build_dir.join("settings.gradle").is_file());
     }
 }

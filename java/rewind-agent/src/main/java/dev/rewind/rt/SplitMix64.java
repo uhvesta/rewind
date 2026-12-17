@@ -58,4 +58,26 @@ public final class SplitMix64 {
         }
         return (int) nextBound(Integer.toUnsignedLong(bound));
     }
+
+    /**
+     * Unbiased bounded integer in {@code [origin, bound)} using {@code long} range arithmetic.
+     */
+    public int nextIntRange(int origin, int bound) {
+        if (origin >= bound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        long range = (long) bound - (long) origin;
+        return origin + (int) nextBound(range);
+    }
+
+    /**
+     * Unbiased bounded 64-bit integer in {@code [origin, bound)} using unsigned width sampling.
+     */
+    public long nextLongRange(long origin, long bound) {
+        if (origin >= bound) {
+            throw new IllegalArgumentException("bound must be greater than origin");
+        }
+        long range = bound - origin;
+        return origin + nextBound(range);
+    }
 }

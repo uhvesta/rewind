@@ -520,7 +520,8 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
     let isolated_run_id = obs.isolated_run.as_ref().map(|r| r.record.run_id.clone());
     let failing_run_id = all_runs
         .iter()
-        .find(|r| !r.record.status.is_pass())
+        .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetFailure)
+        .or_else(|| all_runs.iter().find(|r| !r.record.status.is_pass()))
         .map(|r| r.record.run_id.clone());
 
     let signatures = collect_signatures(&all_runs, obs.extra_log.as_ref(), &obs.project_dir);
@@ -593,12 +594,9 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
 
     // 1b) HarnessError: the target class never loaded (not on the resolved classpath). Only when no
     // inspected run reached the target, so a class that loads in some probe is not misreported.
-    let any_valid = all_runs.iter().any(|r| {
-        matches!(
-            classify_outcome(&r.record),
-            OutcomeClass::TargetPass | OutcomeClass::TargetFailure
-        )
-    });
+    let any_valid = all_runs
+        .iter()
+        .any(|r| classify_outcome(&r.record).is_valid_run());
     if let Some((cnf_run, cnf)) = (!any_valid)
         .then(|| {
             all_runs
@@ -976,10 +974,66 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         };
     }
 
-    // 4) OutsideManagedBoundary: UnmanagedError, unmanaged_threads_observed > 0, !is_replayable(), or steps == 0.
+    // 3b) TargetNotReached (when no run reached the target validly, e.g. `0 tests collected` or
+    //     `target_reached == Some(false)`): never fall through to product-failure classification.
+    if !any_valid {
+        if let Some(nr_run) = all_runs
+            .iter()
+            .copied()
+            .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetNotReached)
+        {
+            diagnostics.push(format!(
+                "run {} did not reach target '{}' (target_not_reached): {}",
+                nr_run.record.run_id,
+                obs.target,
+                failure_summary(&nr_run.record)
+            ));
+            let nr_records: Vec<RunRecord> = all_runs
+                .iter()
+                .filter(|r| classify_outcome(&r.record) == OutcomeClass::TargetNotReached)
+                .map(|r| r.record.clone())
+                .collect();
+            if let Some(guidance) = crate::schema::no_tests_executed_guidance(&nr_records) {
+                diagnostics.push(guidance);
+            }
+            push_unique(
+                &mut next_commands,
+                format!("rewind inspect where {}", nr_run.record.run_id),
+            );
+            push_unique(
+                &mut next_commands,
+                format!("rewind inspect why-no-repro --target {}", obs.target),
+            );
+            return TriageReport {
+                category: TriageCategory::HarnessError,
+                target: obs.target.clone(),
+                summary: format!(
+                    "Target '{}' was not reached / executed no tests ({}); no product test execution occurred.",
+                    obs.target,
+                    failure_summary(&nr_run.record)
+                ),
+                runs_executed: obs.runs_executed,
+                order_dependent: false,
+                zero_steps,
+                unmanaged_threads_observed,
+                unmanaged_thread_names,
+                isolated_status,
+                isolated_run_id,
+                failing_run_id,
+                signatures,
+                recommended_verify_seeds: 0,
+                diagnostics,
+                next_commands,
+            };
+        }
+    }
+
+    // 4) OutsideManagedBoundary: InstrumentationAbort (UnmanagedError, Divergence, Error, linkage
+    //    corruption), unmanaged_threads_observed > 0, !is_replayable(), or steps == 0.
     let outside_boundary = !all_runs.is_empty()
         && all_runs.iter().any(|r| {
-            r.record.status == RunStatus::UnmanagedError
+            classify_outcome(&r.record) == OutcomeClass::InstrumentationAbort
+                || r.record.status == RunStatus::UnmanagedError
                 || r.record.unmanaged_threads_observed.unwrap_or(0) > 0
                 || !r.record.is_replayable()
                 || r.record.steps == 0
@@ -987,6 +1041,17 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         });
 
     if outside_boundary {
+        if let Some(abort_run) = all_runs
+            .iter()
+            .copied()
+            .find(|r| classify_outcome(&r.record) == OutcomeClass::InstrumentationAbort)
+        {
+            diagnostics.push(format!(
+                "run {} aborted at instrumentation boundary (instrumentation_abort): {}",
+                abort_run.record.run_id,
+                failure_summary(&abort_run.record)
+            ));
+        }
         if zero_steps {
             diagnostics.push(
                 "zero_steps=true (steps == 0): execution did not enter Rewind-managed steps"
@@ -1164,66 +1229,16 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         };
     }
 
-    let failing_obs = all_runs
+    // Dispatch strictly by OutcomeClass: deterministic/concurrency verdicts are restricted to
+    // validated `TargetFailure` outcomes; censored/non-target outcomes are never misclassified.
+    let target_fail_obs = all_runs
         .iter()
         .copied()
-        .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetFailure)
-        .or_else(|| all_runs.iter().copied().find(|r| !r.record.status.is_pass()));
-    if let Some(fail_obs) = failing_obs {
-        if classify_outcome(&fail_obs.record) == OutcomeClass::StepBudgetExhausted {
-            let budget = fail_obs.record.max_steps;
-            let higher_steps = budget
-                .saturating_mul(2)
-                .max(budget.saturating_add(1000))
-                .max(1000);
-            diagnostics.push(format!(
-                "run {} exhausted the step budget (--max-steps {}): censored search-limit stop, not a prove-eligible product failure",
-                fail_obs.record.run_id, budget
-            ));
-
-            push_unique(
-                &mut next_commands,
-                format!("rewind inspect where {}", fail_obs.record.run_id),
-            );
-            if fail_obs.record.granularity != "sync" {
-                push_unique(
-                    &mut next_commands,
-                    format!("rewind check --granularity sync -- {}", obs.target),
-                );
-            }
-            push_unique(
-                &mut next_commands,
-                format!("rewind check --max-steps {higher_steps} -- {}", obs.target),
-            );
-
-            return TriageReport {
-                category: TriageCategory::StepBudgetExhausted,
-                target: obs.target.clone(),
-                summary: format!(
-                    "Run for '{}' exhausted the step budget (--max-steps {budget}) before completing; re-run with `--granularity sync` or a higher `--max-steps` instead of `rewind prove`.",
-                    obs.target
-                ),
-                runs_executed: obs.runs_executed,
-                order_dependent: false,
-                zero_steps,
-                unmanaged_threads_observed,
-                unmanaged_thread_names,
-                isolated_status,
-                isolated_run_id,
-                failing_run_id,
-                signatures,
-                recommended_verify_seeds: 0,
-                diagnostics,
-                next_commands,
-            };
-        }
-
+        .find(|r| classify_outcome(&r.record) == OutcomeClass::TargetFailure);
+    if let Some(fail_obs) = target_fail_obs {
         let (conc_first, _) = infer_concurrent_step_window(&fail_obs.events);
         let has_overlap = conc_first.is_some();
-        let is_conc_status = matches!(
-            fail_obs.record.status,
-            RunStatus::Deadlock | RunStatus::Divergence | RunStatus::Timeout
-        );
+        let is_conc_status = matches!(fail_obs.record.status, RunStatus::Deadlock | RunStatus::Timeout);
         let is_conc_kind = fail_obs
             .record
             .failure
@@ -1333,6 +1348,132 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
                 obs.target,
                 failure_summary(&fail_obs.record)
             ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    if let Some(budget_obs) = all_runs
+        .iter()
+        .copied()
+        .find(|r| classify_outcome(&r.record) == OutcomeClass::StepBudgetExhausted)
+    {
+        let budget = budget_obs.record.max_steps;
+        let higher_steps = budget
+            .saturating_mul(2)
+            .max(budget.saturating_add(1000))
+            .max(1000);
+        diagnostics.push(format!(
+            "run {} exhausted the step budget (--max-steps {}): censored search-limit stop, not a prove-eligible product failure",
+            budget_obs.record.run_id, budget
+        ));
+
+        push_unique(
+            &mut next_commands,
+            format!("rewind inspect where {}", budget_obs.record.run_id),
+        );
+        if budget_obs.record.granularity != "sync" {
+            push_unique(
+                &mut next_commands,
+                format!("rewind check --granularity sync -- {}", obs.target),
+            );
+        }
+        push_unique(
+            &mut next_commands,
+            format!("rewind check --max-steps {higher_steps} -- {}", obs.target),
+        );
+
+        return TriageReport {
+            category: TriageCategory::StepBudgetExhausted,
+            target: obs.target.clone(),
+            summary: format!(
+                "Run for '{}' exhausted the step budget (--max-steps {budget}) before completing; re-run with `--granularity sync` or a higher `--max-steps` instead of `rewind prove`.",
+                obs.target
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // Any remaining non-TargetPass run (e.g., TargetNotReached in an order probe when isolated passed)
+    // must dispatch explicitly by OutcomeClass instead of claiming "Baseline passed cleanly".
+    if let Some(non_pass_obs) = all_runs
+        .iter()
+        .copied()
+        .find(|r| classify_outcome(&r.record) != OutcomeClass::TargetPass)
+    {
+        let cls = classify_outcome(&non_pass_obs.record);
+        diagnostics.push(format!(
+            "run {} ended with {} ({})",
+            non_pass_obs.record.run_id,
+            cls.as_str(),
+            failure_summary(&non_pass_obs.record)
+        ));
+        push_unique(
+            &mut next_commands,
+            format!("rewind inspect where {}", non_pass_obs.record.run_id),
+        );
+        push_unique(
+            &mut next_commands,
+            format!("rewind inspect why-no-repro --target {}", obs.target),
+        );
+        let (category, summary) = match cls {
+            OutcomeClass::HarnessError | OutcomeClass::TargetNotReached => (
+                TriageCategory::HarnessError,
+                format!(
+                    "Probe run {} for '{}' did not reach the target ({}): {}",
+                    non_pass_obs.record.run_id,
+                    obs.target,
+                    cls.as_str(),
+                    failure_summary(&non_pass_obs.record)
+                ),
+            ),
+            OutcomeClass::InstrumentationAbort => (
+                TriageCategory::OutsideManagedBoundary,
+                format!(
+                    "Probe run {} for '{}' aborted at instrumentation boundary ({}).",
+                    non_pass_obs.record.run_id,
+                    obs.target,
+                    failure_summary(&non_pass_obs.record)
+                ),
+            ),
+            OutcomeClass::EnvironmentFailure => (
+                TriageCategory::EnvironmentFailure,
+                format!(
+                    "Environment failure detected in probe run {} for '{}' ({}).",
+                    non_pass_obs.record.run_id,
+                    obs.target,
+                    failure_summary(&non_pass_obs.record)
+                ),
+            ),
+            OutcomeClass::StepBudgetExhausted
+            | OutcomeClass::TargetPass
+            | OutcomeClass::TargetFailure => unreachable!(),
+        };
+        return TriageReport {
+            category,
+            target: obs.target.clone(),
+            summary,
             runs_executed: obs.runs_executed,
             order_dependent: false,
             zero_steps,
@@ -1548,7 +1689,7 @@ pub fn run_triage(
     let iso_has_stat_sig = iso_sigs.iter().any(|m| m.id == "statistical_assertion");
     let iso_has_entropy = iso_obs.entropy_reads > 0
         || iso_obs.events.iter().any(|ev| ev.kind == EventKind::Random);
-    let iso_probe_eligible = !iso_obs.record.status.is_harness_error()
+    let iso_probe_eligible = iso_outcome.is_valid_run()
         && iso_obs.record.steps > 0
         && iso_obs.record.is_replayable()
         && iso_obs.record.unmanaged_threads_observed.unwrap_or(0) == 0
@@ -3625,5 +3766,113 @@ fi
         let confirmed_rep = classify_triage_observations(&confirmed_obs);
         assert_eq!(confirmed_rep.category, TriageCategory::OrderDependency);
         assert!(confirmed_rep.order_dependent);
+    }
+
+    #[test]
+    fn ag_rust_04_target_not_reached_and_instrumentation_abort_never_become_deterministic_failure() {
+        let dir = tempdir().unwrap();
+
+        // 1. Python "0 tests collected" (`TargetNotReached`) with `steps > 0` and `replayable = true`:
+        //    previously fell through to `DeterministicFailure`!
+        let mut zero_collected = dummy_record(
+            "run_zero_collected",
+            "tests/test_missing.py::test_typo",
+            RunStatus::Fail,
+            2,
+        );
+        zero_collected.failure = Some(FailureInfo {
+            kind: "no_tests_executed".to_string(),
+            message: "0 tests collected".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        assert_eq!(
+            classify_outcome(&zero_collected),
+            OutcomeClass::TargetNotReached
+        );
+        let rep_nr = classify_triage_observations(&single_run_obs(zero_collected, dir.path()));
+        assert_eq!(rep_nr.category, TriageCategory::HarnessError);
+        assert!(!rep_nr
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--seeds") || c.contains("rewind prove")));
+
+        // 2. `status: Pass` with `target_reached: Some(false)` and `steps > 0`:
+        //    must classify as HarnessError (TargetNotReached), never "Baseline passed cleanly -> ConcurrencyOrTiming".
+        let mut pass_not_reached = dummy_record(
+            "run_pass_nr",
+            "tests/test_missing.py::test_typo",
+            RunStatus::Pass,
+            3,
+        );
+        pass_not_reached.target_reached = Some(false);
+        assert_eq!(
+            classify_outcome(&pass_not_reached),
+            OutcomeClass::TargetNotReached
+        );
+        let rep_pass_nr =
+            classify_triage_observations(&single_run_obs(pass_not_reached, dir.path()));
+        assert_eq!(rep_pass_nr.category, TriageCategory::HarnessError);
+
+        // 3. `InstrumentationAbort` (`RunStatus::Error` with `steps > 0` and `replayable = true`):
+        //    must classify as OutsideManagedBoundary, never DeterministicFailure.
+        let mut inst_err = dummy_record(
+            "run_inst_err",
+            "com.example.AppTest#testRun",
+            RunStatus::Error,
+            4,
+        );
+        inst_err.runtime = RuntimeKind::Jvm;
+        inst_err.failure = Some(FailureInfo {
+            kind: "scheduler_abort".to_string(),
+            message: "agent aborted".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        assert_eq!(
+            classify_outcome(&inst_err),
+            OutcomeClass::InstrumentationAbort
+        );
+        let rep_err = classify_triage_observations(&single_run_obs(inst_err, dir.path()));
+        assert_eq!(rep_err.category, TriageCategory::OutsideManagedBoundary);
+
+        // 4. `RunStatus::Divergence` with `steps > 0` and `replayable = true` -> InstrumentationAbort,
+        //    must classify as OutsideManagedBoundary, never ConcurrencyOrTiming or DeterministicFailure.
+        let mut div_rec = dummy_record(
+            "run_div",
+            "com.example.AppTest#testRun",
+            RunStatus::Divergence,
+            5,
+        );
+        div_rec.runtime = RuntimeKind::Jvm;
+        assert_eq!(
+            classify_outcome(&div_rec),
+            OutcomeClass::InstrumentationAbort
+        );
+        let rep_div = classify_triage_observations(&single_run_obs(div_rec, dir.path()));
+        assert_eq!(rep_div.category, TriageCategory::OutsideManagedBoundary);
+
+        // 5. Probe TargetNotReached when isolated passed -> must NOT fall through to ConcurrencyOrTiming.
+        let mut probe_nr_obs = single_run_obs(
+            dummy_record("iso_p", "tests/test_suite.py", RunStatus::Pass, 5),
+            dir.path(),
+        );
+        let mut order_nr = dummy_record("ord_nr", "tests/test_suite.py", RunStatus::Fail, 1);
+        order_nr.target_reached = Some(false);
+        probe_nr_obs.order_runs.push(TriageRunObservation {
+            record: order_nr,
+            events: Vec::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+            entropy_reads: 0,
+        });
+        let rep_probe_nr = classify_triage_observations(&probe_nr_obs);
+        assert_eq!(rep_probe_nr.category, TriageCategory::HarnessError);
     }
 }

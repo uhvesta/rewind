@@ -6,7 +6,7 @@ use rewind_cli_common::cli::{
     parse_duration_ns, CheckArgs, CliGranularity, CliStrategy, PerturbationArgs,
 };
 use rewind_cli_common::commands::{
-    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
+    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend, ResolvedRunContext,
 };
 use rewind_core::bisect_parallel::{
     bisect_parallel_tests, BisectParallelConfig, BisectParallelReport, BisectParallelSingleOutcome,
@@ -20,7 +20,7 @@ use rewind_core::store::{resolve_store_dir, RunStore};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -156,8 +156,16 @@ pub fn execute_bisect_parallel_with_backend(
         max_runs: args.max_runs,
     };
 
-    let created_run_ids: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let report_res = bisect_parallel_tests(&args.tests, &cfg, |t| {
+    let wall_timeout_ms = rewind_cli_common::cli::resolve_wall_timeout_ms(None)?;
+    let unmanaged_block_ms = unmanaged_block_ms_from_env();
+
+    // Resolve each candidate test's launch context once upfront so concurrent worker threads in
+    // `run_subset_concurrently` launch tests simultaneously without `resolve_for_check` I/O skew.
+    let mut resolved_contexts: HashMap<String, (ResolvedRunContext, RunRequest)> = HashMap::new();
+    for t in &args.tests {
+        if resolved_contexts.contains_key(t) {
+            continue;
+        }
         let check_args = CheckArgs {
             seeds: 1,
             seed: args.seed,
@@ -193,7 +201,7 @@ pub fn execute_bisect_parallel_with_backend(
         let ctx = backend.resolve_for_check(&check_args, timeout_virtual_ns)?;
         let req = RunRequest {
             runtime: ctx.runtime,
-            target: ctx.target,
+            target: ctx.target.clone(),
             mode: RunMode::Check,
             strategy: args.strategy.into(),
             seed: args.seed,
@@ -201,11 +209,11 @@ pub fn execute_bisect_parallel_with_backend(
             max_steps: args.max_steps,
             timeout_virtual_ns,
             debug: args.debug,
-            inputs_hash: ctx.inputs_hash,
-            runtime_version: ctx.runtime_version,
-            unmanaged_block_ms: unmanaged_block_ms_from_env(),
-            target_kind: ctx.target_kind,
-            preempt_on: ctx.preempt_on,
+            inputs_hash: ctx.inputs_hash.clone(),
+            runtime_version: ctx.runtime_version.clone(),
+            unmanaged_block_ms,
+            target_kind: ctx.target_kind.clone(),
+            preempt_on: ctx.preempt_on.clone(),
             detect_external_io: args.detect_external_io,
             fail_on_external_io: args.fail_on_external_io,
             fault_inject: fault_inject.clone(),
@@ -218,14 +226,14 @@ pub fn execute_bisect_parallel_with_backend(
             timezone: if ctx.timezone.is_empty() {
                 DEFAULT_TIMEZONE.to_string()
             } else {
-                ctx.timezone
+                ctx.timezone.clone()
             },
             locale: if ctx.locale.is_empty() {
                 DEFAULT_LOCALE.to_string()
             } else {
-                ctx.locale
+                ctx.locale.clone()
             },
-            perturbations: ctx.perturbations,
+            perturbations: ctx.perturbations.clone(),
             pct_horizon: None,
             conflict_sites: Vec::new(),
             first_concurrent_step: None,
@@ -233,7 +241,7 @@ pub fn execute_bisect_parallel_with_backend(
             pass_fast: false,
             // Parallel collision detection depends on concurrent sibling tests; bypass single-test ResultCache.
             no_cache: true,
-            wall_timeout_ms: rewind_cli_common::cli::resolve_wall_timeout_ms(None)?,
+            wall_timeout_ms,
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
@@ -244,8 +252,16 @@ pub fn execute_bisect_parallel_with_backend(
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
             no_warm_pool: false,
         };
+        resolved_contexts.insert(t.clone(), (ctx, req));
+    }
 
-        let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;
+    let created_run_ids: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let report_res = bisect_parallel_tests(&args.tests, &cfg, |t| {
+        let (ctx, req) = resolved_contexts
+            .get(t)
+            .ok_or_else(|| anyhow::anyhow!("missing pre-resolved context for test '{t}'"))?;
+
+        let rec = execute_single_run(&store, ctx.adapter.as_ref(), req)?;
         if let Ok(mut guard) = created_run_ids.lock() {
             guard.push(rec.run_id.clone());
         }

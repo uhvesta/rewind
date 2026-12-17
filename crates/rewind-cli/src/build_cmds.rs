@@ -1876,8 +1876,22 @@ fn write_bisect_change_output(
     }
     let mut o = Out::new(out);
     o.line(format_args!(
-        "bisect-change: range={}..{} commits={} tested={}",
-        report.good_rev, report.bad_rev, report.total_commits_in_range, report.commits_tested
+        "bisect-change: status={} range={}..{} commits={} tested={}",
+        if report.status.is_empty() {
+            if report.inconclusive {
+                "inconclusive"
+            } else if report.first_bad_commit.is_some() {
+                "found_first_bad"
+            } else {
+                "all_passed"
+            }
+        } else {
+            report.status.as_str()
+        },
+        report.good_rev,
+        report.bad_rev,
+        report.total_commits_in_range,
+        report.commits_tested
     ))?;
     if let Some(ref c) = report.first_bad_commit {
         o.line(format_args!(
@@ -1916,6 +1930,8 @@ pub fn handle_bisect_change(args: &BisectChangeArgs) -> Result<i32> {
     write_bisect_change_output(&report, &next, args.json, &mut out)?;
     Ok(if report.first_bad_commit.is_some() {
         1
+    } else if report.inconclusive {
+        2
     } else {
         0
     })
@@ -3242,6 +3258,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn ag_rust_05_handle_bisect_change_exits_2_on_signal_terminated_evaluator() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        #[derive(Parser)]
+        struct Bc {
+            #[command(flatten)]
+            args: BisectChangeArgs,
+        }
+
+        let repo = tempdir().unwrap();
+        let git_cmd = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(repo.path())
+                .env("GIT_AUTHOR_NAME", "CI")
+                .env("GIT_AUTHOR_EMAIL", "ci@example.com")
+                .env("GIT_COMMITTER_NAME", "CI")
+                .env("GIT_COMMITTER_EMAIL", "ci@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_cmd(&["init", "-b", "main"]);
+        fs::write(repo.path().join("f.txt"), "0\n").unwrap();
+        git_cmd(&["add", "."]);
+        git_cmd(&["commit", "-m", "c0"]);
+        let c0 = git_cmd(&["rev-parse", "HEAD"]);
+        fs::write(repo.path().join("f.txt"), "1\n").unwrap();
+        git_cmd(&["add", "."]);
+        git_cmd(&["commit", "-m", "c1"]);
+
+        let eval = repo.path().join("sigkill_eval.sh");
+        fs::write(&eval, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+        fs::set_permissions(&eval, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let parsed = Bc::try_parse_from([
+            "bisect-change",
+            "--dir",
+            &repo.path().to_string_lossy(),
+            "--good",
+            &c0,
+            "--bad",
+            "HEAD",
+            "--json",
+            "--",
+            &eval.to_string_lossy(),
+        ])
+        .unwrap();
+        assert_eq!(handle_bisect_change(&parsed.args).unwrap(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn s_rust_05_handle_bisect_tasks_exits_2_on_nondeterministic_output() {
         use clap::Parser;
         use std::os::unix::fs::PermissionsExt;
@@ -3398,7 +3470,7 @@ exit 1
             "--gradle-arg",
             "--no-configuration-cache",
             "--max-runs",
-            "2",
+            "1",
             "--json",
         ])
         .unwrap();

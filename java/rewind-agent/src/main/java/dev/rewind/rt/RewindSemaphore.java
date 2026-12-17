@@ -18,19 +18,12 @@ import java.util.concurrent.locks.Condition;
 public class RewindSemaphore extends Semaphore {
     private final String resourceBaseId = "sem@" + Integer.toHexString(System.identityHashCode(this));
     private final RewindScheduler.SessionHb releaseHb = new RewindScheduler.SessionHb();
-    private final Map<Thread, Integer> heldByThread = new IdentityHashMap<>();
+    private final SessionHoldLedger permitHoldLedger = new SessionHoldLedger(resourceBaseId + "#");
 
     private void acquired(int n) {
         if (n <= 0) return;
         releaseHb.mergeIntoCurrent();
-        Thread me = Thread.currentThread();
-        int held = heldByThread.getOrDefault(me, 0);
-        heldByThread.put(me, held + n);
-        if (held == 0) RewindScheduler.recordHeldResourceAcquired(resourceId());
-    }
-
-    private String resourceId() {
-        return resourceBaseId + "#" + RewindScheduler.currentThreadId();
+        permitHoldLedger.acquire(n);
     }
 
     private final RewindReentrantLock lock;
@@ -244,14 +237,7 @@ public class RewindSemaphore extends Semaphore {
             this.permits = next;
             if (permits > 0) {
                 releaseHb.recordJoin();
-                Thread me = Thread.currentThread();
-                int held = heldByThread.getOrDefault(me, 0);
-                if (held > permits) {
-                    heldByThread.put(me, held - permits);
-                } else if (held > 0) {
-                    heldByThread.remove(me);
-                    RewindScheduler.recordHeldResourceReleased(resourceId());
-                }
+                permitHoldLedger.release(permits);
             }
             if (!waiters.isEmpty()) {
                 cond.signalAll();

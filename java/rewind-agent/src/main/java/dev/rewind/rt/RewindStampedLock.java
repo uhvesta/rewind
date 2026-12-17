@@ -1,7 +1,5 @@
 package dev.rewind.rt;
 
-import java.util.IdentityHashMap;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -48,9 +46,7 @@ public class RewindStampedLock extends StampedLock {
         }
     }
 
-    private String readResource() {
-        return resourceBaseId + ":R#" + RewindScheduler.currentThreadId();
-    }
+    private final SessionHoldLedger readHoldLedger = new SessionHoldLedger(resourceBaseId + ":R#");
 
     private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition readCond = lock.newCondition();
@@ -78,26 +74,14 @@ public class RewindStampedLock extends StampedLock {
         return (stampState & WBIT) == 0L && waitingWriters == 0;
     }
 
-    private final Map<Thread, Integer> readHoldCounts = new IdentityHashMap<>();
-
     private void releasedRead() {
         readReleaseHb.recordJoin();
-        Thread me = Thread.currentThread();
-        int count = readHoldCounts.getOrDefault(me, 0);
-        if (count == 1) {
-            readHoldCounts.remove(me);
-            RewindScheduler.recordHeldResourceReleased(readResource());
-        } else if (count > 1) {
-            readHoldCounts.put(me, count - 1);
-        }
+        readHoldLedger.release(1);
     }
 
     private long grantReadLocked() {
         writeReleaseHb.mergeIntoCurrent();
-        Thread me = Thread.currentThread();
-        int count = readHoldCounts.getOrDefault(me, 0);
-        readHoldCounts.put(me, count + 1);
-        if (count == 0) RewindScheduler.recordHeldResourceAcquired(readResource());
+        readHoldLedger.acquire(1);
         long r = stampState & RBITS;
         if (r < RFULL) {
             stampState += RUNIT;

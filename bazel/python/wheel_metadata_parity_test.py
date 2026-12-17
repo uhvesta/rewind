@@ -207,6 +207,121 @@ class WheelMetadataParityTest(unittest.TestCase):
 
             self._assert_wheel_record_roundtrip(wheel_path, "eq_pkg-0.2.0.dist-info")
 
+    def test_optional_direct_url_dependencies_emit_space_before_semicolon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wheel_path = os.path.join(tmpdir, "url_pkg-0.1.0-py3-none-any.whl")
+            wheel_builder.build_wheel(
+                output=wheel_path,
+                name="url_pkg",
+                version="0.1.0",
+                summary="Direct URL optional deps test",
+                requires_python=">=3.10",
+                src_entries={"url_pkg/__init__.py": b""},
+                extra_requires_dist=[
+                    "feature=dep @ https://example.org/dep.whl",
+                    'feature=dep_semi @ https://example.org/path;v=1/dep.whl',
+                    'feature=dep_marked[x] @ https://example.org/dep2.whl ; python_version >= "3.11"',
+                    'feature=dep_both @ https://example.org/a;b/dep3.whl ; sys_platform == "linux"',
+                    'feature=normal>=1.2; sys_platform == "darwin"',
+                ],
+            )
+            with zipfile.ZipFile(wheel_path, "r") as zf:
+                metadata_raw = zf.read("url_pkg-0.1.0.dist-info/METADATA").decode("utf-8")
+            metadata = email.parser.Parser().parsestr(metadata_raw)
+            requires_dist = metadata.get_all("Requires-Dist") or []
+            self.assertIn('dep @ https://example.org/dep.whl ; extra == "feature"', requires_dist)
+            self.assertIn(
+                'dep_semi @ https://example.org/path;v=1/dep.whl ; extra == "feature"',
+                requires_dist,
+            )
+            self.assertIn(
+                'dep_marked[x] @ https://example.org/dep2.whl ; (python_version >= "3.11") and extra == "feature"',
+                requires_dist,
+            )
+            self.assertIn(
+                'dep_both @ https://example.org/a;b/dep3.whl ; (sys_platform == "linux") and extra == "feature"',
+                requires_dist,
+            )
+            self.assertIn(
+                'normal>=1.2; (sys_platform == "darwin") and extra == "feature"',
+                requires_dist,
+            )
+
+    def test_duplicate_and_dist_info_archive_paths_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_a = os.path.join(tmpdir, "a.py")
+            src_b = os.path.join(tmpdir, "b.py")
+            with open(src_a, "wb") as fh:
+                fh.write(b"a = 1\n")
+            with open(src_b, "wb") as fh:
+                fh.write(b"b = 2\n")
+            wheel_path = os.path.join(tmpdir, "dup_pkg-0.1.0-py3-none-any.whl")
+
+            with self.assertRaises(ValueError) as ctx:
+                wheel_builder.main(
+                    [
+                        "--output",
+                        wheel_path,
+                        "--name",
+                        "dup_pkg",
+                        "--version",
+                        "0.1.0",
+                        "--summary",
+                        "Dup test",
+                        "--requires-python",
+                        ">=3.10",
+                        "--file",
+                        "dup_pkg/mod.py",
+                        src_a,
+                        "--file",
+                        "./dup_pkg//sub/../mod.py",
+                        src_b,
+                    ]
+                )
+            msg = str(ctx.exception)
+            self.assertIn("dup_pkg/mod.py", msg)
+            self.assertIn(src_a, msg)
+            self.assertIn(src_b, msg)
+
+            with self.assertRaises(ValueError) as ctx2:
+                wheel_builder.build_wheel(
+                    output=wheel_path,
+                    name="dup_pkg",
+                    version="0.1.0",
+                    summary="Dup dict test",
+                    requires_python=">=3.10",
+                    src_entries={
+                        "dup_pkg/x.py": b"1",
+                        "./dup_pkg//x.py": b"2",
+                    },
+                )
+            self.assertIn("dup_pkg/x.py", str(ctx2.exception))
+            self.assertIn("./dup_pkg//x.py", str(ctx2.exception))
+
+            for dist_file in ("METADATA", "WHEEL", "RECORD", "entry_points.txt"):
+                with self.assertRaises(ValueError) as ctx3:
+                    wheel_builder.main(
+                        [
+                            "--output",
+                            wheel_path,
+                            "--name",
+                            "dup_pkg",
+                            "--version",
+                            "0.1.0",
+                            "--summary",
+                            "Dist-info collision",
+                            "--requires-python",
+                            ">=3.10",
+                            "--entry-points",
+                            "[console_scripts]\nfoo = dup_pkg:main\n",
+                            "--file",
+                            f"./dup_pkg-0.1.0.dist-info/{dist_file}",
+                            src_a,
+                        ]
+                    )
+                self.assertIn(f"dup_pkg-0.1.0.dist-info/{dist_file}", str(ctx3.exception))
+                self.assertIn(src_a, str(ctx3.exception))
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:

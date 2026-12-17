@@ -2739,24 +2739,6 @@ fn run_snapshot_spec_output(spec: &SnapshotCommandSpec) -> Result<GradleInvocati
     })
 }
 
-fn strip_ansi_escapes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TargetTaskExecution {
     Executed,
@@ -2777,30 +2759,17 @@ fn inspect_target_task_execution(
         resolved_manifest_task.is_none() && !effective_target.contains(':');
 
     for raw_line in stdout.lines().chain(stderr.lines()) {
-        let cleaned = strip_ansi_escapes(raw_line);
-        let trimmed = cleaned.trim();
-        let Some(rest) = trimmed.strip_prefix("> Task ") else {
+        let Some((task_path, outcome)) = crate::verify_cache::parse_gradle_task_line(raw_line)
+        else {
             continue;
         };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        let Some(&task_path) = parts.first() else {
-            continue;
-        };
-        let outcome_tokens = &parts[1..];
-        let status = if let Some(non_exec) = outcome_tokens.iter().find(|tok| {
-            matches!(
-                **tok,
-                "SKIPPED" | "UP-TO-DATE" | "FROM-CACHE" | "NO-SOURCE" | "FAILED"
-            )
-        }) {
-            TargetTaskExecution::NotExecuted((*non_exec).to_string())
-        } else if outcome_tokens.is_empty() {
+        let status = if outcome.is_empty() {
             TargetTaskExecution::Executed
         } else {
-            TargetTaskExecution::NotExecuted(outcome_tokens.join(" "))
+            TargetTaskExecution::NotExecuted(outcome)
         };
 
-        if task_matches(task_path, effective_target) {
+        if task_matches(&task_path, effective_target) {
             // Once a non-executed outcome (e.g. SKIPPED / UP-TO-DATE / FROM-CACHE) is seen for the
             // target task, never let a nested `./gradlew` child's `> Task :target` overwrite it.
             exact_status = Some(match exact_status {
@@ -2809,7 +2778,7 @@ fn inspect_target_task_execution(
                 }
                 _ => status,
             });
-        } else if allow_short_fallback && task_short_name(task_path) == effective_target {
+        } else if allow_short_fallback && task_short_name(&task_path) == effective_target {
             short_status = Some(match short_status {
                 Some(TargetTaskExecution::NotExecuted(prev)) => {
                     TargetTaskExecution::NotExecuted(prev)
@@ -12049,5 +12018,109 @@ mod tests {
                 .contains("inside staged source directory"),
             "{err_temp_in_inputs}"
         );
+    }
+
+    #[test]
+    fn ag_stat_09_inspect_target_task_execution_handles_task_names_with_spaces() {
+        assert_eq!(
+            inspect_target_task_execution(
+                ":generate sources",
+                Some(":generate sources"),
+                "> Task :generate sources\nBUILD SUCCESSFUL\n",
+                "",
+            ),
+            TargetTaskExecution::Executed
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                ":sub:generate sources",
+                Some(":sub:generate sources"),
+                "\x1b[1m> Task :sub:generate sources\x1b[0m\n",
+                "",
+            ),
+            TargetTaskExecution::Executed
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                "generate sources",
+                None,
+                "> Task :sub:generate sources\n",
+                "",
+            ),
+            TargetTaskExecution::Executed
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                ":generate sources",
+                Some(":generate sources"),
+                "> Task :generate sources UP-TO-DATE\n",
+                "",
+            ),
+            TargetTaskExecution::NotExecuted("UP-TO-DATE".to_string())
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                ":generate sources",
+                Some(":generate sources"),
+                "> Task :generate sources FROM-CACHE\n",
+                "",
+            ),
+            TargetTaskExecution::NotExecuted("FROM-CACHE".to_string())
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                ":generate sources",
+                Some(":generate sources"),
+                "> Task :generate sources\n",
+                "> Task :generate sources NO-SOURCE\n",
+            ),
+            TargetTaskExecution::NotExecuted("NO-SOURCE".to_string())
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                ":generate sources",
+                Some(":generate sources"),
+                "> Task :generate sources SKIPPED\n> Task :generate sources\n",
+                "",
+            ),
+            TargetTaskExecution::NotExecuted("SKIPPED".to_string())
+        );
+        assert_eq!(
+            inspect_target_task_execution(
+                ":generate",
+                Some(":generate"),
+                "> Task :generate sources\n",
+                "",
+            ),
+            TargetTaskExecution::Missing
+        );
+
+        let proj = tempfile::tempdir().unwrap();
+        let manifest_path = proj.path().join("manifest.json");
+        let cfg = VerifyInputsConfig {
+            project_dir: proj.path().to_path_buf(),
+            task: ":generate sources".to_string(),
+            ..Default::default()
+        };
+        let passed_report = build_verify_inputs_report(
+            &cfg,
+            proj.path(),
+            proj.path(),
+            proj.path(),
+            SandboxMode::Symlink,
+            &manifest_path,
+            ":generate sources",
+            vec!["src/in.txt".to_string()],
+            vec!["src/in.txt".to_string()],
+            Vec::new(),
+            GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :generate sources\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            },
+            None,
+        );
+        assert!(passed_report.passed, "{passed_report:?}");
+        assert!(!passed_report.inconclusive);
     }
 }

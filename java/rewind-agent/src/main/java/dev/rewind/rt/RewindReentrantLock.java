@@ -96,6 +96,13 @@ public class RewindReentrantLock extends ReentrantLock {
         }
     }
 
+    /** Called by {@link RewindScheduler#endSession} once this lock has no remaining virtual holds. */
+    void clearFinishedSessionIf(RewindScheduler expected) {
+        if (expected != null && expected.isAbortedOrFinished()) {
+            VIRTUAL_SESSION.compareAndSet(this, expected, null);
+        }
+    }
+
     private RewindScheduler managedSched() {
         RewindScheduler sched = activeManagedSched();
         if (sched != null) {

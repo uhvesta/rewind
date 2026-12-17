@@ -183,6 +183,7 @@ static void reset_trace_state_for_test(void) {
     t_in_hook = 0;
     atomic_store_explicit(&g_trace_sink_error, false, memory_order_release);
     atomic_store_explicit(&g_file_sink_configured, false, memory_order_release);
+    atomic_store_explicit(&g_fd_table_unshared, false, memory_order_release);
     g_dropped_during_fd_swap = false;
     g_trace_file_path[0] = '\0';
     g_trace_file_env_raw[0] = '\0';
@@ -1608,6 +1609,560 @@ static void test_posix_spawn_chdir_and_fchdir_resolution(const char *tmp_dir) {
     CHECK(rmdir(base_dir) == 0);
 }
 
+typedef struct {
+    const char *work_dir;
+    const char *tool_path;
+    const char *open_rel;
+    const char *fopen_rel;
+    const char *stat_rel;
+    const char *rename_src_rel;
+    const char *rename_dst_rel;
+    const char *spawn_open_rel;
+} SmallStackWorkerArgs;
+
+static void *small_stack_pthread_worker(void *arg) {
+    SmallStackWorkerArgs *a = (SmallStackWorkerArgs *)arg;
+    extern char **environ;
+
+    int fd = TEST_OPEN_MODE(a->open_rel, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    CHECK(rewind_raw_close(fd) == 0);
+
+    int dfd = rewind_raw_open(a->work_dir, O_RDONLY, 0);
+    CHECK(dfd >= 0);
+    int at_fd = TEST_OPENAT_MODE(dfd, a->open_rel, O_RDONLY, 0);
+    CHECK(at_fd >= 0);
+    CHECK(rewind_raw_close(at_fd) == 0);
+    CHECK(rewind_raw_close(dfd) == 0);
+
+    FILE *fp = TEST_FOPEN(a->fopen_rel, "w+");
+    CHECK(fp != NULL);
+    CHECK(fclose(fp) == 0);
+
+    struct stat st;
+    CHECK(TEST_STAT(a->stat_rel, &st) == 0);
+    CHECK(TEST_LSTAT(a->stat_rel, &st) == 0);
+    CHECK(TEST_RENAME(a->rename_src_rel, a->rename_dst_rel) == 0);
+
+    posix_spawn_file_actions_t fa;
+    CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+    CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, a->work_dir) == 0);
+    CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 10, a->spawn_open_rel, O_WRONLY | O_CREAT | O_TRUNC, 0644) == 0);
+    char *argv[] = {"small_stack_tool", NULL};
+    pid_t child = -1;
+    CHECK(TEST_POSIX_SPAWN(&child, "./small_stack_tool", &fa, NULL, argv, environ) == 0);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    pid_t child2 = -1;
+    CHECK(TEST_POSIX_SPAWNP(&child2, "./small_stack_tool", &fa, NULL, argv, environ) == 0);
+    CHECK(waitpid(child2, &status, 0) == child2);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+
+    /* Verify scratch recursion & capacity bounds clean up cleanly. */
+    CHECK(t_scratch != NULL);
+    CHECK(t_scratch->top == 0u);
+    CHECK(t_scratch->depth == 0u);
+
+    bool entered[REWIND_SCRATCH_MAX_DEPTH + 2u];
+    size_t marks[REWIND_SCRATCH_MAX_DEPTH + 2u];
+    for (size_t i = 0; i < REWIND_SCRATCH_MAX_DEPTH + 2u; i++) {
+        marks[i] = rewind_scratch_enter(&entered[i]);
+        if (i < REWIND_SCRATCH_MAX_DEPTH) {
+            CHECK(entered[i]);
+        } else {
+            CHECK(!entered[i]);
+        }
+    }
+    for (size_t i = REWIND_SCRATCH_BUF_COUNT + 2u; i > 0u; i--) {
+        size_t idx = REWIND_SCRATCH_BUF_COUNT + 2u - i;
+        char *buf = rewind_scratch_alloc(NULL);
+        if (idx < REWIND_SCRATCH_BUF_COUNT) {
+            CHECK(buf != NULL);
+        } else {
+            CHECK(buf == NULL);
+        }
+    }
+    for (size_t i = REWIND_SCRATCH_MAX_DEPTH + 2u; i > 0u; i--) {
+        rewind_scratch_leave(marks[i - 1u], entered[i - 1u]);
+    }
+    CHECK(t_scratch->top == 0u);
+    CHECK(t_scratch->depth == 0u);
+    return NULL;
+}
+
+static void test_small_stack_pthread_tracing(const char *tmp_dir) {
+    /* AG-GBN-03: Tracing hooks + posix_spawn must run cleanly inside a 32 KiB pthread stack. */
+    reset_trace_state_for_test();
+
+    char trace_base[4096];
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/small_stack_trace.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char work_dir[4096];
+    char tool_path[4096];
+    char rename_src[4096];
+    char rename_dst[4096];
+    char open_abs[4096];
+    char fopen_abs[4096];
+    char spawn_open_abs[4096];
+    CHECK(snprintf(work_dir, sizeof(work_dir), "%s/ag_gbn_03", tmp_dir) > 0);
+    CHECK(mkdir(work_dir, 0755) == 0);
+    CHECK(snprintf(tool_path, sizeof(tool_path), "%s/small_stack_tool", work_dir) > 0);
+    CHECK(snprintf(rename_src, sizeof(rename_src), "%s/src_rename.txt", work_dir) > 0);
+    CHECK(snprintf(rename_dst, sizeof(rename_dst), "%s/dst_rename.txt", work_dir) > 0);
+    CHECK(snprintf(open_abs, sizeof(open_abs), "%s/ss_open.txt", work_dir) > 0);
+    CHECK(snprintf(fopen_abs, sizeof(fopen_abs), "%s/ss_fopen.txt", work_dir) > 0);
+    CHECK(snprintf(spawn_open_abs, sizeof(spawn_open_abs), "%s/ss_spawn_open.txt", work_dir) > 0);
+
+    write_exec_script(tool_path);
+    int rfd = rewind_raw_open(rename_src, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(rfd >= 0);
+    CHECK(rewind_raw_close(rfd) == 0);
+
+    char canon_work[4096];
+    char canon_tool[4096];
+    char canon_spawn_open[4096];
+    CHECK(realpath(work_dir, canon_work) != NULL);
+    CHECK(realpath(tool_path, canon_tool) != NULL);
+
+    char orig_cwd[4096];
+    CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+    CHECK(chdir(work_dir) == 0);
+    CHECK(rewind_trace_sink_ready());
+
+    SmallStackWorkerArgs worker_args = {
+        .work_dir = work_dir,
+        .tool_path = tool_path,
+        .open_rel = "ss_open.txt",
+        .fopen_rel = "ss_fopen.txt",
+        .stat_rel = "ss_open.txt",
+        .rename_src_rel = "src_rename.txt",
+        .rename_dst_rel = "dst_rename.txt",
+        .spawn_open_rel = "ss_spawn_open.txt",
+    };
+
+    size_t stack_sz = 32768u;
+#ifdef PTHREAD_STACK_MIN
+    if (stack_sz < (size_t)PTHREAD_STACK_MIN) {
+        stack_sz = (size_t)PTHREAD_STACK_MIN;
+    }
+#endif
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, stack_sz) == 0);
+    pthread_t th;
+    CHECK(pthread_create(&th, &attr, small_stack_pthread_worker, &worker_args) == 0);
+    CHECK(pthread_attr_destroy(&attr) == 0);
+    CHECK(pthread_join(th, NULL) == 0);
+
+    CHECK(chdir(orig_cwd) == 0);
+
+    char expected_open[4096];
+    char expected_fopen[4096];
+    char expected_tool[4096];
+    char expected_spawn_open[4096];
+    CHECK(snprintf(expected_open, sizeof(expected_open), "%s/ss_open.txt", canon_work) > 0);
+    CHECK(snprintf(expected_fopen, sizeof(expected_fopen), "%s/ss_fopen.txt", canon_work) > 0);
+    CHECK(snprintf(expected_tool, sizeof(expected_tool), "%s/small_stack_tool", work_dir) > 0);
+    CHECK(snprintf(expected_spawn_open, sizeof(expected_spawn_open), "%s/ss_spawn_open.txt", work_dir) > 0);
+    CHECK(realpath(spawn_open_abs, canon_spawn_open) != NULL);
+
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, expected_open, expected_open) >= 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, expected_fopen, expected_fopen) >= 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, expected_tool, canon_tool) >= 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_WRITE, expected_spawn_open, canon_spawn_open) >= 1u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(open_abs) == 0);
+    CHECK(unlink(fopen_abs) == 0);
+    CHECK(unlink(rename_dst) == 0);
+    CHECK(unlink(spawn_open_abs) == 0);
+    CHECK(unlink(tool_path) == 0);
+    CHECK(rmdir(work_dir) == 0);
+}
+
+static void test_shm_backing_reservation_and_fallback(const char *tmp_dir) {
+    /* AG-GBN-04: Reserve SHM backing storage and fall back cleanly to file sink or disabled tracing on failure. */
+    reset_trace_state_for_test();
+    CHECK(!rewind_reserve_shm_backing(-1, 4096u));
+    CHECK(!rewind_reserve_shm_backing(0, 0u));
+
+    char backing_file[4096];
+    CHECK(snprintf(backing_file, sizeof(backing_file), "%s/ag04_backing.bin", tmp_dir) > 0);
+    int bfd = rewind_raw_open(backing_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(bfd >= 0);
+    CHECK(ftruncate(bfd, 8192) == 0);
+    CHECK(rewind_reserve_shm_backing(bfd, 8192u));
+    CHECK(rewind_raw_close(bfd) == 0);
+    CHECK(unlink(backing_file) == 0);
+
+    /* 1. Invalid SHM name (ENAMETOOLONG on both Linux and macOS) with REWIND_TRACE_FILE falls back to file sink. */
+    (void)shm_unlink("/nonexistent_dir_ag04/bad_shm");
+    char bad_shm[300];
+    bad_shm[0] = '/';
+    memset(bad_shm + 1, 'x', sizeof(bad_shm) - 2u);
+    bad_shm[sizeof(bad_shm) - 1u] = '\0';
+
+    char trace_base[4096];
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/ag04_fallback.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_SHM, bad_shm, 1) == 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    CHECK(rewind_trace_sink_ready());
+    CHECK(g_shm_ring == NULL);
+    CHECK(atomic_load_explicit(&g_file_sink_configured, memory_order_acquire));
+
+    int fd = TEST_OPEN("/tmp/ag04_fallback_check.txt", O_RDONLY);
+    if (fd >= 0) {
+        (void)rewind_raw_close(fd);
+    }
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+    CHECK(trace_file_contains_path(g_trace_file_path, "/tmp/ag04_fallback_check.txt", NULL));
+    CHECK(unlink(g_trace_file_path) == 0);
+
+    /* 2. Invalid SHM name without REWIND_TRACE_FILE safely disables tracing. */
+    reset_trace_state_for_test();
+    CHECK(setenv(REWIND_TRACE_ENV_SHM, bad_shm, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_FILE);
+    CHECK(!rewind_trace_sink_ready());
+    CHECK(g_shm_ring == NULL);
+    CHECK(!atomic_load_explicit(&g_file_sink_configured, memory_order_acquire));
+    errno = 0;
+    CHECK(TEST_OPEN("/tmp/ag04_no_sink_does_not_exist.txt", O_RDONLY) == -1 && errno == ENOENT);
+
+    /* 3. Valid SHM ring creation succeeds with backing reservation and emits slots. */
+    reset_trace_state_for_test();
+    char shm_name[64];
+    CHECK(snprintf(shm_name, sizeof(shm_name), "/rwtr_ag04_%u", (unsigned)getpid()) > 0);
+    (void)shm_unlink(shm_name);
+    CHECK(setenv(REWIND_TRACE_ENV_SHM, shm_name, 1) == 0);
+    CHECK(setenv(REWIND_TRACE_ENV_SLOTS, "64", 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_FILE);
+    if (rewind_trace_sink_ready()) {
+        CHECK(g_shm_ring != NULL);
+        rewind_trace_emit_resolved(REWIND_TRACE_OP_OPEN, "/tmp/ag04_shm_ok.txt");
+        CHECK(atomic_load_explicit(&g_shm_ring->written, memory_order_relaxed) >= 1u);
+        (void)munmap(g_shm_ring, rewind_trace_ring_byte_size(g_shm_slot_mask + 1u));
+        g_shm_ring = NULL;
+        g_shm_slot_mask = 0u;
+    }
+    (void)shm_unlink(shm_name);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+    unsetenv(REWIND_TRACE_ENV_SLOTS);
+}
+
+static void test_fd_table_unshare_disables_file_sink(const char *tmp_dir) {
+    /* AG-GBN-05: Descriptor-table unsharing must safely disable process-global file sink. */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/ag05_unshare.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    /* 1. Setting g_fd_table_unshared prevents initializing or using file sink. */
+    atomic_store_explicit(&g_fd_table_unshared, true, memory_order_release);
+    CHECK(!rewind_init_file());
+    CHECK(!rewind_trace_sink_ready());
+
+    /* 2. Linux real unshare(CLONE_FILES) and close_range(..., CLOSE_RANGE_UNSHARE). */
+#if defined(__linux__)
+    reset_trace_state_for_test();
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(rewind_trace_sink_ready());
+        rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/ag05_before_unshare.txt");
+        int old_tfd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+        CHECK(old_tfd >= 0);
+        CHECK(unshare(0) == 0);
+        CHECK(rewind_trace_sink_ready());
+        int urc = unshare(CLONE_FILES);
+        if (urc == 0) {
+            CHECK(atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire));
+            CHECK(!rewind_trace_sink_ready());
+            CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == -1);
+            /* Reusing the old fd number for an app file must not receive trace writes. */
+            char app_file[4096];
+            CHECK(snprintf(app_file, sizeof(app_file), "%s/ag05_app.txt", tmp_dir) > 0);
+            int app_fd = rewind_raw_open(app_file, O_RDWR | O_CREAT | O_TRUNC, 0644);
+            CHECK(app_fd >= 0);
+            if (app_fd != old_tfd) {
+                CHECK(dup2(app_fd, old_tfd) == old_tfd);
+                CHECK(rewind_raw_close(app_fd) == 0);
+                app_fd = old_tfd;
+            }
+            CHECK(TEST_OPEN("/tmp/ag05_after_unshare.txt", O_RDONLY) == -1);
+            struct stat app_st;
+            CHECK(fstat(app_fd, &app_st) == 0);
+            CHECK(app_st.st_size == 0);
+            CHECK(rewind_raw_close(app_fd) == 0);
+            CHECK(unlink(app_file) == 0);
+            _exit(0);
+        }
+        _exit(2);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && (WEXITSTATUS(st) == 0 || WEXITSTATUS(st) == 2));
+
+    char child_trace[4096];
+    CHECK(snprintf(child_trace, sizeof(child_trace), "%s.%u", trace_base, (unsigned)pid) > 0);
+    uint32_t hdr_flags = 0u;
+    CHECK(trace_file_contains_path(child_trace, "/tmp/ag05_before_unshare.txt", &hdr_flags));
+    if (WEXITSTATUS(st) == 0) {
+        CHECK(!trace_file_contains_path(child_trace, "/tmp/ag05_after_unshare.txt", NULL));
+        CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    }
+    CHECK(unlink(child_trace) == 0);
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+    reset_trace_state_for_test();
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    pid_t pid2 = fork();
+    CHECK(pid2 >= 0);
+    if (pid2 == 0) {
+        CHECK(rewind_trace_sink_ready());
+        rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/ag05_before_cr.txt");
+        int old_tfd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+        CHECK(old_tfd >= 10);
+        /* Failed close_range(first > last) must NOT disable sink. */
+#ifdef CLOSE_RANGE_UNSHARE
+        int uflag = CLOSE_RANGE_UNSHARE;
+#else
+        int uflag = (1 << 1);
+#endif
+        CHECK(close_range(50u, 10u, uflag) == -1);
+        CHECK(rewind_trace_sink_ready());
+        /* Successful close_range with UNSHARE outside trace fd range MUST disable sink. */
+        if (close_range(3u, 4u, uflag) == 0) {
+            CHECK(atomic_load_explicit(&g_fd_table_unshared, memory_order_acquire));
+            CHECK(!rewind_trace_sink_ready());
+            CHECK(atomic_load_explicit(&g_trace_fd, memory_order_acquire) == -1);
+            _exit(0);
+        }
+        _exit(2);
+    }
+    int st2 = 0;
+    CHECK(waitpid(pid2, &st2, 0) == pid2);
+    CHECK(WIFEXITED(st2) && (WEXITSTATUS(st2) == 0 || WEXITSTATUS(st2) == 2));
+    char child_trace2[4096];
+    CHECK(snprintf(child_trace2, sizeof(child_trace2), "%s.%u", trace_base, (unsigned)pid2) > 0);
+    hdr_flags = 0u;
+    CHECK(trace_file_contains_path(child_trace2, "/tmp/ag05_before_cr.txt", &hdr_flags));
+    if (WEXITSTATUS(st2) == 0) {
+        CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    }
+    CHECK(unlink(child_trace2) == 0);
+#endif
+#endif
+}
+
+static void test_posix_spawn_addopen_tracing(const char *tmp_dir) {
+    /* AG-GBN-15: posix_spawn_file_actions_addopen must record ordered open paths & flags. */
+    reset_trace_state_for_test();
+
+    char trace_base[4096];
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/ag15_addopen.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char base_dir[4096];
+    char caller_dir[4096];
+    char chdir_dir[4096];
+    char fchdir_dir[4096];
+    char tool_path[4096];
+    char before_file[4096];
+    char after_chdir_file[4096];
+    char second_same_fd_file[4096];
+    char after_fchdir_file[4096];
+    char abs_direct_file[4096];
+    char spawnp_open_file[4096];
+    CHECK(snprintf(base_dir, sizeof(base_dir), "%s/ag15_dir", tmp_dir) > 0);
+    CHECK(snprintf(caller_dir, sizeof(caller_dir), "%s/caller", base_dir) > 0);
+    CHECK(snprintf(chdir_dir, sizeof(chdir_dir), "%s/chdir_sub", base_dir) > 0);
+    CHECK(snprintf(fchdir_dir, sizeof(fchdir_dir), "%s/fchdir_sub", base_dir) > 0);
+    CHECK(snprintf(tool_path, sizeof(tool_path), "%s/abs_tool", base_dir) > 0);
+    CHECK(snprintf(before_file, sizeof(before_file), "%s/before.txt", caller_dir) > 0);
+    CHECK(snprintf(after_chdir_file, sizeof(after_chdir_file), "%s/after_chdir.txt", chdir_dir) > 0);
+    CHECK(snprintf(second_same_fd_file, sizeof(second_same_fd_file), "%s/second_same_fd.txt", chdir_dir) > 0);
+    CHECK(snprintf(after_fchdir_file, sizeof(after_fchdir_file), "%s/after_fchdir.txt", fchdir_dir) > 0);
+    CHECK(snprintf(abs_direct_file, sizeof(abs_direct_file), "%s/abs_direct.txt", base_dir) > 0);
+    CHECK(snprintf(spawnp_open_file, sizeof(spawnp_open_file), "%s/spawnp_open.txt", chdir_dir) > 0);
+
+    CHECK(mkdir(base_dir, 0755) == 0);
+    CHECK(mkdir(caller_dir, 0755) == 0);
+    CHECK(mkdir(chdir_dir, 0755) == 0);
+    CHECK(mkdir(fchdir_dir, 0755) == 0);
+    write_exec_script(tool_path);
+
+    int bf = rewind_raw_open(before_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(bf >= 0);
+    CHECK(rewind_raw_close(bf) == 0);
+
+    char canon_caller[4096];
+    char canon_chdir[4096];
+    char canon_fchdir[4096];
+    char canon_tool[4096];
+    char canon_abs_direct[4096];
+    CHECK(realpath(caller_dir, canon_caller) != NULL);
+    CHECK(realpath(chdir_dir, canon_chdir) != NULL);
+    CHECK(realpath(fchdir_dir, canon_fchdir) != NULL);
+    CHECK(realpath(tool_path, canon_tool) != NULL);
+    {
+        int af = rewind_raw_open(abs_direct_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(af >= 0);
+        CHECK(rewind_raw_close(af) == 0);
+        CHECK(realpath(abs_direct_file, canon_abs_direct) != NULL);
+    }
+
+    char orig_cwd[4096];
+    CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+    CHECK(chdir(caller_dir) == 0);
+    CHECK(rewind_trace_sink_ready());
+
+    extern char **environ;
+    int dir_fd = rewind_raw_open(fchdir_dir, O_RDONLY, 0);
+    CHECK(dir_fd >= 0);
+
+    {
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 10, "before.txt", O_RDONLY, 0) == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, chdir_dir) == 0);
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 11, "after_chdir.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644) == 0);
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 11, "second_same_fd.txt", O_RDWR | O_CREAT, 0644) == 0);
+        CHECK(TEST_SPAWN_FA_ADDFCHDIR_NP(&fa, dir_fd) == 0);
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 12, "after_fchdir.txt", O_WRONLY | O_CREAT | O_EXCL, 0644) == 0);
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 13, abs_direct_file, O_RDONLY, 0) == 0);
+
+        char *argv[] = {"abs_tool", NULL};
+        pid_t child = -1;
+        CHECK(TEST_POSIX_SPAWN(&child, tool_path, &fa, NULL, argv, environ) == 0);
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+    }
+
+    {
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, chdir_dir) == 0);
+        CHECK(TEST_SPAWN_FA_ADDOPEN(&fa, 10, "spawnp_open.txt", O_WRONLY | O_CREAT, 0644) == 0);
+        char *argv[] = {"sh", "-c", "exit 0", NULL};
+        pid_t child = -1;
+        CHECK(TEST_POSIX_SPAWNP(&child, "sh", &fa, NULL, argv, environ) == 0);
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+    }
+
+    CHECK(rewind_raw_close(dir_fd) == 0);
+    CHECK(chdir(orig_cwd) == 0);
+
+    char req_before[4096], res_before[4096];
+    char req_after_chdir[4096], res_after_chdir[4096];
+    char req_second[4096], res_second[4096];
+    char req_fchdir[4096], res_fchdir[4096];
+    char req_spawnp[4096], res_spawnp[4096];
+    CHECK(snprintf(req_before, sizeof(req_before), "%s/before.txt", canon_caller) > 0);
+    CHECK(snprintf(res_before, sizeof(res_before), "%s/before.txt", canon_caller) > 0);
+    CHECK(snprintf(req_after_chdir, sizeof(req_after_chdir), "%s/after_chdir.txt", chdir_dir) > 0);
+    CHECK(snprintf(res_after_chdir, sizeof(res_after_chdir), "%s/after_chdir.txt", canon_chdir) > 0);
+    CHECK(snprintf(req_second, sizeof(req_second), "%s/second_same_fd.txt", chdir_dir) > 0);
+    CHECK(snprintf(res_second, sizeof(res_second), "%s/second_same_fd.txt", canon_chdir) > 0);
+    CHECK(snprintf(req_fchdir, sizeof(req_fchdir), "%s/after_fchdir.txt", canon_fchdir) > 0);
+    CHECK(snprintf(res_fchdir, sizeof(res_fchdir), "%s/after_fchdir.txt", canon_fchdir) > 0);
+    CHECK(snprintf(req_spawnp, sizeof(req_spawnp), "%s/spawnp_open.txt", chdir_dir) > 0);
+    CHECK(snprintf(res_spawnp, sizeof(res_spawnp), "%s/spawnp_open.txt", canon_chdir) > 0);
+
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, tool_path, canon_tool) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN, req_before, res_before) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_WRITE, req_after_chdir, res_after_chdir) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, req_second, res_second) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_WRITE, req_fchdir, res_fchdir) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN, abs_direct_file, canon_abs_direct) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_OPEN_WRITE, req_spawnp, res_spawnp) == 1u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(before_file) == 0);
+    CHECK(unlink(after_chdir_file) == 0);
+    CHECK(unlink(second_same_fd_file) == 0);
+    CHECK(unlink(after_fchdir_file) == 0);
+    CHECK(unlink(abs_direct_file) == 0);
+    CHECK(unlink(spawnp_open_file) == 0);
+    CHECK(unlink(tool_path) == 0);
+    CHECK(rmdir(fchdir_dir) == 0);
+    CHECK(rmdir(chdir_dir) == 0);
+    CHECK(rmdir(caller_dir) == 0);
+    CHECK(rmdir(base_dir) == 0);
+}
+
+static void test_dup2_header_backup_excludes_invalid_oldfd(const char *tmp_dir) {
+    /* AG-GBN-16: Header backup allocation during dup2/dup3 must not allocate invalid oldfd. */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/ag16_dup2.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    CHECK(rewind_trace_sink_ready());
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/ag16_before.txt");
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    int hdr_fd = atomic_load_explicit(&g_trace_header_fd, memory_order_acquire);
+    CHECK(sink_fd >= 0 && hdr_fd >= 0);
+
+    /* Find the lowest free fd >= 100 that fcntl(F_DUPFD_CLOEXEC, 100) would have grabbed. */
+    int bad_oldfd = -1;
+    for (int cand = 100; cand < 512; cand++) {
+        if (cand != sink_fd && cand != hdr_fd && fcntl(cand, F_GETFD) == -1) {
+            bad_oldfd = cand;
+            break;
+        }
+    }
+    CHECK(bad_oldfd >= 100);
+
+    errno = 0;
+    CHECK(TEST_DUP2(bad_oldfd, hdr_fd) == -1);
+    CHECK(errno == EBADF);
+    CHECK(fcntl(bad_oldfd, F_GETFD) == -1);
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == hdr_fd);
+    CHECK(rewind_trace_sink_ready());
+
+#if defined(__linux__)
+    errno = 0;
+    CHECK(dup3(bad_oldfd, hdr_fd, O_CLOEXEC) == -1);
+    CHECK(errno == EBADF);
+    CHECK(fcntl(bad_oldfd, F_GETFD) == -1);
+    CHECK(atomic_load_explicit(&g_trace_header_fd, memory_order_acquire) == hdr_fd);
+#endif
+
+    rewind_trace_emit(REWIND_TRACE_OP_OPEN, "/tmp/ag16_after.txt");
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    uint32_t hdr_flags = 0u;
+    CHECK(trace_file_contains_path(g_trace_file_path, "/tmp/ag16_before.txt", &hdr_flags));
+    CHECK(trace_file_contains_path(g_trace_file_path, "/tmp/ag16_after.txt", &hdr_flags));
+    CHECK((hdr_flags & REWIND_TRACE_HDR_FLAG_INCOMPLETE) != 0u);
+    CHECK(unlink(g_trace_file_path) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -1704,6 +2259,11 @@ int main(void) {
     test_following_missing_leaf_and_dangling_symlink_resolution(tmp_dir);
     test_open_excl_and_fopen_x_do_not_follow_symlinks(tmp_dir);
     test_posix_spawn_chdir_and_fchdir_resolution(tmp_dir);
+    test_small_stack_pthread_tracing(tmp_dir);
+    test_shm_backing_reservation_and_fallback(tmp_dir);
+    test_fd_table_unshare_disables_file_sink(tmp_dir);
+    test_posix_spawn_addopen_tracing(tmp_dir);
+    test_dup2_header_backup_excludes_invalid_oldfd(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

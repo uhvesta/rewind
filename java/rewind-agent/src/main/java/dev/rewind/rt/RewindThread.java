@@ -173,7 +173,10 @@ public class RewindThread extends Thread {
             return false;
         }
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null && sched.hasPendingSchedulerInterrupt(this);
+        if (sched != null && sched.hasPendingSchedulerInterrupt(this)) {
+            return true;
+        }
+        return super.isInterrupted();
     }
 
     @Override
@@ -190,6 +193,10 @@ public class RewindThread extends Thread {
         } else {
             enterBodyFrame();
         }
+        boolean enteredBypassInternal = internalJvmBypass;
+        if (enteredBypassInternal) {
+            RewindScheduler.enterSchedulerInternal();
+        }
         try {
             super.run();
         } catch (RewindAbortError ignored) {
@@ -203,6 +210,9 @@ public class RewindThread extends Thread {
                 throw t;
             }
         } finally {
+            if (enteredBypassInternal) {
+                RewindScheduler.exitSchedulerInternal();
+            }
             markExiting();
             if (!internalJvmBypass && (active || RewindScheduler.isActive())) {
                 RewindHooks.onThreadBodyExit();

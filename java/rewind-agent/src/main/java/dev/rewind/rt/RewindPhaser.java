@@ -59,8 +59,14 @@ public class RewindPhaser extends Phaser {
                     this.unarrived = 0;
                 } else if (parties > 0) {
                     rp.doRegisterLocked(1);
-                    this.parties = parties;
-                    this.unarrived = parties;
+                    this.countsPhase = root.phase;
+                    if (root.terminated) {
+                        this.parties = 0;
+                        this.unarrived = 0;
+                    } else {
+                        this.parties = parties;
+                        this.unarrived = parties;
+                    }
                 }
             } finally {
                 if (lock.isHeldByCurrentThread()) {
@@ -98,6 +104,7 @@ public class RewindPhaser extends Phaser {
      * phase and advance the tree prematurely (A2:CON-18).
      */
     private int countsPhase = 0;
+    private boolean registeringWithParent = false;
 
     /** Virtual poll interval while waiting on a non-Rewind parent, which cannot signal our condition. */
     private static final long FOREIGN_PARENT_POLL_NS = 1_000_000L;
@@ -176,30 +183,41 @@ public class RewindPhaser extends Phaser {
 
     private int doRegisterLocked(int registrations) {
         reconcileLocked();
-        if (root.terminated) {
-            return root.phase | Integer.MIN_VALUE;
-        }
-        if (parties > 0 && unarrived == 0 && parent != null) {
-            // All current parties already arrived and the parent has not advanced yet: like
-            // JDK Phaser#doRegister, wait for the advance before joining the next phase.
-            try {
-                awaitPhaseChangeLocked(root.phase, false, false, null);
-            } catch (InterruptedException impossible) {
-                // non-interruptible wait
+        while (!root.terminated && (registeringWithParent || (parties > 0 && unarrived == 0 && parent != null))) {
+            if (registeringWithParent) {
+                phaseCond.awaitUninterruptibly();
+            } else {
+                // All current parties already arrived and the parent has not advanced yet: like
+                // JDK Phaser#doRegister, wait for the advance before joining the next phase.
+                try {
+                    awaitPhaseChangeLocked(root.phase, false, false, null);
+                } catch (InterruptedException impossible) {
+                    // non-interruptible wait
+                }
             }
             reconcileLocked();
-            if (root.terminated) {
-                return root.phase | Integer.MIN_VALUE;
-            }
+        }
+        if (root.terminated) {
+            return root.phase | Integer.MIN_VALUE;
         }
         if (this.parties + registrations > MAX_PARTIES) {
             throw new IllegalStateException("Attempt to register more than " + MAX_PARTIES + " parties");
         }
         if (this.parties == 0 && parent != null) {
-            if (parent instanceof RewindPhaser) {
-                ((RewindPhaser) parent).doRegisterLocked(1);
-            } else {
-                parent.register();
+            registeringWithParent = true;
+            try {
+                if (parent instanceof RewindPhaser) {
+                    ((RewindPhaser) parent).doRegisterLocked(1);
+                } else {
+                    parent.register();
+                }
+            } finally {
+                registeringWithParent = false;
+                phaseCond.signalAll();
+            }
+            reconcileLocked();
+            if (root.terminated) {
+                return root.phase | Integer.MIN_VALUE;
             }
         }
         this.parties += registrations;

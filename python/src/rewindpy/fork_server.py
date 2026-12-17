@@ -973,11 +973,37 @@ class _ParentDeathWatcher:
         self._pidfds.clear()
 
 
+class _InvalidUtf8RpcLine(str):
+    """Sentinel str subclass carrying a per-line UTF-8 decode error from _rpc_lines()."""
+
+    decode_error: UnicodeDecodeError
+
+    def __new__(cls, preview: str, decode_error: UnicodeDecodeError) -> _InvalidUtf8RpcLine:
+        obj = super().__new__(cls, preview)
+        obj.decode_error = decode_error
+        return obj
+
+
+def _decode_rpc_line(raw: bytes | bytearray) -> str:
+    try:
+        return bytes(raw).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return _InvalidUtf8RpcLine(bytes(raw).decode("utf-8", errors="replace"), exc)
+
+
 def _rpc_lines(stream: TextIO, parent_pids: Sequence[int], initial_ppid: int | None) -> Iterator[str]:
     try:
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
-        yield from iter(stream.readline, "")
+        while True:
+            try:
+                line = stream.readline()
+            except UnicodeDecodeError as exc:
+                yield _InvalidUtf8RpcLine("", exc)
+                continue
+            if not line:
+                return
+            yield line
         return
 
     # TextIOWrapper.readline can buffer a second request, hiding it from select.
@@ -1015,10 +1041,11 @@ def _rpc_lines(stream: TextIO, parent_pids: Sequence[int], initial_ppid: int | N
             lines = chunk.split(b"\n")
             pending.extend(lines[0])
             if len(lines) > 1 or not chunk:
-                yield pending.decode("utf-8")
+                first_raw = bytes(pending)
                 pending.clear()
+                yield _decode_rpc_line(first_raw)
                 for line in lines[1:-1]:
-                    yield line.decode("utf-8")
+                    yield _decode_rpc_line(line)
                 pending.extend(lines[-1])
             if not chunk:
                 return
@@ -1963,6 +1990,12 @@ def serve(
             frozen = True
 
         for raw_line in _rpc_lines(in_stream, parent_pids, initial_ppid):
+            if isinstance(raw_line, _InvalidUtf8RpcLine):
+                _write_json_line(
+                    out_stream,
+                    {"ok": False, "error": f"Invalid request UTF-8: {raw_line.decode_error}"},
+                )
+                continue
             line = raw_line.strip()
             if not line:
                 continue

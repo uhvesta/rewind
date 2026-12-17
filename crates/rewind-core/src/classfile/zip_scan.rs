@@ -328,67 +328,6 @@ fn is_manifest_path(raw_name: &str) -> bool {
     raw_name.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
 }
 
-/// Splits a JAR manifest into physical lines on `\r\n`, `\n`, and standalone `\r`.
-fn split_manifest_lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            lines.push(&text[start..i]);
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            start = i;
-        } else if bytes[i] == b'\n' {
-            lines.push(&text[start..i]);
-            i += 1;
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start < bytes.len() {
-        lines.push(&text[start..]);
-    }
-    lines
-}
-
-/// Checks whether a JAR `META-INF/MANIFEST.MF` main section declares `Multi-Release: true`
-/// per JEP 238, handling CRLF/LF/CR line endings and RFC-style continuation lines (single leading space).
-fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    let mut logical_lines: Vec<String> = Vec::new();
-    for raw_line in split_manifest_lines(&text) {
-        if raw_line.is_empty() {
-            if !logical_lines.is_empty() {
-                break;
-            }
-            continue;
-        }
-        if let Some(cont) = raw_line.strip_prefix(' ') {
-            if let Some(last) = logical_lines.last_mut() {
-                last.push_str(cont);
-            }
-        } else {
-            logical_lines.push(raw_line.to_string());
-        }
-    }
-    for line in logical_lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("Multi-Release")
-                && value.trim().eq_ignore_ascii_case("true")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 struct Zip64EocdFields {
     total_entries: u64,
     cd_size: u64,
@@ -602,7 +541,7 @@ pub fn scan_jar_class_entries(
 
     let is_multi_release = if let Some(mf) = manifest_cand.as_ref() {
         let mf_bytes = extract_zip_payload(jar_bytes, mf)?;
-        manifest_declares_multi_release(&mf_bytes)
+        crate::classpath_audit::manifest_declares_multi_release(&mf_bytes)
     } else {
         false
     };
@@ -2770,5 +2709,84 @@ mod tests {
         assert!(!valid_first.incomplete);
         assert_eq!(valid_first.skipped_invalid, 0);
         assert!(valid_first.invalid_classes.is_empty());
+    }
+
+    #[test]
+    fn ag_stat_10_zip_scan_matches_openjdk_multi_release_whitespace_rules() {
+        let base = make_class_bytes("p/Target", 52);
+        let v17 = make_class_bytes("p/Target", 61);
+        let v17_only = make_class_bytes("p/OnlyV17", 61);
+
+        // Trailing space (`Multi-Release: true `), extra leading space (`Multi-Release:  true`),
+        // and missing space (`Multi-Release:true`) must NOT activate multi-release scanning.
+        for bad_mf in [
+            b"Manifest-Version: 1.0\r\nMulti-Release: true \r\n".as_slice(),
+            b"Manifest-Version: 1.0\r\nMulti-Release:  true\r\n".as_slice(),
+            b"Manifest-Version: 1.0\r\nMulti-Release:true\r\n".as_slice(),
+            b"Manifest-Version: 1.0\r\nMulti-Release: true\r\nMulti-Release: true \r\n".as_slice(),
+        ] {
+            let jar = build_synthetic_zip(
+                &[
+                    ZipEntrySpec {
+                        name: "META-INF/MANIFEST.MF".to_string(),
+                        data: bad_mf.to_vec(),
+                        deflate: false,
+                        use_zip64: false,
+                    },
+                    ZipEntrySpec {
+                        name: "p/Target.class".to_string(),
+                        data: base.clone(),
+                        deflate: false,
+                        use_zip64: false,
+                    },
+                    ZipEntrySpec {
+                        name: "META-INF/versions/17/p/Target.class".to_string(),
+                        data: v17.clone(),
+                        deflate: false,
+                        use_zip64: false,
+                    },
+                    ZipEntrySpec {
+                        name: "META-INF/versions/17/p/OnlyV17.class".to_string(),
+                        data: v17_only.clone(),
+                        deflate: false,
+                        use_zip64: false,
+                    },
+                ],
+                false,
+            );
+            let (classes, skipped) = scan_jar_class_entries(&jar, "bad-mr.jar", Some(21)).unwrap();
+            assert_eq!(classes.len(), 1);
+            assert_eq!(classes[0].internal_name, "p/Target");
+            assert_eq!(classes[0].bytes, base);
+            assert_eq!(skipped, 2);
+        }
+
+        // Exact `"Multi-Release: TRUE"` activates multi-release scanning.
+        let good_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\r\nMulti-Release: TRUE\r\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "p/Target.class".to_string(),
+                    data: base,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/p/Target.class".to_string(),
+                    data: v17.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (good_classes, _) = scan_jar_class_entries(&good_jar, "good-mr.jar", Some(21)).unwrap();
+        assert_eq!(good_classes.len(), 1);
+        assert_eq!(good_classes[0].bytes, v17);
     }
 }

@@ -2308,39 +2308,101 @@ fn read_jar_manifest_bytes(jar_path: &Path) -> std::io::Result<JarManifestRead> 
     Ok(JarManifestRead::Absent)
 }
 
+fn split_manifest_byte_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(&bytes[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(&bytes[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&bytes[start..]);
+    }
+    lines
+}
+
 fn parse_manifest_classpath_entries(
     manifest_bytes: &[u8],
     include_class_path: bool,
     include_boot_class_path: bool,
-) -> Vec<String> {
-    let raw = String::from_utf8_lossy(manifest_bytes);
-    let unwrapped = crate::artifact_diff::unwrap_manifest_text(&raw)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+) -> (Vec<String>, bool) {
+    // Unfold `\r\n ` / `\n ` / `\r ` continuation lines at the byte level BEFORE decoding UTF-8
+    // so multi-byte UTF-8 characters split at 72-byte manifest wraps reassemble losslessly.
+    let mut logical_lines: Vec<Vec<u8>> = Vec::new();
     let mut saw_header = false;
-    let mut entries = Vec::new();
-    for line in unwrapped.lines() {
-        if line.trim().is_empty() {
+    let mut uncacheable = false;
+    for raw_line in split_manifest_byte_lines(manifest_bytes) {
+        if let Some(cont) = raw_line.strip_prefix(b" ") {
+            if let Some(last) = logical_lines.last_mut() {
+                last.extend_from_slice(cont);
+            } else {
+                uncacheable = true;
+                saw_header = true;
+                logical_lines.push(raw_line.to_vec());
+            }
+            continue;
+        }
+        if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
             if saw_header {
                 break;
             }
             continue;
         }
         saw_header = true;
-        if let Some((name, val)) = line.split_once(':') {
-            let header = name.trim();
-            let matched = (include_class_path && header.eq_ignore_ascii_case("Class-Path"))
-                || (include_boot_class_path && header.eq_ignore_ascii_case("Boot-Class-Path"));
-            if matched {
-                for token in val.split_whitespace() {
-                    if !token.is_empty() {
-                        entries.push(token.to_string());
-                    }
-                }
+        logical_lines.push(raw_line.to_vec());
+    }
+
+    let mut entries = Vec::new();
+    for line in logical_lines {
+        let Some(colon_idx) = line.iter().position(|&b| b == b':') else {
+            if std::str::from_utf8(&line).is_err() {
+                uncacheable = true;
+            }
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&line[..colon_idx]) else {
+            uncacheable = true;
+            continue;
+        };
+        let header = name.trim();
+        let matched = (include_class_path && header.eq_ignore_ascii_case("Class-Path"))
+            || (include_boot_class_path && header.eq_ignore_ascii_case("Boot-Class-Path"));
+        if !matched {
+            continue;
+        }
+        let Ok(val) = std::str::from_utf8(&line[colon_idx + 1..]) else {
+            uncacheable = true;
+            continue;
+        };
+        if val.contains('\0') {
+            uncacheable = true;
+            continue;
+        }
+        for token in val.split_whitespace() {
+            if token.chars().any(char::is_control) {
+                uncacheable = true;
+                continue;
+            }
+            if !token.is_empty() {
+                entries.push(token.to_string());
             }
         }
     }
-    entries
+    (entries, uncacheable)
 }
 
 enum ManifestClasspathTarget {
@@ -3324,8 +3386,11 @@ fn expand_jar_manifest_classpath_into_audit(
                 continue;
             }
         };
-        let cp_tokens =
+        let (cp_tokens, manifest_uncacheable) =
             parse_manifest_classpath_entries(&manifest_bytes, need_cp, need_boot);
+        if manifest_uncacheable {
+            audit.uncacheable = true;
+        }
         for token in cp_tokens {
             for target in resolve_manifest_classpath_targets(&jar_path, &jar_key, &token) {
                 let seq = manifest_dep_seq;
@@ -9871,6 +9936,115 @@ mod tests {
                 assert!(is_uncacheable_inputs_hash(&h_unreadable));
             }
             fs::set_permissions(&sibling_mod, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn ag_stat_04_manifest_unfolds_continuation_bytes_before_utf8_decode() {
+        // 1. Multi-byte UTF-8 split across `\r\n `, `\n `, and `\r ` continuation lines unfolds cleanly.
+        let mut raw_mf = Vec::new();
+        raw_mf.extend_from_slice(b"Manifest-Version: 1.0\r\nClass-Path: dep-\xc3");
+        raw_mf.extend_from_slice(b"\r\n \xa9-\xe4\xb8");
+        raw_mf.extend_from_slice(b"\n \xad-\xf0\x9f");
+        raw_mf.extend_from_slice(b"\r \x98\x80.jar\r\nBoot-Class-Path: boot-\xc3");
+        raw_mf.extend_from_slice(b"\r\n \xa9.jar\r\n\r\nName: PerEntry\r\n");
+
+        let (both, uncacheable) = parse_manifest_classpath_entries(&raw_mf, true, true);
+        assert!(!uncacheable);
+        assert_eq!(both, vec!["dep-é-中-😀.jar", "boot-é.jar"]);
+
+        // 2. End-to-end JAR manifest expansion tracks dependencies whose UTF-8 names were wrapped
+        //    mid-sequence across `\r\n ` continuations and detects mutations inside them.
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, build_test_jar(&[("Agent.class", b"a", false)])).unwrap();
+
+        let dep_jar = dir.path().join("dep-é中.jar");
+        fs::write(&dep_jar, build_test_jar(&[("Dep.class", b"v1", false)])).unwrap();
+        let main_jar = dir.path().join("main.jar");
+        let mut wrapped_mf = Vec::new();
+        wrapped_mf.extend_from_slice(b"Manifest-Version: 1.0\r\nClass-Path: dep-\xc3");
+        wrapped_mf.extend_from_slice(b"\r\n \xa9\xe4");
+        raw_push_utf8_cont(&mut wrapped_mf, b"\xb8\xad.jar\r\n");
+        fs::write(
+            &main_jar,
+            build_test_jar(&[("META-INF/MANIFEST.MF", &wrapped_mf, false)]),
+        )
+        .unwrap();
+
+        let hash_cp = || {
+            hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&main_jar),
+                "21.0.5",
+                "MainTest#t",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h1 = hash_cp();
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        fs::write(&dep_jar, build_test_jar(&[("Dep.class", b"v2", false)])).unwrap();
+        let h2 = hash_cp();
+        assert!(
+            !is_uncacheable_inputs_hash(&h2),
+            "valid split UTF-8 manifest path must stay cacheable"
+        );
+        assert_ne!(
+            h1, h2,
+            "mutation to JAR named via wrapped UTF-8 Class-Path must invalidate inputs_hash"
+        );
+
+        // 3. Invalid UTF-8 bytes or control characters mark manifest uncacheable and propagate.
+        let (_, bad_utf8) =
+            parse_manifest_classpath_entries(b"Manifest-Version: 1.0\r\nClass-Path: \xff\xfe.jar\r\n", true, false);
+        assert!(bad_utf8);
+
+        let (_, bad_ctrl) =
+            parse_manifest_classpath_entries(b"Manifest-Version: 1.0\r\nClass-Path: a\x07b.jar\r\n", true, false);
+        assert!(bad_ctrl);
+
+        let (_, stray_cont) =
+            parse_manifest_classpath_entries(b" stray-continuation.jar\r\nManifest-Version: 1.0\r\n", true, false);
+        assert!(stray_cont);
+
+        let bad_jar = dir.path().join("bad-utf8.jar");
+        fs::write(
+            &bad_jar,
+            build_test_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nClass-Path: bad-\xff.jar\r\n",
+                false,
+            )]),
+        )
+        .unwrap();
+        let h_bad = hash_jvm_inputs_with_config(
+            &agent,
+            &[bad_jar],
+            "21.0.5",
+            "MainTest#t",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert!(is_uncacheable_inputs_hash(&h_bad));
+
+        fn raw_push_utf8_cont(dst: &mut Vec<u8>, suffix: &[u8]) {
+            dst.extend_from_slice(b"\r\n ");
+            dst.extend_from_slice(suffix);
         }
     }
 }

@@ -1535,12 +1535,57 @@ fn pytest_nodeid_matches_target(candidate: &str, target: &str) -> bool {
     if cand == tgt {
         return true;
     }
-    if !tgt.contains('[') {
-        if let Some((base, _)) = cand.split_once('[') {
-            return base == tgt;
+    let cand_parts = rewindpy_cli::project::split_nodeid_outside_brackets(&cand);
+    let tgt_parts = rewindpy_cli::project::split_nodeid_outside_brackets(&tgt);
+    if cand_parts.is_empty() || tgt_parts.is_empty() || cand_parts.len() < tgt_parts.len() {
+        return false;
+    }
+    // Any explicit `[param]` in `target` requires an exact nodeid match (handled by `cand == tgt`).
+    if tgt_parts.iter().any(|p| p.contains('[')) {
+        return false;
+    }
+    if cand_parts.len() == tgt_parts.len() {
+        let last_idx = tgt_parts.len() - 1;
+        if cand_parts[..last_idx] != tgt_parts[..last_idx] {
+            return false;
+        }
+        return cand_parts[last_idx] == tgt_parts[last_idx]
+            || cand_parts[last_idx]
+                .split_once('[')
+                .is_some_and(|(base, _)| base == tgt_parts[last_idx]);
+    }
+    // File-level (`test_x.py`) or class-level (`test_x.py::TestExample`) containment.
+    cand_parts[..tgt_parts.len()] == tgt_parts[..]
+}
+
+fn match_junit_class_prefix(classname: &str, mod_dot: &str, class_parts: &[&str]) -> Option<Vec<String>> {
+    let mod_leaf = mod_dot.rsplit('.').next().unwrap_or(mod_dot);
+    let mut mod_variants = vec![mod_dot.to_string()];
+    if mod_leaf != mod_dot {
+        mod_variants.push(mod_leaf.to_string());
+    }
+
+    for mod_v in mod_variants {
+        let target_cls = if class_parts.is_empty() {
+            mod_v.clone()
+        } else {
+            format!("{mod_v}.{}", class_parts.join("."))
+        };
+        if classname == target_cls || classname.ends_with(&format!(".{target_cls}")) {
+            return Some(class_parts.iter().map(|s| (*s).to_string()).collect());
+        }
+        if let Some(rest) = classname.strip_prefix(&format!("{target_cls}.")) {
+            let mut out: Vec<String> = class_parts.iter().map(|s| (*s).to_string()).collect();
+            out.extend(rest.split('.').filter(|s| !s.is_empty()).map(str::to_string));
+            return Some(out);
+        }
+        if let Some((_, rest)) = classname.split_once(&format!(".{target_cls}.")) {
+            let mut out: Vec<String> = class_parts.iter().map(|s| (*s).to_string()).collect();
+            out.extend(rest.split('.').filter(|s| !s.is_empty()).map(str::to_string));
+            return Some(out);
         }
     }
-    false
+    None
 }
 
 fn junit_target_matches_case(classname: &str, name: &str, target: &str) -> Option<String> {
@@ -1557,17 +1602,11 @@ fn junit_target_matches_case(classname: &str, name: &str, target: &str) -> Optio
     let mod_dot = mod_base.replace('/', ".");
 
     if parts.len() == 1 {
-        if classname == mod_dot
-            || classname.starts_with(&format!("{mod_dot}."))
-            || classname.ends_with(&format!(".{mod_dot}"))
-        {
-            let rest = classname
-                .strip_prefix(&format!("{mod_dot}."))
-                .unwrap_or("");
-            return Some(if rest.is_empty() {
+        if let Some(matched_classes) = match_junit_class_prefix(classname, &mod_dot, &[]) {
+            return Some(if matched_classes.is_empty() {
                 format!("{file_part}::{name}")
             } else {
-                format!("{file_part}::{}::{name}", rest.replace('.', "::"))
+                format!("{file_part}::{}::{name}", matched_classes.join("::"))
             });
         }
         return None;
@@ -1592,24 +1631,27 @@ fn junit_target_matches_case(classname: &str, name: &str, target: &str) -> Optio
             || (classname.ends_with(&format!(".{cls_suffix}"))
                 && target_cls.ends_with(&format!(".{classname}")))
     };
-    if !class_matches {
-        return None;
-    }
-
     let name_matches = if fn_spec.contains('[') {
         name == *fn_spec
     } else {
         name == *fn_spec || name.starts_with(&format!("{fn_spec}["))
     };
-    if !name_matches {
-        return None;
+    if class_matches && name_matches {
+        return Some(if class_parts.is_empty() {
+            format!("{file_part}::{name}")
+        } else {
+            format!("{file_part}::{}::{name}", class_parts.join("::"))
+        });
     }
 
-    Some(if class_parts.is_empty() {
-        format!("{file_part}::{name}")
-    } else {
-        format!("{file_part}::{}::{name}", class_parts.join("::"))
-    })
+    // Class-level selector (`test_x.py::TestExample` or `test_x.py::Outer::Inner`): match all
+    // test functions inside that class (and any nested classes).
+    if !fn_spec.contains('[') {
+        if let Some(matched_classes) = match_junit_class_prefix(classname, &mod_dot, &parts[1..]) {
+            return Some(format!("{file_part}::{}::{name}", matched_classes.join("::")));
+        }
+    }
+    None
 }
 
 fn resolve_pytest_junit_node_id(
@@ -1850,21 +1892,46 @@ fn parse_pytest_stdout_node_attribution(
     (passed_tests, failed_tests)
 }
 
+fn python_victim_failures<'a>(
+    run: &'a UninstrumentedRunResult,
+    victim: &str,
+) -> Vec<&'a UninstrumentedTestFailure> {
+    let matched: Vec<&'a UninstrumentedTestFailure> = run
+        .failed_tests
+        .iter()
+        .filter(|f| pytest_nodeid_matches_target(&f.test_id, victim))
+        .collect();
+    if !matched.is_empty() {
+        return matched;
+    }
+    // Only fall back to an unattributed failure when the run launched the victim alone.
+    if run.order.len() == 1
+        && pytest_nodeid_matches_target(&run.order[0], victim)
+        && run.failed_tests.len() == 1
+        && run.failed_tests[0].test_id.trim().is_empty()
+    {
+        return vec![&run.failed_tests[0]];
+    }
+    Vec::new()
+}
+
 fn python_victim_failure<'a>(
     run: &'a UninstrumentedRunResult,
     victim: &str,
 ) -> Option<&'a UninstrumentedTestFailure> {
-    run.failed_tests
-        .iter()
-        .find(|f| pytest_nodeid_matches_target(&f.test_id, victim))
-        .or_else(|| {
-            // Only fall back to an unattributed failure when the run launched the victim alone.
-            (run.order.len() == 1
-                && pytest_nodeid_matches_target(&run.order[0], victim)
-                && run.failed_tests.len() == 1
-                && run.failed_tests[0].test_id.trim().is_empty())
-            .then(|| &run.failed_tests[0])
-        })
+    python_victim_failures(run, victim).into_iter().next()
+}
+
+fn python_victim_failure_matches_signature(
+    run: &UninstrumentedRunResult,
+    f: &UninstrumentedTestFailure,
+    sig: &ExpectedSignature,
+) -> bool {
+    let mut matched = matches_expected_signature_text(sig, &python_failure_text(f));
+    if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
+        matched = matches_expected_signature_text(sig, &format!("{}\n{}", run.stdout, run.stderr));
+    }
+    matched
 }
 
 fn python_failure_text(f: &UninstrumentedTestFailure) -> String {
@@ -1903,17 +1970,14 @@ fn classify_python_victim_outcome(
     if run.runner_started.is_none() {
         return VictimOutcome::Unknown;
     }
-    if let Some(f) = python_victim_failure(run, victim) {
+    let victim_failures = python_victim_failures(run, victim);
+    if !victim_failures.is_empty() {
         let Some(sig) = sig.filter(|s| !s.is_empty()) else {
             return VictimOutcome::FailedMatching;
         };
-        let mut matched = matches_expected_signature_text(sig, &python_failure_text(f));
-        if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
-            matched = matches_expected_signature_text(
-                sig,
-                &format!("{}\n{}", run.stdout, run.stderr),
-            );
-        }
+        let matched = victim_failures
+            .iter()
+            .any(|f| python_victim_failure_matches_signature(run, f, sig));
         return if matched {
             VictimOutcome::FailedMatching
         } else {
@@ -2028,12 +2092,63 @@ fn run_python_pytest_uninstrumented(
         });
     }
 
-    // pytest exit code 1 = test failure(s); codes 2..=5 or missing pytest module are launch/collection errors.
+    let junit_cases = if junit_path.is_file() {
+        parse_py_junit_xml_cases(&read(&junit_path))
+    } else {
+        Vec::new()
+    };
+
+    let mut junit_passed_tests = Vec::new();
+    let mut junit_failed_tests = Vec::new();
+    if !junit_cases.is_empty() {
+        for tc in junit_cases {
+            let node_id =
+                resolve_pytest_junit_node_id(&plan.work_dir, targets, &tc.classname, &tc.name);
+            let has_failure =
+                tc.exc_type.is_some() || tc.message.is_some() || tc.body.is_some();
+            if has_failure {
+                let (failure_class, message, stack_excerpt) = extract_pytest_failure_details(
+                    tc.exc_type.as_deref(),
+                    tc.message.as_deref(),
+                    tc.body.as_deref(),
+                );
+                junit_failed_tests.push(UninstrumentedTestFailure {
+                    test_id: node_id,
+                    failure_class,
+                    message,
+                    stack_excerpt,
+                });
+            } else if !tc.skipped && !node_id.is_empty() && !junit_passed_tests.contains(&node_id) {
+                junit_passed_tests.push(node_id);
+            }
+        }
+    }
+    let has_junit_cases = !junit_passed_tests.is_empty()
+        || !junit_failed_tests.is_empty()
+        || junit_path
+            .is_file()
+            .then(|| !parse_py_junit_xml_cases(&read(&junit_path)).is_empty())
+            .unwrap_or(false);
+    let has_junit_executed = !junit_passed_tests.is_empty() || !junit_failed_tests.is_empty();
+
+    let (stdout_passed, stdout_failed) = if !passed && !has_junit_executed {
+        parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, false)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let has_stdout_executed = !stdout_passed.is_empty()
+        || stdout_failed
+            .iter()
+            .any(|f| !f.test_id.trim().is_empty());
+    let has_executed_evidence = has_junit_executed || has_stdout_executed;
+
+    // pytest exit code 1 = test failure(s); codes 2..=5 or missing pytest module (when no
+    // executed-test evidence exists) are launch/collection errors.
     let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    let is_test_fail = !passed
-        && exit_code == Some(1)
-        && !combined_lower.contains("no module named pytest")
-        && !combined_lower.contains("no module named 'pytest'");
+    let missing_pytest = !has_executed_evidence
+        && (combined_lower.contains("no module named pytest")
+            || combined_lower.contains("no module named 'pytest'"));
+    let is_test_fail = !passed && exit_code == Some(1) && !missing_pytest;
     if !passed && !is_test_fail {
         let launch_err = stderr
             .lines()
@@ -2055,36 +2170,9 @@ fn run_python_pytest_uninstrumented(
         });
     }
 
-    let junit_cases = if junit_path.is_file() {
-        parse_py_junit_xml_cases(&read(&junit_path))
-    } else {
-        Vec::new()
-    };
-
-    if !junit_cases.is_empty() {
-        let mut passed_tests = Vec::new();
-        let mut failed_tests = Vec::new();
-        for tc in junit_cases {
-            let node_id =
-                resolve_pytest_junit_node_id(&plan.work_dir, targets, &tc.classname, &tc.name);
-            let has_failure =
-                tc.exc_type.is_some() || tc.message.is_some() || tc.body.is_some();
-            if has_failure {
-                let (failure_class, message, stack_excerpt) = extract_pytest_failure_details(
-                    tc.exc_type.as_deref(),
-                    tc.message.as_deref(),
-                    tc.body.as_deref(),
-                );
-                failed_tests.push(UninstrumentedTestFailure {
-                    test_id: node_id,
-                    failure_class,
-                    message,
-                    stack_excerpt,
-                });
-            } else if !tc.skipped && !node_id.is_empty() && !passed_tests.contains(&node_id) {
-                passed_tests.push(node_id);
-            }
-        }
+    if has_junit_cases {
+        let mut passed_tests = junit_passed_tests;
+        let mut failed_tests = junit_failed_tests;
         if is_test_fail && failed_tests.is_empty() {
             let (extra_passed, extra_failed) =
                 parse_pytest_stdout_node_attribution(&stdout, &stderr, targets, true);
@@ -2554,7 +2642,15 @@ pub(crate) fn run_python_v2_repro_to(
             VictimOutcome::Passed => iso_pass += 1,
             VictimOutcome::FailedMatching => {
                 iso_matched_fail += 1;
-                if let Some(f) = python_victim_failure(&res, &plan.target) {
+                let matching_failure = python_victim_failures(&res, &plan.target)
+                    .into_iter()
+                    .find(|f| {
+                        effective_sig.as_ref().is_none_or(|sig| {
+                            python_victim_failure_matches_signature(&res, f, sig)
+                        })
+                    })
+                    .or_else(|| python_victim_failure(&res, &plan.target));
+                if let Some(f) = matching_failure {
                     victim_fingerprints.insert(python_failure_fingerprint(f));
                 }
             }
@@ -4687,5 +4783,232 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             "tests/test_mod.py::test_parse[foo::bar]",
             &[]
         ));
+    }
+
+    #[test]
+    fn ag_rust_03_pytest_selector_containment_matches_file_and_class_targets() {
+        // File-level selector matches functions, class methods, and parametrized cases inside the file.
+        assert!(pytest_nodeid_matches_target("test_x.py::test_x", "test_x.py"));
+        assert!(pytest_nodeid_matches_target(
+            "tests/test_x.py::TestExample::test_m",
+            "tests/test_x.py"
+        ));
+        assert!(pytest_nodeid_matches_target(
+            "./tests\\test_x.py::test_m[a::b]",
+            "tests/test_x.py"
+        ));
+        assert!(!pytest_nodeid_matches_target(
+            "tests/test_other.py::test_x",
+            "tests/test_x.py"
+        ));
+
+        // Class-level selector matches methods and nested classes inside the class, not siblings.
+        assert!(pytest_nodeid_matches_target(
+            "test_x.py::TestExample::test_x",
+            "test_x.py::TestExample"
+        ));
+        assert!(pytest_nodeid_matches_target(
+            "test_x.py::TestExample::Inner::test_x[1]",
+            "test_x.py::TestExample"
+        ));
+        assert!(!pytest_nodeid_matches_target(
+            "test_x.py::TestExample2::test_x",
+            "test_x.py::TestExample"
+        ));
+        assert!(!pytest_nodeid_matches_target(
+            "test_x.py::test_x",
+            "test_x.py::TestExample"
+        ));
+        // Broader candidate never matches narrower target.
+        assert!(!pytest_nodeid_matches_target(
+            "test_x.py",
+            "test_x.py::TestExample"
+        ));
+
+        // Parameterized selector preserves exact param matching.
+        assert!(pytest_nodeid_matches_target(
+            "test_x.py::test_x[1]",
+            "test_x.py::test_x[1]"
+        ));
+        assert!(!pytest_nodeid_matches_target(
+            "test_x.py::test_x[2]",
+            "test_x.py::test_x[1]"
+        ));
+        assert!(!pytest_nodeid_matches_target(
+            "test_x.py::test_x",
+            "test_x.py::test_x[1]"
+        ));
+        assert!(pytest_nodeid_matches_target(
+            "test_x.py::test_x[1]",
+            "test_x.py::test_x"
+        ));
+
+        // JUnit XML resolution for file-level and class-level targets (both with and without __init__.py).
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            resolve_pytest_junit_node_id(dir.path(), &["tests/test_x.py"], "test_x", "test_fn"),
+            "tests/test_x.py::test_fn"
+        );
+        assert_eq!(
+            resolve_pytest_junit_node_id(
+                dir.path(),
+                &["tests/test_x.py::TestExample"],
+                "tests.test_x.TestExample",
+                "test_m"
+            ),
+            "tests/test_x.py::TestExample::test_m"
+        );
+        assert_eq!(
+            resolve_pytest_junit_node_id(
+                dir.path(),
+                &["tests/test_x.py::TestExample"],
+                "test_x.TestExample",
+                "test_m[a]"
+            ),
+            "tests/test_x.py::TestExample::test_m[a]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_03_and_08_python_repro_handles_file_class_targets_and_assertion_mentioning_missing_pytest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(
+            proj.join("tests/test_x.py"),
+            "class TestExample:\n    def test_m(self):\n        assert False, 'No module named pytest'\n",
+        )
+        .unwrap();
+        let store_dir = tmp.path().join("store");
+
+        let fake_py = tmp.path().join("fake_py.sh");
+        // Modes:
+        // - class_fail_msg_no_pytest: pytest runs test_m inside TestExample; test assertion text
+        //   contains "No module named pytest", JUnit records testcase failure, exit 1.
+        // - missing_pytest: python -m pytest fails to launch (no junitxml, stderr has No module named pytest).
+        fs::write(
+            &fake_py,
+            r#"#!/bin/sh
+if [ "$2" = "pytest" ]; then
+  if [ "$FAKE_PY_MODE" = "missing_pytest" ]; then
+    echo "/usr/bin/python3: No module named pytest" >&2
+    exit 1
+  fi
+  junit=""
+  for a in "$@"; do
+    case "$a" in
+      --junitxml=*) junit="${a#--junitxml=}" ;;
+    esac
+  done
+  cat > "$junit" <<'XML'
+<testsuite tests="1" failures="1">
+  <testcase classname="test_x.TestExample" name="test_m" time="0.01">
+    <failure type="AssertionError" message="No module named pytest">tests/test_x.py:12: in TestExample.test_m
+E   AssertionError: No module named pytest</failure>
+  </testcase>
+</testsuite>
+XML
+  echo "E   AssertionError: No module named pytest" >&2
+  echo "FAILED tests/test_x.py::TestExample::test_m - AssertionError: No module named pytest"
+  exit 1
+fi
+
+# rewindpy.worker -> valid deterministic fail
+exec /usr/bin/python3 -c '
+import json, os
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+events = [
+    {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""},
+    {"step":1,"t":1000,"tid":"T0","kind":"STEP","op":"line","loc":"tests/test_x.py:12","res":"","detail":""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+if mode != "replay":
+    with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+        f.write(b"RWND\x01\x00\x00\x00" + (0).to_bytes(8, "little") + b"\x00\x00")
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({
+        "status": "fail",
+        "exitCode": 1,
+        "steps": 1,
+        "virtualTimeNs": 1000,
+        "targetReached": True,
+        "validCompletion": True,
+        "replayable": True,
+        "failure": {"kind": "assertion", "message": "AssertionError: No module named pytest", "step": 1,
+                    "location": {"file": "tests/test_x.py", "line": 12, "function": "TestExample.test_m"}},
+    }, out)
+'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cap_path = proj.join("cap.bin");
+        fs::write(&cap_path, b"dummy").unwrap();
+
+        let prev = env::var_os("FAKE_PY_MODE");
+        env::set_var("FAKE_PY_MODE", "class_fail_msg_no_pytest");
+
+        // 1. Class-level target `tests/test_x.py::TestExample` AND assertion containing
+        //    "No module named pytest" must NOT report `victim_not_entered` or `rerun_launch_error`!
+        let class_plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_x.py::TestExample",
+            Vec::new(),
+            "AssertionError",
+            "No module named pytest",
+        );
+        let mut a = args(&proj, None);
+        a.seeds = 1;
+        a.store = Some(store_dir.clone());
+        a.json = true;
+        let mut out = Vec::new();
+        let code = run_python_v2_repro_to(&a, &cap_path, &class_plan, None, &mut out).unwrap();
+        let rep: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(code, 1, "{rep}");
+        assert_ne!(rep["verdict"]["verdict"], "infrastructure", "{rep}");
+        assert_eq!(rep["stages"][2]["name"], "baseline_isolated", "{rep}");
+        assert_eq!(rep["stages"][2]["status"], "all_failed", "{rep}");
+
+        // 2. File-level target `tests/test_x.py` also matches JUnit `tests/test_x.py::TestExample::test_m`.
+        let file_plan = make_python_repro_plan(
+            &proj,
+            &fake_py,
+            "tests/test_x.py",
+            Vec::new(),
+            "AssertionError",
+            "No module named pytest",
+        );
+        let mut out_file = Vec::new();
+        let code_file =
+            run_python_v2_repro_to(&a, &cap_path, &file_plan, None, &mut out_file).unwrap();
+        let rep_file: Value = serde_json::from_slice(&out_file).unwrap();
+        assert_eq!(code_file, 1, "{rep_file}");
+        assert_eq!(rep_file["stages"][2]["status"], "all_failed", "{rep_file}");
+
+        // 3. True missing pytest (no JUnit, no executed-test evidence) STILL reports `rerun_launch_error`.
+        env::set_var("FAKE_PY_MODE", "missing_pytest");
+        let res_missing =
+            run_python_pytest_uninstrumented(&class_plan, &[class_plan.target.as_str()]).unwrap();
+        assert_eq!(res_missing.runner_started, Some(false));
+        assert!(res_missing.launch_error.is_some());
+        assert_eq!(
+            classify_python_victim_outcome(&res_missing, &class_plan.target, None),
+            VictimOutcome::LaunchError
+        );
+
+        match prev {
+            Some(v) => env::set_var("FAKE_PY_MODE", v),
+            None => env::remove_var("FAKE_PY_MODE"),
+        }
     }
 }

@@ -40,6 +40,8 @@ const RECORDED_SEED_RUNS: usize = 3;
 /// Stage B: at most this many other seeds (`min(--seeds, 8)`).
 const MAX_SWEEP_SEEDS: u64 = 8;
 const DEFAULT_BAZEL_TIMEOUT_SECS: u64 = 600;
+/// Upper bound (30 days) for `--bazel-timeout-secs` so `Instant::now() + timeout` cannot overflow.
+pub(crate) const MAX_BAZEL_TIMEOUT_SECS: u64 = 86_400 * 30;
 const DEFAULT_STRATEGY: &str = "pct";
 const WORKSPACE_MARKERS: &[&str] = &["MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"];
 const STDERR_TAIL_LINES: usize = 15;
@@ -60,7 +62,7 @@ pub struct BazelReplayArgs {
         long = "bazel-timeout-secs",
         default_value_t = DEFAULT_BAZEL_TIMEOUT_SECS,
         value_name = "SECS",
-        value_parser = clap::value_parser!(u64).range(1..)
+        value_parser = clap::value_parser!(u64).range(1..=MAX_BAZEL_TIMEOUT_SECS)
     )]
     pub bazel_timeout_secs: u64,
 }
@@ -894,10 +896,18 @@ pub(crate) struct RunEvidence {
     pub exit: BazelExit,
     pub outcome: RunOutcome,
     pub activation_confirmed: bool,
+    pub activation_state: Option<String>,
     pub evidence: Vec<PathBuf>,
 }
 
 impl RunEvidence {
+    fn describe_unconfirmed_activation(&self) -> String {
+        match self.activation_state.as_deref() {
+            Some("missing") | None => "missing instrumentation.schedulerActivation".to_string(),
+            Some(other) => format!("instrumentation.schedulerActivation={other}"),
+        }
+    }
+
     fn describe(&self, recorded_exit: i32) -> String {
         let evidence = if self.evidence.is_empty() {
             String::new()
@@ -1049,7 +1059,7 @@ fn spawn_and_wait(
         Err(e) => return BazelExit::SpawnFailed(e.to_string()),
     };
     // On expiry the whole process group is killed (the Bazel client and anything it started).
-    let mut guard = ChildKillGuard::from_child(child);
+    let mut guard = ChildKillGuard::from_group_leader(child);
     let wait = guard.wait_with_timeout(timeout);
     drop(guard);
     match wait {
@@ -1098,13 +1108,30 @@ fn run_once(
     } else {
         classify_run(plan, seed, &exit, &capsules, &tail, &testlogs)
     };
+    let activation_confirmed = !capsules.is_empty()
+        && capsules
+            .iter()
+            .all(|f| f.activation.as_deref() == Some("confirmed"));
+    let activation_state = if activation_confirmed {
+        Some("confirmed".to_string())
+    } else if capsules.is_empty() {
+        None
+    } else {
+        Some(
+            capsules
+                .iter()
+                .find_map(|f| {
+                    (f.activation.as_deref() != Some("confirmed"))
+                        .then(|| f.activation.clone().unwrap_or_else(|| "missing".to_string()))
+                })
+                .unwrap_or_else(|| "missing".to_string()),
+        )
+    };
     Ok(RunEvidence {
         seed,
         exit,
-        activation_confirmed: !capsules.is_empty()
-            && capsules
-                .iter()
-                .all(|f| f.activation.as_deref() == Some("confirmed")),
+        activation_confirmed,
+        activation_state,
         evidence: capsules.into_iter().map(|f| f.path).collect(),
         outcome,
     })
@@ -1312,7 +1339,7 @@ pub(crate) fn replay_stages(
     let mut sweep: Vec<RunEvidence> = Vec::new();
     for i in 1..=k {
         let ev = run(plan.seed.wrapping_add(i))?;
-        let stop = ev.outcome.stops_replay();
+        let stop = ev.outcome.stops_replay() || !ev.activation_confirmed;
         sweep.push(ev);
         if stop {
             break;
@@ -1321,11 +1348,20 @@ pub(crate) fn replay_stages(
     matched += count(&sweep, |o| *o == RunOutcome::Fail);
     unmatched += count(&sweep, |o| matches!(o, RunOutcome::FailedDifferently(_)));
     let stop_b = sweep.iter().find(|e| e.outcome.stops_replay()).cloned();
+    let unconfirmed_b = sweep
+        .iter()
+        .find(|e| !e.outcome.stops_replay() && !e.activation_confirmed)
+        .cloned();
     let mut fail_seeds = vec![plan.seed];
-    fail_seeds.extend(sweep.iter().filter(|e| e.outcome == RunOutcome::Fail).map(|e| e.seed));
+    fail_seeds.extend(
+        sweep
+            .iter()
+            .filter(|e| e.activation_confirmed && e.outcome == RunOutcome::Fail)
+            .map(|e| e.seed),
+    );
     let pass_seeds: Vec<u64> = sweep
         .iter()
-        .filter(|e| e.outcome == RunOutcome::Pass)
+        .filter(|e| e.activation_confirmed && e.outcome == RunOutcome::Pass)
         .map(|e| e.seed)
         .collect();
     let other_seeds: Vec<u64> = sweep
@@ -1336,7 +1372,11 @@ pub(crate) fn replay_stages(
     stages.push(stage(
         3,
         "seed_sweep",
-        if stop_b.is_some() { "error" } else { "ok" },
+        if stop_b.is_some() || unconfirmed_b.is_some() {
+            "error"
+        } else {
+            "ok"
+        },
         format!(
             "{} other seed(s) (min(--seeds, {MAX_SWEEP_SEEDS}) = {k}), one bazel run each: {}",
             sweep.len(),
@@ -1362,6 +1402,22 @@ pub(crate) fn replay_stages(
             unmatched,
         );
     }
+    if let Some(ev) = unconfirmed_b {
+        return done(
+            ReproVerdict::Inconclusive {
+                reason: format!(
+                    "scheduler_activation_unconfirmed: sweep run at seed {} did not confirm scheduler activation ({}); stage A had reproduced the failure {n}/{n} at seed {}",
+                    ev.seed,
+                    ev.describe_unconfirmed_activation(),
+                    plan.seed
+                ),
+            },
+            stages,
+            vec![fail_cmd, plan.shell_command(ev.seed, &[])],
+            matched,
+            unmatched,
+        );
+    }
     if !pass_seeds.is_empty() {
         return done(
             ReproVerdict::FlakeSuspected {
@@ -1377,9 +1433,23 @@ pub(crate) fn replay_stages(
             unmatched,
         );
     }
-    if other_seeds.is_empty() {
+    if !sweep.is_empty() && other_seeds.is_empty() {
         return done(
             ReproVerdict::DeterministicFailure,
+            stages,
+            vec![fail_cmd],
+            matched,
+            unmatched,
+        );
+    }
+    if sweep.is_empty() {
+        return done(
+            ReproVerdict::Inconclusive {
+                reason: format!(
+                    "reproduced_at_recorded_seed: {n}/{n} at seed {}; no sweep seeds were executed",
+                    plan.seed
+                ),
+            },
             stages,
             vec![fail_cmd],
             matched,
@@ -1557,6 +1627,12 @@ pub(crate) fn replay_to(
     cli_expected_sig: Option<ExpectedSignature>,
     out: &mut impl Write,
 ) -> Result<i32> {
+    if !(1..=MAX_BAZEL_TIMEOUT_SECS).contains(&args.bazel_replay.bazel_timeout_secs) {
+        anyhow::bail!(
+            "--bazel-timeout-secs must be between 1 and {MAX_BAZEL_TIMEOUT_SECS} seconds (got {})",
+            args.bazel_replay.bazel_timeout_secs
+        );
+    }
     let local = resolve_local(args, cap.runtime);
     let (plan, trust) =
         build_plan_with_signature(cap, &local, args.trust_capsule, cli_expected_sig.as_ref());
@@ -1586,7 +1662,7 @@ pub(crate) fn replay_to(
             return Ok(if trust.is_blocked() {
                 REPRO_EXIT_UNTRUSTED_CAPSULE
             } else {
-                0
+                super::repro_verdict_exit_code(&rep.verdict)
             });
         }
     };
@@ -1624,7 +1700,11 @@ pub(crate) fn replay_to(
         result.unmatched,
     );
     emit_repro_output_with_trust(&rep, Some(&trust), args.json, out)?;
-    Ok(0)
+    Ok(if trust.is_blocked() {
+        REPRO_EXIT_UNTRUSTED_CAPSULE
+    } else {
+        super::repro_verdict_exit_code(&rep.verdict)
+    })
 }
 
 /// `rewind repro <rewind-bazel-capsule.json>`: replay through the local Bazel.
@@ -1868,6 +1948,7 @@ mod tests {
             exit: BazelExit::Code(if outcome == RunOutcome::Pass { 0 } else { 3 }),
             outcome,
             activation_confirmed: confirmed,
+            activation_state: confirmed.then(|| "confirmed".to_string()),
             evidence: Vec::new(),
         }
     }
@@ -1977,6 +2058,21 @@ write() {
 }
 case "$outcome" in
   fail) write 1 "java.lang.AssertionError: boom"; exit 3 ;;
+  fail_zero_sessions)
+    mkdir -p "$dir"
+    printf '{"schemaVersion":"rewind-bazel-capsule/v1","timestampUtc":"t","testTarget":"//pkg:t","testWorkspace":null,"runtime":"jvm","seed":%s,"strategy":"pct","exitCode":1,"program":"p","args":[],"injectedArgs":[],"envKeys":[],"redactedEnv":{},"stdoutExcerpt":"","stderrExcerpt":"java.lang.AssertionError: boom","reproduceCommand":"","instrumentation":{"schedulerActivation":"zero_sessions"}}\n' "$seed" > "$dir/rewind-bazel-capsule.json"
+    exit 3
+    ;;
+  fail_partial)
+    mkdir -p "$dir"
+    printf '{"schemaVersion":"rewind-bazel-capsule/v1","timestampUtc":"t","testTarget":"//pkg:t","testWorkspace":null,"runtime":"jvm","seed":%s,"strategy":"pct","exitCode":1,"program":"p","args":[],"injectedArgs":[],"envKeys":[],"redactedEnv":{},"stdoutExcerpt":"","stderrExcerpt":"java.lang.AssertionError: boom","reproduceCommand":"","instrumentation":{"schedulerActivation":"partial"}}\n' "$seed" > "$dir/rewind-bazel-capsule.json"
+    exit 3
+    ;;
+  fail_missing_act)
+    mkdir -p "$dir"
+    printf '{"schemaVersion":"rewind-bazel-capsule/v1","timestampUtc":"t","testTarget":"//pkg:t","testWorkspace":null,"runtime":"jvm","seed":%s,"strategy":"pct","exitCode":1,"program":"p","args":[],"injectedArgs":[],"envKeys":[],"redactedEnv":{},"stdoutExcerpt":"","stderrExcerpt":"java.lang.AssertionError: boom","reproduceCommand":""}\n' "$seed" > "$dir/rewind-bazel-capsule.json"
+    exit 3
+    ;;
   other) write 1 "java.lang.IllegalStateException: other"; exit 3 ;;
   pass) write 0 ""; exit 0 ;;
   nocap) exit 3 ;;
@@ -2081,30 +2177,31 @@ exit 2
             plan: &'static [&'static str],
             seeds: &'static str,
             verdict: &'static str,
+            exit_code: i32,
             reason_prefix: &'static str,
             runs: usize,
         }
         let cases = [
-            Case { runtime: "jvm", plan: &["fail", "fail", "fail", "pass", "fail"], seeds: "2", verdict: "flake_suspected",
+            Case { runtime: "jvm", plan: &["fail", "fail", "fail", "pass", "fail"], seeds: "2", verdict: "flake_suspected", exit_code: 1,
                 reason_prefix: "schedule_dependent_under_bazel_wrap: fails at seed(s) 7, 9, passes at seed(s) 8", runs: 5 },
-            Case { runtime: "jvm", plan: &["fail", "fail", "fail", "fail", "fail"], seeds: "2", verdict: "deterministic_failure",
+            Case { runtime: "jvm", plan: &["fail", "fail", "fail", "fail", "fail"], seeds: "2", verdict: "deterministic_failure", exit_code: 1,
                 reason_prefix: "", runs: 5 },
-            Case { runtime: "jvm", plan: &["fail", "pass", "fail"], seeds: "2", verdict: "flake_suspected",
+            Case { runtime: "jvm", plan: &["fail", "pass", "fail"], seeds: "2", verdict: "flake_suspected", exit_code: 1,
                 reason_prefix: "nondeterministic_reruns: 2/3 runs at the recorded seed 7", runs: 3 },
-            Case { runtime: "jvm", plan: &["pass", "pass", "pass"], seeds: "2", verdict: "inconclusive",
+            Case { runtime: "jvm", plan: &["pass", "pass", "pass"], seeds: "2", verdict: "inconclusive", exit_code: 2,
                 reason_prefix: "not_reproduced: 0/3", runs: 3 },
-            Case { runtime: "jvm", plan: &["error"], seeds: "2", verdict: "inconclusive",
+            Case { runtime: "jvm", plan: &["error"], seeds: "2", verdict: "inconclusive", exit_code: 2,
                 reason_prefix: "bazel_error: exit 1 at seed 7", runs: 1 },
-            Case { runtime: "jvm", plan: &["other", "other", "other"], seeds: "2", verdict: "inconclusive",
+            Case { runtime: "jvm", plan: &["other", "other", "other"], seeds: "2", verdict: "inconclusive", exit_code: 2,
                 reason_prefix: "different_failure: 0/3", runs: 3 },
-            Case { runtime: "python", plan: &["fail", "fail", "fail"], seeds: "2", verdict: "inconclusive",
+            Case { runtime: "python", plan: &["fail", "fail", "fail"], seeds: "2", verdict: "inconclusive", exit_code: 2,
                 reason_prefix: "reproduced_at_recorded_seed: 3/3", runs: 3 },
         ];
         for case in cases {
             let f = fixture(case.runtime, case.plan);
             let (code, val, argv_log) = run_fixture(&f, &["--seeds", case.seeds]);
             let (v, reason) = verdict(&val);
-            assert_eq!(code, 0, "{:?}", case.plan);
+            assert_eq!(code, case.exit_code, "{:?}", case.plan);
             assert_eq!(v, case.verdict, "{:?}: {reason}", case.plan);
             assert!(reason.starts_with(case.reason_prefix), "{:?}: {reason}", case.plan);
             assert_eq!(argv_log.matches("---\n").count(), case.runs, "{:?}", case.plan);
@@ -2136,7 +2233,7 @@ exit 2
         .unwrap();
         let (code, val, _) = run_fixture(&f, &["--seeds", "1"]);
         let (v, reason) = verdict(&val);
-        assert_eq!(code, 0);
+        assert_eq!(code, crate::repro_cmd::REPRO_EXIT_INCONCLUSIVE);
         assert_eq!(v, "inconclusive");
         assert!(reason.starts_with("missing_evidence:"), "{reason}");
         assert!(!stale.exists(), "the stale capsule must be deleted before the run");
@@ -2153,7 +2250,7 @@ exit 2
         let original = fs::read(&recorded).unwrap();
         f.capsule = recorded.clone();
         let (code, val, _) = run_fixture(&f, &["--seeds", "1"]);
-        assert_eq!(code, 0);
+        assert_eq!(code, crate::repro_cmd::REPRO_EXIT_INCONCLUSIVE);
         let (_, reason) = verdict(&val);
         assert!(reason.starts_with("reproduced_at_recorded_seed: 3/3"), "{reason}");
         let preserved = PathBuf::from(val["capsulePath"].as_str().unwrap());
@@ -2172,7 +2269,7 @@ exit 2
         let (code, val, _) = run_fixture(&f, &["--seeds", "1", "--bazel-timeout-secs", "1"]);
         assert!(start.elapsed() < Duration::from_secs(20));
         let (v, reason) = verdict(&val);
-        assert_eq!((code, v.as_str()), (0, "inconclusive"));
+        assert_eq!((code, v.as_str()), (crate::repro_cmd::REPRO_EXIT_INCONCLUSIVE, "inconclusive"));
         assert!(reason.starts_with("bazel_timeout:"), "{reason}");
     }
 
@@ -2192,7 +2289,7 @@ exit 2
         let f = fixture("jvm", &["fail"]);
         fs::remove_file(f.ws.join("MODULE.bazel")).unwrap();
         let (code, val, argv_log) = run_fixture(&f, &[]);
-        assert_eq!(code, 0);
+        assert_eq!(code, crate::repro_cmd::REPRO_EXIT_INCONCLUSIVE);
         let (_, reason) = verdict(&val);
         assert!(reason.starts_with("diagnosis_only: missing workspace:"), "{reason}");
         assert!(argv_log.is_empty());
@@ -2315,7 +2412,7 @@ exit 2
                 "exception:java.lang.IllegalStateException",
             ],
         );
-        assert_eq!(code, 0);
+        assert_eq!(code, crate::repro_cmd::REPRO_EXIT_INCONCLUSIVE);
         let (v, reason) = verdict(&val);
         assert_eq!(v, "inconclusive", "{val}");
         assert!(reason.starts_with("different_failure:"), "{reason}");
@@ -2338,9 +2435,160 @@ exit 2
                 "exception:java.lang.IllegalStateException",
             ],
         );
-        assert_eq!(code2, 0);
+        assert_eq!(code2, 1);
         let (v2, _) = verdict(&val2);
         assert_eq!(v2, "flake_suspected", "{val2}");
         assert_eq!(val2["signatureMatchedRuns"], 3, "{val2}");
+    }
+
+    #[test]
+    fn ag_rust_02_sweep_requires_confirmed_scheduler_activation_and_reports_affected_seed() {
+        for mode in ["fail_zero_sessions", "fail_partial", "fail_missing_act"] {
+            let f = fixture("jvm", &["fail", "fail", "fail", "fail", mode]);
+            let (code, val, argv_log) = run_fixture(&f, &["--seeds", "2"]);
+            let (v, reason) = verdict(&val);
+            assert_eq!(code, crate::repro_cmd::REPRO_EXIT_INCONCLUSIVE, "{mode}: {val}");
+            assert_eq!(v, "inconclusive", "{mode}: {reason}");
+            assert!(
+                reason.contains("scheduler_activation_unconfirmed") && reason.contains("seed 9"),
+                "{mode}: {reason}"
+            );
+            assert_eq!(argv_log.matches("---\n").count(), 5, "{mode}");
+        }
+
+        // Unconfirmed activation on the first sweep seed stops the sweep early without
+        // contributing to deterministic_failure or flake_suspected.
+        let tmp = tempdir().unwrap();
+        let ws = workspace(tmp.path());
+        let plan = plan_ok(
+            &capsule(Some("//pkg:t"), BazelTargetKind::Jvm, 1),
+            &local(&ws, "/opt/rewind", Some("/a.jar")),
+        );
+        let mut calls = Vec::new();
+        let res = replay_stages(&plan, 5, &mut |s| {
+            calls.push(s);
+            let confirmed = s == 7;
+            Ok(RunEvidence {
+                seed: s,
+                exit: BazelExit::Code(3),
+                outcome: RunOutcome::Fail,
+                activation_confirmed: confirmed,
+                activation_state: Some(if confirmed {
+                    "confirmed".to_string()
+                } else {
+                    "zero_sessions".to_string()
+                }),
+                evidence: Vec::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, vec![7, 7, 7, 8]);
+        match res.verdict {
+            ReproVerdict::Inconclusive { ref reason } => {
+                assert!(reason.contains("seed 8") && reason.contains("zero_sessions"), "{reason}");
+            }
+            ref other => panic!("expected inconclusive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ag_rust_07_bazel_timeout_secs_rejects_huge_bounds_without_panicking() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct W {
+            #[command(flatten)]
+            a: ReproArgs,
+        }
+
+        assert!(W::try_parse_from(["repro", "c.json", "--bazel-timeout-secs", "0"]).is_err());
+        assert!(W::try_parse_from([
+            "repro",
+            "c.json",
+            "--bazel-timeout-secs",
+            &u64::MAX.to_string(),
+        ])
+        .is_err());
+        assert!(W::try_parse_from([
+            "repro",
+            "c.json",
+            "--bazel-timeout-secs",
+            &(MAX_BAZEL_TIMEOUT_SECS + 1).to_string(),
+        ])
+        .is_err());
+
+        // Even if constructed directly without clap, `replay_to` validates bounds before spawning.
+        let f = fixture("jvm", &["fail"]);
+        let mut args = W::try_parse_from([
+            "repro",
+            &f.capsule.display().to_string(),
+            "--dir",
+            &f.ws.display().to_string(),
+            "--bazel",
+            &f.bazel.display().to_string(),
+            "--agent-jar",
+            &f.jar.display().to_string(),
+        ])
+        .unwrap()
+        .a;
+        args.bazel_replay.bazel_timeout_secs = u64::MAX;
+        let cap = match prepare_repro_capsule(&args, &f.capsule).unwrap() {
+            PreparedCapsule::BazelReplay(cap) => cap,
+            other => panic!("expected BazelReplay, got {other:?}"),
+        };
+        let mut buf = Vec::new();
+        let err = replay_to(&args, &f.capsule, &cap, None, &mut buf)
+            .expect_err("overflowing timeout must return Err, not panic");
+        assert!(err.to_string().contains("--bazel-timeout-secs"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_10_spawn_and_wait_kills_background_descendant_on_fast_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let ws = workspace(tmp.path());
+        let pid_file = tmp.path().join("bazel_descendant.pid");
+        let fake_bazel = tmp.path().join("fast_bazel");
+        fs::write(
+            &fake_bazel,
+            format!(
+                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho \"$!\" > \"{}\"\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bazel, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut l = local(&ws, "/opt/rewind", Some("/opt/agent.jar"));
+        l.bazel = Ok((fake_bazel, "--bazel".to_string()));
+        let plan = plan_ok(&capsule(Some("//pkg:t"), BazelTargetKind::Jvm, 1), &l);
+        let exit = spawn_and_wait(
+            &plan,
+            plan.seed,
+            Duration::from_secs(10),
+            &tmp.path().join("stdout.log"),
+            &tmp.path().join("stderr.log"),
+        );
+        assert_eq!(exit, BazelExit::Code(0));
+        let child_pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let dead = (0..50).any(|_| {
+            let ok = Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .status()
+                .unwrap()
+                .success();
+            if !ok {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        });
+        if !dead {
+            let _ = Command::new("kill")
+                .args(["-9", &child_pid.to_string()])
+                .status();
+        }
+        assert!(dead, "Bazel child group descendant pid {child_pid} survived leader exit");
     }
 }

@@ -153,15 +153,31 @@ def diff_state_snapshots(
             diffs.append(f"cwd={before.cwd!r}->{after.cwd!r}")
         if after.sys_path != before.sys_path:
             if ignore_sys_path_roots:
-                norm_roots = tuple(os.path.realpath(r) for r in ignore_sys_path_roots if r)
-                def _is_ignored(p: str) -> bool:
-                    rp = os.path.realpath(p)
-                    return any(rp == root or rp.startswith(root + os.sep) for root in norm_roots)
+                norm_roots_list: list[str] = []
+                for r in ignore_sys_path_roots:
+                    if isinstance(r, (str, bytes, os.PathLike)):
+                        try:
+                            rp_root = os.path.realpath(r)
+                        except (TypeError, ValueError, OSError):
+                            continue
+                        norm_roots_list.append(
+                            os.fsdecode(rp_root) if isinstance(rp_root, bytes) else rp_root
+                        )
+                norm_roots = tuple(norm_roots_list)
+                def _is_ignored(p: Any) -> bool:
+                    if not isinstance(p, (str, bytes, os.PathLike)):
+                        return False
+                    try:
+                        rp = os.path.realpath(p)
+                    except (TypeError, ValueError, OSError):
+                        return False
+                    rp_str = os.fsdecode(rp) if isinstance(rp, bytes) else rp
+                    return any(rp_str == root or rp_str.startswith(root + os.sep) for root in norm_roots)
                 before_filtered = tuple(p for p in before.sys_path if not _is_ignored(p))
                 after_filtered = tuple(p for p in after.sys_path if not _is_ignored(p))
             else:
-                before_filtered = before.sys_path
-                after_filtered = after.sys_path
+                before_filtered = tuple(before.sys_path)
+                after_filtered = tuple(after.sys_path)
             if after_filtered != before_filtered:
                 diffs.append(f"sys.path_changed({len(before.sys_path)}->{len(after.sys_path)})")
         if after.locale_str != before.locale_str:
@@ -551,6 +567,8 @@ class RewindSession:
         self._prev_sota_config: Any = None
         self._prev_fs_chaos: Any = None
         self._prev_dns_chaos: Any = None
+        self._prev_wire_controller: Any = None
+        self._session_wire_controller: Any = None
         self.crash_slice: PythonCrashSlice | None = None
 
         self._schedule_writer: ScheduleWriter | None = None
@@ -769,6 +787,7 @@ class RewindSession:
                 from . import detectors_sota as _sota
 
                 self._prev_sota_config = _sota.get_sota_config()
+                prev_wire = _sota.get_active_wire_controller()
                 _sota_cfg = _sota.SotaRuntimeConfig(
                     seed=effective_sota_seed,
                     sql_row_shuffle=self.sql_row_shuffle,
@@ -784,12 +803,41 @@ class RewindSession:
                     net_replay_frames=validated_net_frames,
                     net_replay_allow_unrecorded_outbound=self.net_replay_allow_unrecorded_outbound,
                 )
-                with _sota._SOTA_LOCK:
-                    self._prev_fs_chaos = _sota._ACTIVE_FS_CHAOS
-                    self._prev_dns_chaos = _sota._ACTIVE_DNS_CHAOS
-                    _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=effective_sota_seed)
-                    _sota._ACTIVE_DNS_CHAOS = _sota.DnsChaosController(seed=effective_sota_seed)
-                _sota.set_sota_config(_sota_cfg)
+                use_isolated_wire = bool(
+                    eff_net_replay
+                    or self.net_record
+                    or getattr(self._prev_sota_config, "net_replay", False)
+                )
+                if use_isolated_wire:
+                    sess_wire = _sota.WireFrameNetController()
+                    if eff_net_replay:
+                        if validated_net_frames is not None:
+                            sess_wire.load_replay_frames(
+                                validated_net_frames,
+                                allow_unrecorded_outbound=bool(
+                                    self.net_replay_allow_unrecorded_outbound
+                                ),
+                            )
+                        elif self.net_replay_allow_unrecorded_outbound:
+                            with sess_wire._lock:
+                                sess_wire._allow_unrecorded_outbound = True
+                    self._prev_wire_controller = prev_wire
+                    self._session_wire_controller = sess_wire
+                    with _sota._SOTA_LOCK:
+                        self._prev_fs_chaos = _sota._ACTIVE_FS_CHAOS
+                        self._prev_dns_chaos = _sota._ACTIVE_DNS_CHAOS
+                        _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=effective_sota_seed)
+                        _sota._ACTIVE_DNS_CHAOS = _sota.DnsChaosController(seed=effective_sota_seed)
+                        _sota._ACTIVE_WIRE = sess_wire
+                        _sota._SOTA_CONFIG = _sota_cfg
+                        _sota._SOTA_ENABLED = bool(_sota_cfg.any_enabled)
+                else:
+                    with _sota._SOTA_LOCK:
+                        self._prev_fs_chaos = _sota._ACTIVE_FS_CHAOS
+                        self._prev_dns_chaos = _sota._ACTIVE_DNS_CHAOS
+                        _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=effective_sota_seed)
+                        _sota._ACTIVE_DNS_CHAOS = _sota.DnsChaosController(seed=effective_sota_seed)
+                    _sota.set_sota_config(_sota_cfg)
             self.effective_timezone = self.timezone
             self.effective_locale = self.locale
             if self.tz_chaos or self.locale_chaos:
@@ -936,6 +984,8 @@ class RewindSession:
             self._prev_sota_config is not None
             or self._prev_fs_chaos is not None
             or self._prev_dns_chaos is not None
+            or self._prev_wire_controller is not None
+            or self._session_wire_controller is not None
         ):
             from . import detectors_sota as _sota
 
@@ -945,6 +995,39 @@ class RewindSession:
             self._prev_dns_chaos = None
             prev_cfg = self._prev_sota_config
             self._prev_sota_config = None
+            prev_wire = self._prev_wire_controller
+            sess_wire = self._session_wire_controller
+            self._prev_wire_controller = None
+            self._session_wire_controller = None
+
+            if sess_wire is not None or prev_wire is not None:
+                departing_wire = (
+                    sess_wire
+                    if sess_wire is not None
+                    else _sota.get_active_wire_controller()
+                )
+                try:
+                    if (
+                        not skip_wire_validation
+                        and self.net_replay
+                        and departing_wire.has_replay_session
+                        and not _sota._is_unwinding_exception()
+                    ):
+                        departing_wire.validate_session_complete()
+                finally:
+                    departing_wire.clear()
+                    with _sota._SOTA_LOCK:
+                        if prev_wire is not None:
+                            _sota._ACTIVE_WIRE = prev_wire
+                        if prev_cfg is not None:
+                            _sota._SOTA_CONFIG = prev_cfg
+                            _sota._SOTA_ENABLED = bool(prev_cfg.any_enabled)
+                        if prev_fs is not None:
+                            _sota._ACTIVE_FS_CHAOS = prev_fs
+                        if prev_dns is not None:
+                            _sota._ACTIVE_DNS_CHAOS = prev_dns
+                return
+
             should_clear_wire = bool(
                 (
                     self.net_replay
@@ -1024,160 +1107,184 @@ class RewindSession:
         leak_exc: AssertionError | None = None
         static_exc: AssertionError | None = None
         replay_exc: BaseException | None = None
+        diag_exc: BaseException | None = None
+        mon_exc: BaseException | None = None
         replay_validated = False
         orig_exc = exc_val
         try:
-            if self.check_state_leak and self._state_snapshot is not None and self.scheduler is not None:
-                after_snap = capture_state_snapshot(
-                    threads_only=self._state_leak_threads_only,
-                    exclude_tz=False,
-                )
-                ignore_roots = (str(self.project_root),) if self.project_root is not None else ()
-                leak_diff = diff_state_snapshots(
-                    self._state_snapshot,
-                    after_snap,
-                    threads_only=self._state_leak_threads_only,
-                    ignore_sys_path_roots=ignore_roots,
-                )
-                self._state_snapshot = None
-                if leak_diff:
-                    self.scheduler.emit_state_leak(res="session", detail=leak_diff)
-                    if exc_val is None:
-                        leak_exc = AssertionError(f"[rewindpy] State leak detected: {leak_diff}")
-                        exc_val = leak_exc
-            if (
-                self.check_static_mutation
-                and not self._skip_static_mutation_hook
-                and self._static_snapshot is not None
-                and self.scheduler is not None
-            ):
-                after_static = capture_static_mutation_snapshot(
-                    self.project_root,
-                    extra_roots=tuple(self.include_paths),
-                )
-                polluter_name = (
-                    self.test_id
-                    or os.environ.get("PYTEST_CURRENT_TEST", "").split(" ")[0]
-                    or self._fn_name
-                    or "TestRun"
-                )
-                mutations = diff_static_mutation_snapshots(
-                    self._static_snapshot,
-                    after_static,
-                    polluter_name,
-                )
-                self._static_snapshot = None
-                if mutations:
-                    detail = "; ".join(mutations)
-                    with self.scheduler._sched_lock:
-                        caller = self.scheduler.get_managed_thread()
-                        tid_name = caller.name if caller is not None else "T0"
-                        eff_loc = caller.loc if caller is not None else ""
-                        self.scheduler.event_writer.emit(
-                            step=self.scheduler.current_step,
-                            t=self.scheduler.virtual_time_ns,
-                            tid=tid_name,
-                            kind="STEP",
-                            op="diag.static_mutation",
-                            loc=eff_loc,
-                            res=mutations[0],
-                            detail=detail,
-                        )
-                    if exc_val is None:
-                        static_exc = AssertionError(f"[rewindpy] Static mutation detected: {detail}")
-                        exc_val = static_exc
             try:
-                if self.monitor is not None:
-                    self.monitor.stop()
-            finally:
+                if self.check_state_leak and self._state_snapshot is not None and self.scheduler is not None:
+                    after_snap = capture_state_snapshot(
+                        threads_only=self._state_leak_threads_only,
+                        exclude_tz=False,
+                    )
+                    ignore_roots = (str(self.project_root),) if self.project_root is not None else ()
+                    leak_diff = diff_state_snapshots(
+                        self._state_snapshot,
+                        after_snap,
+                        threads_only=self._state_leak_threads_only,
+                        ignore_sys_path_roots=ignore_roots,
+                    )
+                    self._state_snapshot = None
+                    if leak_diff:
+                        self.scheduler.emit_state_leak(res="session", detail=leak_diff)
+                        if exc_val is None:
+                            leak_exc = AssertionError(f"[rewindpy] State leak detected: {leak_diff}")
+                            exc_val = leak_exc
                 if (
-                    (exc_val is None or isinstance(exc_val, Exception))
-                    and self.net_replay
-                    and (
-                        self.scheduler is None
-                        or (
-                            not getattr(self.scheduler, "_abort_requested", False)
-                            and getattr(self.scheduler, "_uncaught_thread_error", None) is None
-                            and getattr(self.scheduler, "result_status", None) is None
-                        )
-                    )
+                    self.check_static_mutation
+                    and not self._skip_static_mutation_hook
+                    and self._static_snapshot is not None
+                    and self.scheduler is not None
                 ):
-                    from . import detectors_sota as _sota
-
-                    prev_net_replay = bool(getattr(self._prev_sota_config, "net_replay", False))
-                    if (
-                        not isinstance(exc_val, _sota.NetReplayDivergenceError)
-                        and (self._prev_sota_config is None or not prev_net_replay)
-                        and _sota.get_active_wire_controller().has_replay_session
-                    ):
-                        prev_exc = exc_val
-                        replay_validated = True
-                        try:
-                            _sota.get_active_wire_controller().validate_session_complete()
-                        except RewindAbortError as r_exc:
-                            exc_val = r_exc
-                            sched_msg = getattr(
-                                getattr(self.scheduler, "failure_info", None),
-                                "message",
-                                None,
+                    after_static = capture_static_mutation_snapshot(
+                        self.project_root,
+                        extra_roots=tuple(self.include_paths),
+                    )
+                    polluter_name = (
+                        self.test_id
+                        or os.environ.get("PYTEST_CURRENT_TEST", "").split(" ")[0]
+                        or self._fn_name
+                        or "TestRun"
+                    )
+                    mutations = diff_static_mutation_snapshots(
+                        self._static_snapshot,
+                        after_static,
+                        polluter_name,
+                    )
+                    self._static_snapshot = None
+                    if mutations:
+                        detail = "; ".join(mutations)
+                        with self.scheduler._sched_lock:
+                            caller = self.scheduler.get_managed_thread()
+                            tid_name = caller.name if caller is not None else "T0"
+                            eff_loc = caller.loc if caller is not None else ""
+                            self.scheduler.event_writer.emit(
+                                step=self.scheduler.current_step,
+                                t=self.scheduler.virtual_time_ns,
+                                tid=tid_name,
+                                kind="STEP",
+                                op="diag.static_mutation",
+                                loc=eff_loc,
+                                res=mutations[0],
+                                detail=detail,
                             )
-                            replay_exc = _sota.NetReplayDivergenceError(
-                                sched_msg or "net_replay divergence"
-                            )
-                            if prev_exc is not None and replay_exc is not prev_exc:
-                                replay_exc.__context__ = prev_exc
-                        except BaseException as r_exc:
-                            exc_val = r_exc
-                            replay_exc = r_exc
-                            if prev_exc is not None and replay_exc is not prev_exc:
-                                replay_exc.__context__ = prev_exc
-                if self.scheduler is not None:
-                    self.scheduler.set_monitor(None)
-                if exc_val is not None and not isinstance(exc_val, RewindAbortError) and exc_tb is not None:
+                        if exc_val is None:
+                            static_exc = AssertionError(f"[rewindpy] Static mutation detected: {detail}")
+                            exc_val = static_exc
+            except BaseException as check_exc:
+                diag_exc = check_exc
+                if exc_val is None:
+                    exc_val = check_exc
+            finally:
+                try:
+                    if self.monitor is not None:
+                        self.monitor.stop()
+                except BaseException as m_exc:
+                    mon_exc = m_exc
+                    if exc_val is None:
+                        exc_val = m_exc
+                finally:
                     try:
-                        self.crash_slice = slice_live_traceback(
-                            exc_val,
-                            exc_tb,
-                            ring_buffer=getattr(self.monitor, "_mem_ring", None),
-                            project_root=self.project_root,
-                            include_paths=self.include_paths,
-                        )
-                        if self.crash_slice is not None and self.scheduler is not None:
-                            self.scheduler.attach_crash_slice(self.crash_slice.to_dict())
-                    except Exception:
-                        pass
-                if self.scheduler is not None:
-                    status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
-                    had_ext_io = bool(getattr(self.scheduler, "had_external_io", False))
-                    causal_reached = bool(
-                        self.scheduler.first_concurrent_step is not None
-                        or self.scheduler.current_step > 0
-                    )
-                    self.result = WorkerResult(
-                        status=status,
-                        exit_code=exit_code,
-                        steps=self.scheduler.current_step,
-                        virtual_time_ns=self.scheduler.virtual_time_ns,
-                        event_count=event_count,
-                        event_hash=event_hash,
-                        failure=failure,
-                        first_concurrent_step=self.scheduler.first_concurrent_step,
-                        last_concurrent_step=self.scheduler.last_concurrent_step,
-                        had_unmanaged=self.scheduler.had_unmanaged,
-                        replayable=self.scheduler.replayable,
-                        unmanaged_threads_observed=getattr(
-                            self.scheduler, "unmanaged_threads_observed", None
-                        ),
-                        unmanaged_thread_names=getattr(
-                            self.scheduler, "unmanaged_thread_names", None
-                        ),
-                        target_reached=self.target_reached,
-                        target_name=self.target_name,
-                        had_external_io=had_ext_io,
-                        causal_boundary_reached=causal_reached,
-                        python_hash_seed=self.python_hash_seed,
-                    )
-                    self._apply_completion_metadata(self.result, exc_val=exc_val)
+                        if (
+                            (exc_val is None or isinstance(exc_val, Exception))
+                            and self.net_replay
+                            and (
+                                self.scheduler is None
+                                or (
+                                    not getattr(self.scheduler, "_abort_requested", False)
+                                    and getattr(self.scheduler, "_uncaught_thread_error", None) is None
+                                    and getattr(self.scheduler, "result_status", None) is None
+                                )
+                            )
+                        ):
+                            from . import detectors_sota as _sota
+
+                            departing_wire = (
+                                self._session_wire_controller
+                                if self._session_wire_controller is not None
+                                else _sota.get_active_wire_controller()
+                            )
+                            if (
+                                not isinstance(exc_val, _sota.NetReplayDivergenceError)
+                                and departing_wire.has_replay_session
+                            ):
+                                prev_exc = exc_val
+                                replay_validated = True
+                                try:
+                                    departing_wire.validate_session_complete()
+                                except RewindAbortError as r_exc:
+                                    exc_val = r_exc
+                                    sched_msg = getattr(
+                                        getattr(self.scheduler, "failure_info", None),
+                                        "message",
+                                        None,
+                                    )
+                                    replay_exc = _sota.NetReplayDivergenceError(
+                                        sched_msg or "net_replay divergence"
+                                    )
+                                    if prev_exc is not None and replay_exc is not prev_exc:
+                                        replay_exc.__context__ = prev_exc
+                                except BaseException as r_exc:
+                                    exc_val = r_exc
+                                    replay_exc = r_exc
+                                    if prev_exc is not None and replay_exc is not prev_exc:
+                                        replay_exc.__context__ = prev_exc
+                    finally:
+                        if self.scheduler is not None:
+                            self.scheduler.set_monitor(None)
+                        if exc_val is not None and not isinstance(exc_val, RewindAbortError) and exc_tb is not None:
+                            try:
+                                self.crash_slice = slice_live_traceback(
+                                    exc_val,
+                                    exc_tb,
+                                    ring_buffer=getattr(self.monitor, "_mem_ring", None),
+                                    project_root=self.project_root,
+                                    include_paths=self.include_paths,
+                                )
+                                if self.crash_slice is not None and self.scheduler is not None:
+                                    self.scheduler.attach_crash_slice(self.crash_slice.to_dict())
+                            except Exception:
+                                pass
+                        if self.scheduler is not None:
+                            try:
+                                status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
+                                had_ext_io = bool(getattr(self.scheduler, "had_external_io", False))
+                                causal_reached = bool(
+                                    self.scheduler.first_concurrent_step is not None
+                                    or self.scheduler.current_step > 0
+                                )
+                                self.result = WorkerResult(
+                                    status=status,
+                                    exit_code=exit_code,
+                                    steps=self.scheduler.current_step,
+                                    virtual_time_ns=self.scheduler.virtual_time_ns,
+                                    event_count=event_count,
+                                    event_hash=event_hash,
+                                    failure=failure,
+                                    first_concurrent_step=self.scheduler.first_concurrent_step,
+                                    last_concurrent_step=self.scheduler.last_concurrent_step,
+                                    had_unmanaged=self.scheduler.had_unmanaged,
+                                    replayable=self.scheduler.replayable,
+                                    unmanaged_threads_observed=getattr(
+                                        self.scheduler, "unmanaged_threads_observed", None
+                                    ),
+                                    unmanaged_thread_names=getattr(
+                                        self.scheduler, "unmanaged_thread_names", None
+                                    ),
+                                    target_reached=self.target_reached,
+                                    target_name=self.target_name,
+                                    had_external_io=had_ext_io,
+                                    causal_boundary_reached=causal_reached,
+                                    python_hash_seed=self.python_hash_seed,
+                                )
+                                self._apply_completion_metadata(self.result, exc_val=exc_val)
+                            except BaseException:
+                                from .scheduler import _set_active_scheduler
+
+                                if get_active_scheduler() is self.scheduler:
+                                    _set_active_scheduler(None)
+                                raise
         finally:
             try:
                 try:
@@ -1202,6 +1309,10 @@ class RewindSession:
                     self._restore_session_runtime_state()
         if replay_exc is not None and not self.suppress_exceptions:
             raise replay_exc
+        if diag_exc is not None and orig_exc is None and not self.suppress_exceptions:
+            raise diag_exc
+        if mon_exc is not None and orig_exc is None and not self.suppress_exceptions:
+            raise mon_exc
         if leak_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise leak_exc
         if static_exc is not None and orig_exc is None and not self.suppress_exceptions:

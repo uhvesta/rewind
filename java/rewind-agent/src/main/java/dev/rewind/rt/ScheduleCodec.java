@@ -188,7 +188,7 @@ public final class ScheduleCodec {
             if (b == -1) {
                 throw new EOFException("Truncated LEB128 u32 in schedule.bin");
             }
-            if (shift >= 35) {
+            if (shift > 28 || (shift == 28 && b > 0x0F)) {
                 throw new IOException("LEB128 u32 overflow");
             }
             result |= (long) (b & 0x7F) << shift;
@@ -205,7 +205,7 @@ public final class ScheduleCodec {
             if (b == -1) {
                 throw new EOFException("Truncated LEB128 u64 in schedule.bin");
             }
-            if (shift >= 64) {
+            if (shift > 63 || (shift == 63 && b > 0x01)) {
                 throw new IOException("LEB128 u64 overflow");
             }
             result |= (long) (b & 0x7F) << shift;

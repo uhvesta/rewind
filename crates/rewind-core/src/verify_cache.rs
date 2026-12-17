@@ -452,6 +452,107 @@ fn copy_regular_file_preserving_mode(src: &Path, dst: &Path, file_name: &str) ->
     Ok(())
 }
 
+fn rebase_workspace_symlink_target(src_rel: &Path, resolved_rel: &Path) -> PathBuf {
+    let depth = src_rel.components().count().saturating_sub(1);
+    let mut out = PathBuf::new();
+    for _ in 0..depth {
+        out.push("..");
+    }
+    for comp in resolved_rel.components() {
+        if let Component::Normal(seg) = comp {
+            out.push(seg);
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+#[cfg(unix)]
+fn check_relative_symlink_needs_rebase(
+    src: &Path,
+    src_rel: &Path,
+    target: &Path,
+    root: &Path,
+) -> Result<bool> {
+    let mut cur_rel: Vec<std::ffi::OsString> = src_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_os_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let workspace_base = root.file_name();
+    let comps: Vec<Component<'_>> = target.components().collect();
+    let mut traversed_via_workspace_base = false;
+    let mut idx = 0usize;
+
+    while idx < comps.len() {
+        match comps[idx] {
+            Component::CurDir => {
+                idx += 1;
+            }
+            Component::Normal(seg) => {
+                cur_rel.push(seg.to_os_string());
+                let mut cand = root.to_path_buf();
+                for part in &cur_rel {
+                    cand.push(part);
+                }
+                if let Ok(meta) = fs::symlink_metadata(&cand) {
+                    if meta.file_type().is_symlink() {
+                        let linked = fs::canonicalize(&cand)
+                            .with_context(|| format!("cannot resolve symlink '{}'", src.display()))?;
+                        if !linked.starts_with(root) {
+                            bail!("symlink '{}' escapes workspace", src.display());
+                        }
+                        cur_rel = linked
+                            .strip_prefix(root)?
+                            .components()
+                            .filter_map(|c| match c {
+                                Component::Normal(s) => Some(s.to_os_string()),
+                                _ => None,
+                            })
+                            .collect();
+                    }
+                }
+                idx += 1;
+            }
+            Component::ParentDir => {
+                if !cur_rel.is_empty() {
+                    cur_rel.pop();
+                    idx += 1;
+                } else {
+                    idx += 1;
+                    while idx < comps.len() && matches!(comps[idx], Component::CurDir) {
+                        idx += 1;
+                    }
+                    match (comps.get(idx), workspace_base) {
+                        (Some(Component::Normal(next_seg)), Some(base)) if *next_seg == base => {
+                            traversed_via_workspace_base = true;
+                            cur_rel.clear();
+                            idx += 1;
+                        }
+                        _ => {
+                            bail!("symlink '{}' escapes workspace", src.display());
+                        }
+                    }
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("symlink '{}' escapes workspace", src.display());
+            }
+        }
+    }
+
+    Ok(traversed_via_workspace_base)
+}
+
 fn copy_symlink_entry(
     src: &Path,
     dst: &Path,
@@ -471,9 +572,12 @@ fn copy_symlink_entry(
         .with_context(|| format!("failed to read symlink '{}'", src.display()))?;
     #[cfg(unix)]
     {
-        let target = if target.is_absolute() {
-            let depth = src.strip_prefix(root)?.components().count() - 1;
-            PathBuf::from("../".repeat(depth)).join(resolved.strip_prefix(root)?)
+        let src_rel = src.strip_prefix(root)?;
+        let resolved_rel = resolved.strip_prefix(root)?;
+        let target = if target.is_absolute()
+            || check_relative_symlink_needs_rebase(src, src_rel, &target, root)?
+        {
+            rebase_workspace_symlink_target(src_rel, resolved_rel)
         } else {
             target
         };
@@ -487,6 +591,7 @@ fn copy_symlink_entry(
     }
     #[cfg(not(unix))]
     {
+        let _ = rebase_workspace_symlink_target(src.strip_prefix(root)?, resolved.strip_prefix(root)?);
         if src.is_dir() {
             fs::create_dir_all(dst)?;
             if src.starts_with(&resolved) {
@@ -580,7 +685,7 @@ const RECOGNIZED_TASK_OUTCOMES: [&str; 5] =
 /// Parse a single Gradle `> Task <path> [OUTCOME]` console line into `(task_path, outcome)`.
 /// Recognized outcomes are stripped from the right so task names containing spaces parse cleanly.
 /// An empty outcome (`""`) denotes `EXECUTED`.
-fn parse_gradle_task_line(raw_line: &str) -> Option<(String, String)> {
+pub(crate) fn parse_gradle_task_line(raw_line: &str) -> Option<(String, String)> {
     let cleaned = strip_ansi_escapes(raw_line);
     let trimmed = cleaned.trim();
     let rest = trimmed.strip_prefix("> Task ")?.trim_start();
@@ -7032,5 +7137,144 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         .unwrap();
         assert!(!stale_proj_prov.relocatable);
         assert_eq!(stale_proj_prov.verdict, CacheRelocationVerdict::Inconclusive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_stat_07_relocates_relative_symlinks_traversing_workspace_basename() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let proj = outer.path().join("app");
+        fs::create_dir_all(&proj).unwrap();
+        create_sample_project(&proj);
+        fs::create_dir_all(proj.join("config")).unwrap();
+        fs::write(proj.join("config/settings.json"), "{\"env\":\"prod\"}\n").unwrap();
+        fs::create_dir_all(proj.join("sub")).unwrap();
+
+        // Intra-workspace symlink that exits through `..` and re-enters via source basename `app`.
+        symlink("../app/config/settings.json", proj.join("rel_via_base.json")).unwrap();
+        symlink("../../app/config/settings.json", proj.join("sub/nested_via_base.json")).unwrap();
+        // Purely intra-workspace relative symlink stays untouched.
+        symlink("config/settings.json", proj.join("intra.json")).unwrap();
+
+        let dst = outer.path().join("a");
+        fs::create_dir_all(&dst).unwrap();
+        copy_project_for_build(&proj, &dst).unwrap();
+
+        assert_eq!(
+            fs::read_link(dst.join("rel_via_base.json")).unwrap(),
+            PathBuf::from("config/settings.json")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("sub/nested_via_base.json")).unwrap(),
+            PathBuf::from("../config/settings.json")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("intra.json")).unwrap(),
+            PathBuf::from("config/settings.json")
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("rel_via_base.json")).unwrap(),
+            "{\"env\":\"prod\"}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("sub/nested_via_base.json")).unwrap(),
+            "{\"env\":\"prod\"}\n"
+        );
+
+        // End-to-end `verify_build_cache_with_runner`: relocated `dir_a`, `dir_b`, `dir_b_clean` can
+        // all read through `rel_via_base.json` and `sub/nested_via_base.json`.
+        let valid_empty_zip: &[u8] = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.clone(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec!["build/libs/app.jar".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+        let rep = verify_build_cache_with_runner(&cfg, |inv| {
+            let link_text = fs::read_to_string(inv.work_dir.join("rel_via_base.json"))?;
+            let nested_text = fs::read_to_string(inv.work_dir.join("sub/nested_via_base.json"))?;
+            assert_eq!(link_text, "{\"env\":\"prod\"}\n");
+            assert_eq!(nested_text, "{\"env\":\"prod\"}\n");
+            let out_jar = inv.work_dir.join("build/libs/app.jar");
+            fs::create_dir_all(out_jar.parent().unwrap())?;
+            fs::write(&out_jar, valid_empty_zip)?;
+            if inv.args.contains(&"--build-cache".to_string()) && inv.args.contains(&"--rerun-tasks".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if inv.args.contains(&"--build-cache".to_string()) {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(rep.relocatable, "{rep:?}");
+
+        // Escaping through a symlinked outside alias `outside_alias -> app` must fail as escaping.
+        symlink("app", outer.path().join("outside_alias")).unwrap();
+        symlink("../outside_alias/config/settings.json", proj.join("bad_alias.json")).unwrap();
+        let bad_dst = outer.path().join("bad_a");
+        fs::create_dir_all(&bad_dst).unwrap();
+        let err = copy_project_for_build(&proj, &bad_dst).unwrap_err();
+        assert!(
+            err.to_string().contains("escapes workspace"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_stat_08_rebases_workspace_root_symlink_to_dot() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("app");
+        fs::create_dir_all(&src).unwrap();
+        create_sample_project(&src);
+        fs::create_dir_all(src.join("sub")).unwrap();
+
+        let src_canon = src.canonicalize().unwrap();
+        symlink(&src_canon, src.join("root_abs_link")).unwrap();
+        symlink("../app", src.join("root_rel_link")).unwrap();
+        symlink(&src_canon, src.join("sub/root_nested_link")).unwrap();
+
+        let dst = tmp.path().join("copied");
+        fs::create_dir_all(&dst).unwrap();
+        copy_project_for_build(&src, &dst).unwrap();
+
+        assert_eq!(
+            fs::read_link(dst.join("root_abs_link")).unwrap(),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("root_rel_link")).unwrap(),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("sub/root_nested_link")).unwrap(),
+            PathBuf::from("..")
+        );
+
+        let dst_canon = dst.canonicalize().unwrap();
+        assert_eq!(dst.join("root_abs_link").canonicalize().unwrap(), dst_canon);
+        assert_eq!(dst.join("root_rel_link").canonicalize().unwrap(), dst_canon);
+        assert_eq!(dst.join("sub/root_nested_link").canonicalize().unwrap(), dst_canon);
+        assert!(dst.join("root_abs_link/settings.gradle").is_file());
     }
 }

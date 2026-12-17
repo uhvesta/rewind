@@ -21,12 +21,16 @@ pub struct CommitInfo {
 }
 
 /// Evaluation result for a single commit snapshot during [`bisect_change_with_eval`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BisectEvalOutcome {
     pub passed: bool,
     pub exit_code: i32,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signal_terminated: bool,
 }
 
 /// Configuration for snapshot-based [`bisect_change`].
@@ -60,6 +64,10 @@ pub struct BisectStep {
     pub subject: String,
     pub passed: bool,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signal_terminated: bool,
     pub detail: String,
 }
 
@@ -69,6 +77,10 @@ pub struct BisectStep {
 pub struct BisectChangeReport {
     pub good_rev: String,
     pub bad_rev: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inconclusive: bool,
     pub total_commits_in_range: usize,
     pub commits_tested: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,27 +204,49 @@ fn run_command_in_snapshot(snapshot_dir: &Path, command: &[String]) -> Result<Bi
                 snapshot_dir.display()
             )
         })?;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let passed = exit_code == 0;
-    let detail = if passed {
-        "command exited with status 0".to_string()
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tail_msg = {
         let msg = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
             stderr.trim()
         };
-        format!(
-            "command failed with exit code {exit_code}: {}",
-            msg.lines().last().unwrap_or("")
-        )
+        msg.lines().last().unwrap_or("")
+    };
+    let Some(exit_code) = output.status.code() else {
+        #[cfg(unix)]
+        let termination_signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
+        #[cfg(not(unix))]
+        let termination_signal: Option<i32> = None;
+        let sig_desc = termination_signal
+            .map(|s| format!("signal {s}"))
+            .unwrap_or_else(|| "unknown signal".to_string());
+        let detail = if tail_msg.is_empty() {
+            format!("command terminated by {sig_desc} (inconclusive)")
+        } else {
+            format!("command terminated by {sig_desc} (inconclusive): {tail_msg}")
+        };
+        return Ok(BisectEvalOutcome {
+            passed: false,
+            exit_code: -1,
+            detail,
+            termination_signal,
+            signal_terminated: true,
+        });
+    };
+    let passed = exit_code == 0;
+    let detail = if passed {
+        "command exited with status 0".to_string()
+    } else {
+        format!("command failed with exit code {exit_code}: {tail_msg}")
     };
     Ok(BisectEvalOutcome {
         passed,
         exit_code,
         detail,
+        termination_signal: None,
+        signal_terminated: false,
     })
 }
 
@@ -304,6 +338,7 @@ where
     let mut best_bad_idx: Option<usize> = None;
     let mut tested_good_indices: Vec<usize> = Vec::new();
     let mut steps = Vec::new();
+    let mut aborted_by_signal: Option<(CommitInfo, Option<i32>)> = None;
 
     while active_count > 0 {
         let mid = select_bisect_candidate(&ancestors, &active, active_count)
@@ -313,15 +348,22 @@ where
         export_git_archive(&cfg.repo_dir, &commit.sha, snap_temp.path())?;
 
         let outcome = eval(snap_temp.path(), commit)?;
+        let signal_terminated = outcome.signal_terminated || outcome.termination_signal.is_some();
         steps.push(BisectStep {
             sha: commit.sha.clone(),
             short_sha: commit.short_sha.clone(),
             subject: commit.subject.clone(),
-            passed: outcome.passed,
+            passed: !signal_terminated && outcome.passed,
             exit_code: outcome.exit_code,
+            termination_signal: outcome.termination_signal,
+            signal_terminated,
             detail: outcome.detail,
         });
 
+        if signal_terminated {
+            aborted_by_signal = Some((commit.clone(), outcome.termination_signal));
+            break;
+        }
         if outcome.passed {
             tested_good_indices.push(mid);
             for w in 0..words {
@@ -337,41 +379,71 @@ where
         active_count = count_bits(&active);
     }
 
-    let first_bad_commit = best_bad_idx.map(|idx| commits[idx].clone());
-    let last_good_commit = match best_bad_idx {
-        Some(bad_idx) => tested_good_indices
-            .iter()
-            .rev()
-            .copied()
-            .find(|&g_idx| has_bit(&ancestors[bad_idx], g_idx))
-            .map(|g_idx| commits[g_idx].clone())
-            .or(baseline_good),
-        None => tested_good_indices
-            .last()
-            .map(|&g_idx| commits[g_idx].clone())
-            .or(baseline_good),
-    };
-    let summary = match &first_bad_commit {
-        Some(bad) => format!(
-            "First bad commit is {} ({}) after testing {} of {} commit(s) in {}..{}.",
-            bad.short_sha,
-            bad.subject,
-            steps.len(),
-            commits.len(),
-            cfg.good_rev,
-            cfg.bad_rev
-        ),
-        None => format!(
-            "All {} tested commit(s) in range {}..{} passed; no bad commit found.",
-            steps.len(),
-            cfg.good_rev,
-            cfg.bad_rev
-        ),
-    };
+    let (status, inconclusive, first_bad_commit, last_good_commit, summary) =
+        if let Some((aborted_commit, sig)) = aborted_by_signal {
+            let last_good = tested_good_indices
+                .last()
+                .map(|&g_idx| commits[g_idx].clone())
+                .or(baseline_good);
+            let sig_desc = sig
+                .map(|s| format!("signal {s}"))
+                .unwrap_or_else(|| "an OS signal without an exit code".to_string());
+            let summary = format!(
+                "Inconclusive: bisect aborted at {} ({}) after testing {} of {} commit(s) in {}..{} because evaluator terminated by {sig_desc}.",
+                aborted_commit.short_sha,
+                aborted_commit.subject,
+                steps.len(),
+                commits.len(),
+                cfg.good_rev,
+                cfg.bad_rev
+            );
+            ("inconclusive".to_string(), true, None, last_good, summary)
+        } else {
+            let first_bad_commit = best_bad_idx.map(|idx| commits[idx].clone());
+            let last_good_commit = match best_bad_idx {
+                Some(bad_idx) => tested_good_indices
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&g_idx| has_bit(&ancestors[bad_idx], g_idx))
+                    .map(|g_idx| commits[g_idx].clone())
+                    .or(baseline_good),
+                None => tested_good_indices
+                    .last()
+                    .map(|&g_idx| commits[g_idx].clone())
+                    .or(baseline_good),
+            };
+            let (status, summary) = match &first_bad_commit {
+                Some(bad) => (
+                    "found_first_bad".to_string(),
+                    format!(
+                        "First bad commit is {} ({}) after testing {} of {} commit(s) in {}..{}.",
+                        bad.short_sha,
+                        bad.subject,
+                        steps.len(),
+                        commits.len(),
+                        cfg.good_rev,
+                        cfg.bad_rev
+                    ),
+                ),
+                None => (
+                    "all_passed".to_string(),
+                    format!(
+                        "All {} tested commit(s) in range {}..{} passed; no bad commit found.",
+                        steps.len(),
+                        cfg.good_rev,
+                        cfg.bad_rev
+                    ),
+                ),
+            };
+            (status, false, first_bad_commit, last_good_commit, summary)
+        };
 
     Ok(BisectChangeReport {
         good_rev: cfg.good_rev.clone(),
         bad_rev: cfg.bad_rev.clone(),
+        status,
+        inconclusive,
         total_commits_in_range: commits.len(),
         commits_tested: steps.len(),
         first_bad_commit,
@@ -557,6 +629,7 @@ mod tests {
                 passed,
                 exit_code: if passed { 0 } else { 1 },
                 detail: format!("value={}", val.trim()),
+                ..Default::default()
             })
         })
         .unwrap();
@@ -604,6 +677,7 @@ mod tests {
             passed,
             exit_code: if passed { 0 } else { 1 },
             detail: format!("status={}", val.trim()),
+            ..Default::default()
         })
     }
 
@@ -758,6 +832,7 @@ mod tests {
                 passed,
                 exit_code: if passed { 0 } else { 1 },
                 detail: String::new(),
+                ..Default::default()
             })
         })
         .unwrap();
@@ -765,5 +840,76 @@ mod tests {
             report2.first_bad_commit.as_ref().map(|c| c.sha.as_str()),
             Some(merge_sha.as_str())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_rust_05_signal_terminated_evaluator_aborts_inconclusive_without_blaming_commit() {
+        let repo = tempfile::tempdir().unwrap();
+        let shas = create_four_commit_repo(repo.path());
+
+        // 1. Real subprocess terminated by SIGTERM via `bisect_change` must abort inconclusive
+        //    with `first_bad_commit == None` and record `signal_terminated = true`.
+        let report_sig = bisect_change(&BisectChangeConfig {
+            repo_dir: repo.path().to_path_buf(),
+            good_rev: shas[0].clone(),
+            bad_rev: shas[3].clone(),
+            command: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "kill -TERM $$".to_string(),
+            ],
+        })
+        .unwrap();
+        assert_eq!(report_sig.status, "inconclusive");
+        assert!(report_sig.inconclusive);
+        assert!(report_sig.first_bad_commit.is_none(), "{report_sig:?}");
+        assert_eq!(report_sig.commits_tested, 1);
+        assert!(report_sig.steps[0].signal_terminated);
+        assert_eq!(report_sig.steps[0].termination_signal, Some(15));
+        assert!(report_sig.summary.contains("Inconclusive"));
+
+        // 2. If commit 3 failed normally (narrowing active set to commit 2) and commit 2 is then
+        //    killed by a signal, we STILL must NOT blame commit 3 as `firstBadCommit` because
+        //    commit 2 was never cleanly evaluated.
+        let mut calls = 0usize;
+        let report_partial = bisect_change_with_eval(
+            &BisectChangeConfig {
+                repo_dir: repo.path().to_path_buf(),
+                good_rev: shas[0].clone(),
+                bad_rev: shas[3].clone(),
+                command: Vec::new(),
+            },
+            |_dir, _commit| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(BisectEvalOutcome {
+                        passed: false,
+                        exit_code: 1,
+                        detail: "normal failure".to_string(),
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(BisectEvalOutcome {
+                        passed: false,
+                        exit_code: -1,
+                        detail: "killed by SIGKILL".to_string(),
+                        termination_signal: Some(9),
+                        signal_terminated: true,
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(report_partial.status, "inconclusive");
+        assert!(report_partial.inconclusive);
+        assert!(
+            report_partial.first_bad_commit.is_none(),
+            "must not blame earlier failing commit when ancestor probe died by signal: {report_partial:?}"
+        );
+        assert_eq!(report_partial.commits_tested, 2);
+        assert!(!report_partial.steps[0].signal_terminated);
+        assert!(report_partial.steps[1].signal_terminated);
+        assert_eq!(report_partial.steps[1].termination_signal, Some(9));
     }
 }

@@ -8,6 +8,7 @@ import asyncio.futures as _asyncio_futures
 import asyncio.locks as _asyncio_locks
 import asyncio.queues as _asyncio_queues
 import asyncio.runners as _asyncio_runners
+import asyncio.selector_events as _asyncio_selector_events
 import asyncio.tasks as _asyncio_tasks
 import builtins as _builtins
 import concurrent.futures
@@ -291,6 +292,17 @@ orig_secrets_choice = _secrets.choice
 orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
 orig_BaseEventLoop_run_until_complete = _asyncio.BaseEventLoop.run_until_complete
 orig_BaseEventLoop_close = _asyncio.BaseEventLoop.close
+_asyncio_BaseSelectorEventLoop = getattr(_asyncio_selector_events, "BaseSelectorEventLoop", None)
+orig_BaseSelectorEventLoop_make_self_pipe = (
+    getattr(_asyncio_BaseSelectorEventLoop, "_make_self_pipe", None)
+    if _asyncio_BaseSelectorEventLoop is not None
+    else None
+)
+orig_BaseSelectorEventLoop_close_self_pipe = (
+    getattr(_asyncio_BaseSelectorEventLoop, "_close_self_pipe", None)
+    if _asyncio_BaseSelectorEventLoop is not None
+    else None
+)
 orig_BaseEventLoop_create_task = _asyncio.BaseEventLoop.create_task
 orig_BaseEventLoop_set_task_factory = _asyncio.BaseEventLoop.set_task_factory
 orig_BaseEventLoop_get_task_factory = _asyncio.BaseEventLoop.get_task_factory

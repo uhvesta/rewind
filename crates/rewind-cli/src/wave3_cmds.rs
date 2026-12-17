@@ -1273,8 +1273,107 @@ pub(crate) fn render_import_failure_lines(
     lines
 }
 
+fn apply_lexical_tail(base: PathBuf, tail: &[std::ffi::OsString]) -> PathBuf {
+    let mut out = base;
+    for seg in tail {
+        if seg == "." || seg.is_empty() {
+            continue;
+        }
+        if seg == ".." {
+            out.pop();
+        } else {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn resolve_path_identity(path: &Path, depth: usize) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("failed to resolve current working directory")?
+            .join(path)
+    };
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            if let Ok(canon) = fs::canonicalize(&abs) {
+                return Ok(canon);
+            }
+            if depth < 16 {
+                if let Ok(target) = fs::read_link(&abs) {
+                    let joined = if target.is_absolute() {
+                        target
+                    } else {
+                        abs.parent()
+                            .map(|p| p.join(target))
+                            .unwrap_or_else(|| abs.clone())
+                    };
+                    return resolve_path_identity(&joined, depth + 1);
+                }
+            }
+        } else if let Ok(canon) = fs::canonicalize(&abs) {
+            return Ok(canon);
+        }
+    }
+    let mut cur = abs;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.as_os_str().is_empty() {
+        if fs::symlink_metadata(&cur).is_ok() {
+            if let Ok(canon) = fs::canonicalize(&cur) {
+                tail.reverse();
+                return Ok(apply_lexical_tail(canon, &tail));
+            }
+        }
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        tail.push(name);
+        if !cur.pop() {
+            break;
+        }
+    }
+    tail.reverse();
+    Ok(apply_lexical_tail(cur, &tail))
+}
+
+fn validate_import_path_identities(args: &ImportFailureArgs) -> Result<()> {
+    let mut entries: Vec<(&str, &PathBuf, PathBuf)> = Vec::new();
+    for (flag, opt) in [
+        ("--input", &args.input),
+        ("--out-capsule", &args.out_capsule),
+        ("--out-signature", &args.out_signature),
+        ("--out-fault-spec", &args.out_fault_spec),
+    ] {
+        if let Some(p) = opt {
+            let ident = resolve_path_identity(p, 0)?;
+            for (prev_flag, prev_raw, prev_ident) in &entries {
+                if *prev_ident == ident {
+                    bail!(
+                        "conflicting path arguments: {prev_flag} '{}' and {flag} '{}' resolve to the same path '{}'",
+                        prev_raw.display(),
+                        p.display(),
+                        ident.display()
+                    );
+                }
+            }
+            entries.push((flag, p, ident));
+        }
+    }
+    Ok(())
+}
+
 /// CLI handler for `rewind repro import` (formerly `import-failure`).
 pub fn handle_import_failure(args: &ImportFailureArgs) -> Result<i32> {
+    if args.input.is_some() && args.log.is_some() {
+        bail!("repro import takes --input <PATH> or --log <TEXT>, not both");
+    }
+    if args.input.is_none() && args.log.is_none() {
+        bail!("repro import requires either --input <PATH> or --log <TEXT>");
+    }
+    validate_import_path_identities(args)?;
+
     let mut imported: Vec<ImportedFailure> = match (&args.input, &args.log) {
         (Some(_), Some(_)) => bail!("repro import takes --input <PATH> or --log <TEXT>, not both"),
         (Some(path), None) => import_from_file(path)?,
@@ -2136,5 +2235,96 @@ index 1111111..2222222 100644
         assert!(!err.contains("SENTINEL"), "{err}");
         let err = parse_env_pairs(&["SENTINEL_noeq".to_string()]).unwrap_err().to_string();
         assert!(!err.contains("SENTINEL"), "{err}");
+    }
+
+    #[test]
+    fn ag_rust_09_repro_import_rejects_aliased_input_and_output_paths_before_writes_or_deletes() {
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let xml = r#"<testsuite name="s"><testcase classname="com.acme.ATest" name="one"><failure type="java.lang.AssertionError" message="a"/></testcase></testsuite>"#;
+
+        // Pre-existing file must NOT be overwritten or deleted when paths alias.
+        let cap_path = root.join("cap.bin");
+        fs::write(&cap_path, b"PRESERVED").unwrap();
+        let alias_dot = root.join("./cap.bin");
+        let alias_parent = sub.join("../cap.bin");
+
+        let err1 = handle_import_failure(&ImportFailureArgs {
+            input: None,
+            log: Some(xml.to_string()),
+            select: None,
+            out_capsule: Some(cap_path.clone()),
+            out_signature: None,
+            out_fault_spec: Some(alias_dot.clone()),
+            json: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err1.contains("--out-capsule") && err1.contains("--out-fault-spec"),
+            "{err1}"
+        );
+        assert_eq!(fs::read(&cap_path).unwrap(), b"PRESERVED");
+
+        let err2 = handle_import_failure(&ImportFailureArgs {
+            input: None,
+            log: Some(xml.to_string()),
+            select: None,
+            out_capsule: Some(cap_path.clone()),
+            out_signature: Some(alias_parent),
+            out_fault_spec: None,
+            json: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err2.contains("--out-capsule") && err2.contains("--out-signature"),
+            "{err2}"
+        );
+        assert_eq!(fs::read(&cap_path).unwrap(), b"PRESERVED");
+
+        let log_path = root.join("ci.log");
+        fs::write(&log_path, xml).unwrap();
+        let err3 = handle_import_failure(&ImportFailureArgs {
+            input: Some(log_path.clone()),
+            log: None,
+            select: None,
+            out_capsule: None,
+            out_signature: None,
+            out_fault_spec: Some(root.join("./ci.log")),
+            json: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err3.contains("--input") && err3.contains("--out-fault-spec"),
+            "{err3}"
+        );
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), xml);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.join("cap-link.bin");
+            symlink(&cap_path, &link).unwrap();
+            let err4 = handle_import_failure(&ImportFailureArgs {
+                input: None,
+                log: Some(xml.to_string()),
+                select: None,
+                out_capsule: Some(cap_path.clone()),
+                out_signature: None,
+                out_fault_spec: Some(link),
+                json: true,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err4.contains("--out-capsule") && err4.contains("--out-fault-spec"),
+                "{err4}"
+            );
+            assert_eq!(fs::read(&cap_path).unwrap(), b"PRESERVED");
+        }
     }
 }

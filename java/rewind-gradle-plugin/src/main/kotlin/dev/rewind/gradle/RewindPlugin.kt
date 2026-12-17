@@ -3128,6 +3128,9 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.traceTaskIo.set(traceTaskIo)
                     parameters.auditCache.set(passiveMode && passiveCache)
                     parameters.auditOutputs.set(passiveMode && passiveOutputs)
+                    parameters.strictOutputHashing.set(
+                        parseBooleanProperty(rootProject, "rewind.strictOutputHashing") ?: false
+                    )
                     parameters.auditConfigLeaks.set(collectConfigLeaks)
                     parameters.auditConfigIo.set(auditConfigIo)
                     parameters.explainCache.set(explainCacheActive)
@@ -3366,7 +3369,9 @@ internal fun pidManifestFilesFor(canonical: File): List<File> {
         f.isFile &&
             f.name.startsWith(prefix) &&
             f.name.endsWith(".json") &&
-            f.name.removePrefix(prefix).removeSuffix(".json").toLongOrNull() != null
+            f.name.removePrefix(prefix).removeSuffix(".json").let { suffix ->
+                suffix.isNotEmpty() && suffix.all { ch -> ch in '0'..'9' }
+            }
     }.orEmpty().sortedBy { it.name }
 }
 
@@ -3403,6 +3408,7 @@ internal class RewindMergeTaskIoManifestsAction(
         val readFiles = java.util.TreeSet<String>()
         val readEntries = java.util.TreeMap<String, Boolean>()
         var sawReadEntries = false
+        val enumeratedDirs = java.util.TreeSet<String>()
         val readEnv = java.util.TreeSet<String>()
         val readSysProps = java.util.TreeSet<String>()
         var matchedAny = false
@@ -3427,6 +3433,7 @@ internal class RewindMergeTaskIoManifestsAction(
                     readEntries[p] = if (prev == null) isDir else (prev && isDir)
                 }
             }
+            enumeratedDirs.addAll(RewindJson.asStringList(parsed["enumeratedDirs"]))
             readEnv.addAll(RewindJson.asStringList(parsed["readEnv"]))
             readSysProps.addAll(RewindJson.asStringList(parsed["readSysProps"]))
         }
@@ -3445,6 +3452,9 @@ internal class RewindMergeTaskIoManifestsAction(
                     "isDirectory" to isDir
                 )
             }
+        }
+        if (enumeratedDirs.isNotEmpty()) {
+            merged["enumeratedDirs"] = enumeratedDirs.toList()
         }
         merged["readEnv"] = readEnv.toList()
         merged["readSysProps"] = readSysProps.toList()

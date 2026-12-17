@@ -34,7 +34,34 @@ MAX_SLAB_COUNT: int = 8
 HEADER_LEN: int = 16
 FOOTER_LEN: int = 32
 _WIRE_FLAG_PEEK: int = 0x01
+_WIRE_FLAG_OUTCOME_SHIFT: int = 1
+_WIRE_FLAG_OUTCOME_MASK: int = 0x06
 _WIRE_META_FLAG_TRUNCATED: int = 0x01
+VALID_WIRE_OUTCOMES: tuple[str, ...] = ("data", "eof", "would_block", "timeout")
+_WIRE_OUTCOME_TO_CODE: dict[str, int] = {
+    "data": 0,
+    "eof": 1,
+    "would_block": 2,
+    "timeout": 3,
+}
+_WIRE_CODE_TO_OUTCOME: dict[int, str] = {v: k for k, v in _WIRE_OUTCOME_TO_CODE.items()}
+
+
+def normalize_wire_outcome(raw: Any) -> str:
+    """Normalize a WireFrame outcome into ('data', 'eof', 'would_block', 'timeout')."""
+    if raw is None:
+        return "data"
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw in _WIRE_CODE_TO_OUTCOME:
+            return _WIRE_CODE_TO_OUTCOME[raw]
+        raise ValueError(f"invalid WireFrame outcome code: {raw!r}")
+    if isinstance(raw, str):
+        key = raw.strip().lower().replace("-", "_")
+        if key in ("wouldblock", "eagain", "ewouldblock", "blockingioerror"):
+            return "would_block"
+        if key in _WIRE_OUTCOME_TO_CODE:
+            return key
+    raise ValueError(f"invalid WireFrame outcome: {raw!r}")
 
 _MASK32: int = 0xFFFF_FFFF
 _MASK64: int = 0xFFFF_FFFF_FFFF_FFFF
@@ -149,6 +176,14 @@ class WireFrame:
     seq: int = 0
     payload_bytes: bytes = b""
     peek: bool = False
+    outcome: str = "data"
+
+    def __post_init__(self) -> None:
+        self.outcome = normalize_wire_outcome(self.outcome)
+        if self.outcome != "data" and self.payload_bytes:
+            raise ValueError(
+                f"WireFrame with outcome={self.outcome!r} must have empty payload_bytes, got {len(self.payload_bytes)} bytes"
+            )
 
 
 def validate_wire_byte_list(raw: Any, *, field_name: str = "payloadBytes") -> bytes:
@@ -565,7 +600,7 @@ def _decode_slab7(sr: _BinaryReader) -> list[int]:
     flags: list[int] = []
     for _ in range(count):
         b = sr.read_u8()
-        if b & ~_WIRE_FLAG_PEEK:
+        if b & ~(_WIRE_FLAG_PEEK | _WIRE_FLAG_OUTCOME_MASK):
             raise ValueError(f"invalid wire frame flags byte: {b}")
         flags.append(b)
     return flags
@@ -614,7 +649,10 @@ class CapsuleV2:
         return self.site_table.get(site_id)
 
     def encode_binary(self) -> bytes:
-        has_wire_flags = any(bool(frame.peek) for frame in self.wire_frames)
+        has_wire_flags = any(
+            bool(frame.peek) or normalize_wire_outcome(getattr(frame, "outcome", "data")) != "data"
+            for frame in self.wire_frames
+        )
         has_wire_truncation = bool(self.wire_frames_truncated or self.wire_frames_dropped > 0)
         slab_count = (
             SLAB_COUNT
@@ -726,7 +764,13 @@ class CapsuleV2:
             s7 = bytearray()
             _write_u32(s7, len(self.wire_frames))
             for frame in self.wire_frames:
-                s7.append(_WIRE_FLAG_PEEK if frame.peek else 0)
+                outcome_code = _WIRE_OUTCOME_TO_CODE[
+                    normalize_wire_outcome(getattr(frame, "outcome", "data"))
+                ]
+                flag_byte = (_WIRE_FLAG_PEEK if frame.peek else 0) | (
+                    outcome_code << _WIRE_FLAG_OUTCOME_SHIFT
+                )
+                s7.append(flag_byte)
             _write_slab(out, SLAB_TAG_WIRE_FLAGS, s7)
 
         # Slab 8 (optional): WireFrameCaptureMeta (incomplete/evicted capture marker)
@@ -827,6 +871,8 @@ class CapsuleV2:
                 )
             for frame, flag in zip(wire_frames, wire_frame_flags):
                 frame.peek = bool(flag & _WIRE_FLAG_PEEK)
+                outcome_code = (flag & _WIRE_FLAG_OUTCOME_MASK) >> _WIRE_FLAG_OUTCOME_SHIFT
+                frame.outcome = _WIRE_CODE_TO_OUTCOME[outcome_code]
 
         entropy_header, clock_rng_entries = entropy_and_clocks
         return cls(
@@ -948,6 +994,11 @@ class CapsuleV2:
                     "seq": int(f.seq) & _MASK64,
                     "payloadBytes": list(bytes(f.payload_bytes)),
                     **({"peek": True} if f.peek else {}),
+                    **(
+                        {"outcome": normalize_wire_outcome(getattr(f, "outcome", "data"))}
+                        if normalize_wire_outcome(getattr(f, "outcome", "data")) != "data"
+                        else {}
+                    ),
                 }
                 for f in self.wire_frames
             ],
@@ -1051,6 +1102,7 @@ class CapsuleV2:
                     field_name="payloadBytes",
                 ),
                 peek=bool(f.get("peek", False)),
+                outcome=normalize_wire_outcome(f.get("outcome", "data")),
             )
             for f in data.get("wireFrames", [])
         ]
@@ -1575,7 +1627,9 @@ class CapsuleV2Recorder:
         payload_bytes: bytes,
         seq: int | None = None,
         peek: bool = False,
+        outcome: str = "data",
     ) -> None:
+        norm_outcome = normalize_wire_outcome(outcome)
         with self._lock:
             if self._frozen:
                 return
@@ -1595,6 +1649,7 @@ class CapsuleV2Recorder:
                     seq=frame_seq,
                     payload_bytes=bytes(payload_bytes),
                     peek=bool(peek),
+                    outcome=norm_outcome,
                 )
             )
 

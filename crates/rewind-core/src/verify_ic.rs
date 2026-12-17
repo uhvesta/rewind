@@ -5221,25 +5221,20 @@ fn infer_class_name_from_rel(rel_inside_dir: &Path) -> String {
     s.strip_suffix(".class").unwrap_or(&s).to_string()
 }
 
-fn format_full_rel(dir_posix: &str, rel_inside: &Path) -> String {
-    let inside_posix = to_posix_path(rel_inside);
-    if dir_posix == "." {
-        inside_posix
-    } else if inside_posix == "." || inside_posix.is_empty() {
-        dir_posix.to_string()
-    } else {
-        format!("{dir_posix}/{inside_posix}")
+fn join_rel_class_path(rel_dir: &Path, rel_inside: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in rel_dir.components().chain(rel_inside.components()) {
+        if let Component::Normal(os) = comp {
+            out.push(os);
+        }
     }
+    out
 }
 
-fn is_blocked_rel_path(rel_class_path: &str, blocked_paths: &BTreeSet<String>) -> bool {
-    blocked_paths.iter().any(|blocked| {
-        blocked == "."
-            || rel_class_path == blocked
-            || rel_class_path
-                .strip_prefix(blocked.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+fn is_blocked_rel_path(rel_class_path: &Path, blocked_paths: &BTreeSet<PathBuf>) -> bool {
+    blocked_paths
+        .iter()
+        .any(|blocked| blocked.as_os_str().is_empty() || rel_class_path.starts_with(blocked))
 }
 
 enum ClassDirLookup {
@@ -5255,9 +5250,9 @@ fn resolve_class_dir_root(
     root: &Path,
     canon_root: &Path,
     rel_dir: &Path,
-    dir_posix: &str,
+    rel_dir_key: &Path,
     scan_errors: &mut Vec<String>,
-    blocked_paths: &mut BTreeSet<String>,
+    blocked_paths: &mut BTreeSet<PathBuf>,
 ) -> ClassDirLookup {
     let mut cur = root.to_path_buf();
     let mut canon_cur = canon_root.to_path_buf();
@@ -5277,7 +5272,7 @@ fn resolve_class_dir_root(
             }
             Err(err) => {
                 scan_errors.push(format!("failed to inspect '{}': {err}", cur.display()));
-                blocked_paths.insert(dir_posix.to_string());
+                blocked_paths.insert(rel_dir_key.to_path_buf());
                 return ClassDirLookup::Invalid;
             }
         };
@@ -5290,7 +5285,7 @@ fn resolve_class_dir_root(
                         "failed to resolve symlink '{}': {err}",
                         cur.display()
                     ));
-                    blocked_paths.insert(dir_posix.to_string());
+                    blocked_paths.insert(rel_dir_key.to_path_buf());
                     return ClassDirLookup::Invalid;
                 }
             };
@@ -5301,7 +5296,7 @@ fn resolve_class_dir_root(
                     target.display(),
                     root.display()
                 ));
-                blocked_paths.insert(dir_posix.to_string());
+                blocked_paths.insert(rel_dir_key.to_path_buf());
                 return ClassDirLookup::Invalid;
             }
             let target_meta = match fs::metadata(&target) {
@@ -5311,13 +5306,13 @@ fn resolve_class_dir_root(
                         "failed to inspect symlink target '{}': {err}",
                         cur.display()
                     ));
-                    blocked_paths.insert(dir_posix.to_string());
+                    blocked_paths.insert(rel_dir_key.to_path_buf());
                     return ClassDirLookup::Invalid;
                 }
             };
             if !target_meta.is_dir() {
                 scan_errors.push(format!("class dir '{}' is not a directory", cur.display()));
-                blocked_paths.insert(dir_posix.to_string());
+                blocked_paths.insert(rel_dir_key.to_path_buf());
                 return ClassDirLookup::Invalid;
             }
             if active_dirs.contains(&target) || parent_canon.starts_with(&target) {
@@ -5326,7 +5321,7 @@ fn resolve_class_dir_root(
                     cur.display(),
                     target.display()
                 ));
-                blocked_paths.insert(dir_posix.to_string());
+                blocked_paths.insert(rel_dir_key.to_path_buf());
                 return ClassDirLookup::Invalid;
             }
             active_dirs.insert(target.clone());
@@ -5339,7 +5334,7 @@ fn resolve_class_dir_root(
                         "failed to canonicalize directory '{}': {err}",
                         cur.display()
                     ));
-                    blocked_paths.insert(dir_posix.to_string());
+                    blocked_paths.insert(rel_dir_key.to_path_buf());
                     return ClassDirLookup::Invalid;
                 }
             };
@@ -5350,14 +5345,14 @@ fn resolve_class_dir_root(
                     target.display(),
                     root.display()
                 ));
-                blocked_paths.insert(dir_posix.to_string());
+                blocked_paths.insert(rel_dir_key.to_path_buf());
                 return ClassDirLookup::Invalid;
             }
             active_dirs.insert(target.clone());
             canon_cur = target;
         } else {
             scan_errors.push(format!("class dir '{}' is not a directory", cur.display()));
-            blocked_paths.insert(dir_posix.to_string());
+            blocked_paths.insert(rel_dir_key.to_path_buf());
             return ClassDirLookup::Invalid;
         }
     }
@@ -5371,12 +5366,12 @@ fn resolve_class_dir_root(
 struct ClassDirWalkCtx<'a> {
     root_display: &'a Path,
     canon_root: &'a Path,
-    dir_posix: &'a str,
+    rel_dir_key: &'a Path,
     lang_hint: &'a str,
     active_dirs: BTreeSet<PathBuf>,
-    out: &'a mut BTreeMap<String, (String, PathBuf, String)>,
+    out: &'a mut BTreeMap<PathBuf, (String, PathBuf, String)>,
     scan_errors: &'a mut Vec<String>,
-    blocked_paths: &'a mut BTreeSet<String>,
+    blocked_paths: &'a mut BTreeSet<PathBuf>,
 }
 
 fn walk_class_dir(
@@ -5391,7 +5386,7 @@ fn walk_class_dir(
             ctx.scan_errors
                 .push(format!("failed to walk '{}': {err}", logical_dir.display()));
             ctx.blocked_paths
-                .insert(format_full_rel(ctx.dir_posix, rel_inside));
+                .insert(join_rel_class_path(ctx.rel_dir_key, rel_inside));
             return;
         }
     };
@@ -5403,7 +5398,7 @@ fn walk_class_dir(
                 ctx.scan_errors
                     .push(format!("failed to walk '{}': {err}", logical_dir.display()));
                 ctx.blocked_paths
-                    .insert(format_full_rel(ctx.dir_posix, rel_inside));
+                    .insert(join_rel_class_path(ctx.rel_dir_key, rel_inside));
             }
         }
     }
@@ -5411,18 +5406,17 @@ fn walk_class_dir(
 
     for entry in entries {
         let file_name = entry.file_name();
-        if ctx.dir_posix == "." && rel_inside.as_os_str().is_empty() {
-            let name = file_name.to_string_lossy();
-            if matches!(name.as_ref(), ".git" | ".gradle")
-                || is_rewind_internal_dir_name(name.as_ref())
-            {
-                continue;
+        if ctx.rel_dir_key.as_os_str().is_empty() && rel_inside.as_os_str().is_empty() {
+            if let Some(name) = file_name.to_str() {
+                if matches!(name, ".git" | ".gradle") || is_rewind_internal_dir_name(name) {
+                    continue;
+                }
             }
         }
 
         let child_logical = logical_dir.join(&file_name);
         let child_rel = rel_inside.join(&file_name);
-        let full_rel = format_full_rel(ctx.dir_posix, &child_rel);
+        let full_rel = join_rel_class_path(ctx.rel_dir_key, &child_rel);
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(err) => {
@@ -5470,7 +5464,7 @@ fn walk_class_dir(
             walk_class_dir(ctx, &child_logical, &child_canon, &child_rel);
             ctx.active_dirs.remove(&child_canon);
         } else if file_type.is_file() {
-            if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("class") {
+            if Path::new(&file_name).extension() == Some(std::ffi::OsStr::new("class")) {
                 let inferred_name = infer_class_name_from_rel(&child_rel);
                 ctx.out
                     .insert(full_rel, (ctx.lang_hint.to_string(), entry.path(), inferred_name));
@@ -5522,7 +5516,7 @@ fn walk_class_dir(
                 walk_class_dir(ctx, &child_logical, &canon_target, &child_rel);
                 ctx.active_dirs.remove(&canon_target);
             } else if target_meta.is_file() {
-                if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("class") {
+                if Path::new(&file_name).extension() == Some(std::ffi::OsStr::new("class")) {
                     let inferred_name = infer_class_name_from_rel(&child_rel);
                     ctx.out.insert(
                         full_rel,
@@ -5536,7 +5530,7 @@ fn walk_class_dir(
                 ));
                 ctx.blocked_paths.insert(full_rel);
             }
-        } else if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("class") {
+        } else if Path::new(&file_name).extension() == Some(std::ffi::OsStr::new("class")) {
             ctx.scan_errors.push(format!(
                 "unsupported non-regular file type for '{}'",
                 child_logical.display()
@@ -5552,11 +5546,11 @@ fn walk_class_dir(
 fn collect_class_files_with_blocked(
     root: &Path,
     rel_dir: &Path,
-    out: &mut BTreeMap<String, (String, PathBuf, String)>,
+    out: &mut BTreeMap<PathBuf, (String, PathBuf, String)>,
     scan_errors: &mut Vec<String>,
-    blocked_paths: &mut BTreeSet<String>,
+    blocked_paths: &mut BTreeSet<PathBuf>,
 ) -> bool {
-    let dir_posix = to_posix_path(rel_dir);
+    let rel_dir_key = join_rel_class_path(rel_dir, Path::new(""));
     let canon_root = match fs::canonicalize(root) {
         Ok(c) => c,
         Err(err) => {
@@ -5564,7 +5558,7 @@ fn collect_class_files_with_blocked(
                 "failed to canonicalize build root '{}': {err}",
                 root.display()
             ));
-            blocked_paths.insert(dir_posix);
+            blocked_paths.insert(rel_dir_key);
             return true;
         }
     };
@@ -5573,7 +5567,7 @@ fn collect_class_files_with_blocked(
         root,
         &canon_root,
         rel_dir,
-        &dir_posix,
+        &rel_dir_key,
         scan_errors,
         blocked_paths,
     ) {
@@ -5590,7 +5584,7 @@ fn collect_class_files_with_blocked(
     let mut ctx = ClassDirWalkCtx {
         root_display: root,
         canon_root: &canon_root,
-        dir_posix: &dir_posix,
+        rel_dir_key: &rel_dir_key,
         lang_hint: &lang_hint,
         active_dirs,
         out,
@@ -5974,7 +5968,7 @@ fn compare_compiled_trees_impl(
         }
     }
 
-    let mut all_keys = BTreeSet::new();
+    let mut all_keys: BTreeSet<PathBuf> = BTreeSet::new();
     for k in inc_files.keys() {
         all_keys.insert(k.clone());
     }
@@ -5984,11 +5978,11 @@ fn compare_compiled_trees_impl(
 
     let work_items: Vec<ClassPairWorkItem> = all_keys
         .into_iter()
-        .filter_map(|rel_class_path| {
-            let inc_entry = inc_files.get(&rel_class_path);
-            let clean_entry = clean_files.get(&rel_class_path);
+        .filter_map(|rel_class_key| {
+            let inc_entry = inc_files.get(&rel_class_key);
+            let clean_entry = clean_files.get(&rel_class_key);
             if (inc_entry.is_none() || clean_entry.is_none())
-                && is_blocked_rel_path(&rel_class_path, &blocked_paths)
+                && is_blocked_rel_path(&rel_class_key, &blocked_paths)
             {
                 return None;
             }
@@ -5998,7 +5992,7 @@ fn compare_compiled_trees_impl(
                 (None, None) => unreachable!(),
             };
             Some(ClassPairWorkItem {
-                rel_class_path,
+                rel_class_path: to_posix_path(&rel_class_key),
                 language_hint,
                 inferred_class_name,
                 inc_path: inc_entry.map(|(_, p, _)| p.clone()),
@@ -11884,5 +11878,85 @@ mod tests {
         assert_eq!(diverged_dests.verdict, IcVerdict::Inconclusive);
         assert!(diverged_dests.verdict_reason.contains("out/generated-classes"));
         assert!(diverged_dests.verdict_reason.contains("out/clean-classes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ag_stat_06_non_utf8_class_paths_do_not_collide_in_comparison_map() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        // 1. Key construction & blocked-prefix checks preserve raw OsStr bytes without lossy collisions
+        //    (verifiable on every Unix host, including APFS where raw non-UTF-8 disk files return EILSEQ).
+        let dir_rel = PathBuf::from("build/classes/java/main");
+        let k_80 = join_rel_class_path(&dir_rel, Path::new(OsStr::from_bytes(b"pkg/Cls\x80.class")));
+        let k_81 = join_rel_class_path(&dir_rel, Path::new(OsStr::from_bytes(b"pkg/Cls\x81.class")));
+        let k_fffd = join_rel_class_path(&dir_rel, Path::new("pkg/Cls\u{FFFD}.class"));
+        assert_ne!(k_80, k_81);
+        assert_ne!(k_80, k_fffd);
+        assert_ne!(k_81, k_fffd);
+
+        // Lossy conversion used only for display strings collapses them as expected, proving identity
+        // must remain in PathBuf.
+        assert_eq!(to_posix_path(&k_80), to_posix_path(&k_81));
+        assert_eq!(to_posix_path(&k_80), to_posix_path(&k_fffd));
+
+        let blocked_dir_80 = join_rel_class_path(&dir_rel, Path::new(OsStr::from_bytes(b"sub_\x80")));
+        let mut blocked_set = BTreeSet::new();
+        blocked_set.insert(blocked_dir_80.clone());
+        let inside_80 = blocked_dir_80.join("A.class");
+        let inside_81 =
+            join_rel_class_path(&dir_rel, Path::new(OsStr::from_bytes(b"sub_\x81/A.class")));
+        assert!(is_blocked_rel_path(&inside_80, &blocked_set));
+        assert!(
+            !is_blocked_rel_path(&inside_81, &blocked_set),
+            "blocking a non-UTF-8 directory must not match a distinct non-UTF-8 sibling directory"
+        );
+
+        // 2. End-to-end `compare_compiled_trees` when the filesystem permits raw non-UTF-8 filenames
+        //    (Linux tmpfs/ext4): both non-UTF-8 classes are compared independently, and blocked sibling
+        //    filtering stays exact.
+        let tmp = tempdir().unwrap();
+        let inc_root = tmp.path().join("inc");
+        let clean_root = tmp.path().join("clean");
+        let inc_classes = inc_root.join("build/classes/java/main/pkg");
+        let clean_classes = clean_root.join("build/classes/java/main/pkg");
+        fs::create_dir_all(&inc_classes).unwrap();
+        fs::create_dir_all(&clean_classes).unwrap();
+
+        let bytes_v1 = build_sample_class(false, 10, 42, "m1", "()V", &[], None);
+        let bytes_v2 = build_sample_class(false, 10, 99, "m2", "()V", &[], None);
+        let f_inc_80 = inc_classes.join(OsStr::from_bytes(b"Cls\x80.class"));
+        let f_inc_81 = inc_classes.join(OsStr::from_bytes(b"Cls\x81.class"));
+        if fs::write(&f_inc_80, &bytes_v1).is_ok() && fs::write(&f_inc_81, &bytes_v1).is_ok() {
+            fs::write(clean_classes.join(OsStr::from_bytes(b"Cls\x80.class")), &bytes_v2).unwrap();
+            fs::write(clean_classes.join(OsStr::from_bytes(b"Cls\x81.class")), &bytes_v1).unwrap();
+
+            // Also verify blocked non-UTF-8 symlinked directory `sub_\x80` does not suppress `sub_\x81/Keep.class`.
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let sub_80_link = inc_root.join("build/classes/java/main").join(OsStr::from_bytes(b"sub_\x80"));
+            symlink(&outside, &sub_80_link).unwrap();
+            let inc_sub_81 = inc_root.join("build/classes/java/main").join(OsStr::from_bytes(b"sub_\x81"));
+            let clean_sub_81 = clean_root.join("build/classes/java/main").join(OsStr::from_bytes(b"sub_\x81"));
+            fs::create_dir_all(&inc_sub_81).unwrap();
+            fs::create_dir_all(&clean_sub_81).unwrap();
+            fs::write(inc_sub_81.join("Keep.class"), &bytes_v1).unwrap();
+            fs::write(clean_sub_81.join("Keep.class"), &bytes_v1).unwrap();
+
+            let summary = compare_compiled_trees(
+                &inc_root,
+                &clean_root,
+                &[PathBuf::from("build/classes/java/main")],
+                50,
+            )
+            .unwrap();
+            assert_eq!(
+                summary.classes_compared, 3,
+                "both non-UTF-8 classes and sub_\\x81/Keep.class must be paired distinctly: {summary:?}"
+            );
+            assert_eq!(summary.total_findings, 1, "{summary:?}");
+        }
     }
 }

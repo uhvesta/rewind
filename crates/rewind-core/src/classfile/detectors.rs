@@ -505,9 +505,18 @@ fn is_collection_cta_read(owner: &str, name: &str) -> bool {
         && matches!(name, "containsKey" | "get" | "isEmpty" | "contains")
 }
 
-fn is_collection_cta_write(owner: &str, name: &str) -> bool {
-    (owner.ends_with("Map")
-        || owner.ends_with("Set")
+fn is_collection_cta_write(owner: &str, name: &str, desc: &str) -> bool {
+    if owner.ends_with("Map") {
+        return match name {
+            "put" => true,
+            // 3-arg `replace(K, oldV, newV)` is conditional atomic CAS; 2-arg `replace(K, newV)` is not.
+            "replace" => desc_param_count(desc) != 3,
+            // 2-arg `remove(K, expectedV)` is conditional atomic CAS; 1-arg `remove(K)` is not.
+            "remove" => desc_param_count(desc) != 2,
+            _ => false,
+        };
+    }
+    (owner.ends_with("Set")
         || owner.ends_with("List")
         || owner.ends_with("Queue")
         || owner.ends_with("Collection"))
@@ -528,18 +537,44 @@ fn is_concurrent_collection_type(ty: &str) -> bool {
             || simple == "TransferQueue")
 }
 
-/// Atomic compare-and-set style calls whose boolean/previous-value result elects one winner.
-fn is_cas_call(owner: &str, name: &str) -> bool {
-    (owner.starts_with("java/util/concurrent/atomic/")
+/// Classification of atomic guard operations: success-returning CAS / `tryLock` vs.
+/// old-value-returning `getAndSet` operations whose winner depends on the returned previous value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AtomicGuardOp {
+    SuccessBool,
+    PreviousValue,
+}
+
+fn classify_atomic_guard_op(
+    prog: &ProgramIndex<'_>,
+    owner: &str,
+    name: &str,
+    desc: &str,
+) -> Option<AtomicGuardOp> {
+    if (owner.starts_with("java/util/concurrent/atomic/")
         && matches!(
             name,
             "compareAndSet"
                 | "weakCompareAndSet"
                 | "weakCompareAndSetVolatile"
+                | "weakCompareAndSetAcquire"
+                | "weakCompareAndSetRelease"
                 | "weakCompareAndSetPlain"
-                | "getAndSet"
-        ))
-        || (owner == "java/lang/invoke/VarHandle" && name == "compareAndSet")
+        )
+        && desc.ends_with(")Z"))
+        || (owner == "java/lang/invoke/VarHandle"
+            && name == "compareAndSet"
+            && desc.ends_with(")Z"))
+        || (name == "tryLock" && desc == "()Z" && prog.is_lock_type(owner))
+    {
+        return Some(AtomicGuardOp::SuccessBool);
+    }
+    if (owner.starts_with("java/util/concurrent/atomic/") && name == "getAndSet")
+        || (owner == "java/lang/invoke/VarHandle" && name == "getAndSet")
+    {
+        return Some(AtomicGuardOp::PreviousValue);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -970,6 +1005,7 @@ struct AbsVal {
     origin: ValOrigin,
     is_cat2: bool,
     const_int: Option<i64>,
+    const_null: Option<bool>,
     try_lock: Option<TryLockOrigin>,
 }
 
@@ -977,11 +1013,16 @@ impl AbsVal {
     fn new(bci: u32, origin: ValOrigin, is_cat2: bool) -> Self {
         let mut producers = BTreeSet::new();
         producers.insert(bci);
+        let const_null = match &origin {
+            ValOrigin::This(_) | ValOrigin::ClassObj(_) => Some(false),
+            _ => None,
+        };
         Self {
             producers,
             origin,
             is_cat2,
             const_int: None,
+            const_null,
             try_lock: None,
         }
     }
@@ -994,8 +1035,14 @@ impl AbsVal {
             origin: ValOrigin::Other,
             is_cat2,
             const_int: Some(value),
+            const_null: None,
             try_lock: None,
         }
+    }
+
+    fn with_const_null(mut self, is_null: bool) -> Self {
+        self.const_null = Some(is_null);
+        self
     }
 }
 
@@ -1252,6 +1299,12 @@ impl BlockState {
                 self.stack[s_idx].const_int = None;
                 changed = true;
             }
+            if self.stack[s_idx].const_null != other.stack[o_idx].const_null
+                && self.stack[s_idx].const_null.is_some()
+            {
+                self.stack[s_idx].const_null = None;
+                changed = true;
+            }
             if self.stack[s_idx].try_lock != other.stack[o_idx].try_lock
                 && self.stack[s_idx].try_lock.is_some()
             {
@@ -1278,6 +1331,10 @@ impl BlockState {
                     }
                     if sval.const_int != oval.const_int && sval.const_int.is_some() {
                         sval.const_int = None;
+                        changed = true;
+                    }
+                    if sval.const_null != oval.const_null && sval.const_null.is_some() {
+                        sval.const_null = None;
                         changed = true;
                     }
                     if sval.try_lock != oval.try_lock && sval.try_lock.is_some() {
@@ -1857,6 +1914,8 @@ struct AnalyzedMethod<'a> {
     receiver_producers: HashMap<usize, BTreeSet<u32>>,
     /// Non-receiver call arguments `(origin, producers)` in left-to-right order per invoke idx.
     call_args: HashMap<usize, Vec<(ValOrigin, BTreeSet<u32>)>>,
+    /// Constant integer / nullness metadata for call arguments per invoke idx.
+    call_arg_consts: HashMap<usize, Vec<(Option<i64>, Option<bool>)>>,
     /// Lock acquisitions recorded with their held-locks context.
     lock_acquires: Vec<LockAcquireEvent>,
     /// Call sites recorded with receiver origin and held-locks context.
@@ -1915,6 +1974,7 @@ fn analyze_method_for_detectors<'a>(
     let mut operand_origins = vec![Vec::new(); insns.len()];
     let mut receiver_producers: HashMap<usize, BTreeSet<u32>> = HashMap::new();
     let mut call_args: HashMap<usize, Vec<(ValOrigin, BTreeSet<u32>)>> = HashMap::new();
+    let mut call_arg_consts: HashMap<usize, Vec<(Option<i64>, Option<bool>)>> = HashMap::new();
     let mut lock_acquires: Vec<LockAcquireEvent> = Vec::new();
     let mut calls: Vec<CallEvent> = Vec::new();
     let mut recorded_acquires: HashMap<(u32, LockId, Vec<LockId>), usize> = HashMap::new();
@@ -2003,21 +2063,30 @@ fn analyze_method_for_detectors<'a>(
                         };
                         if let Some(c) = const_val {
                             st.stack.push(AbsVal::const_int(bci, c, is_cat2));
+                        } else if op == OP_ACONST_NULL {
+                            st.stack
+                                .push(AbsVal::new(bci, ValOrigin::Other, is_cat2).with_const_null(true));
                         } else {
                             st.stack.push(AbsVal::new(bci, ValOrigin::Other, is_cat2));
                         }
                     }
                     OP_LDC | OP_LDC_W => {
-                        let origin = match insn.operand {
-                            Operand::CpIndex(cp_idx) => cv
-                                .cp
-                                .class_name(cp_idx)
-                                .ok()
-                                .map(|c| ValOrigin::ClassObj(c.into_owned()))
-                                .unwrap_or(ValOrigin::Other),
-                            _ => ValOrigin::Other,
+                        let (origin, non_null) = match insn.operand {
+                            Operand::CpIndex(cp_idx) => {
+                                if let Ok(cls) = cv.cp.class_name(cp_idx) {
+                                    (ValOrigin::ClassObj(cls.into_owned()), true)
+                                } else {
+                                    (ValOrigin::Other, cv.cp.string_const(cp_idx).is_ok())
+                                }
+                            }
+                            _ => (ValOrigin::Other, false),
                         };
-                        st.stack.push(AbsVal::new(bci, origin, false));
+                        let av = AbsVal::new(bci, origin, false);
+                        st.stack.push(if non_null {
+                            av.with_const_null(false)
+                        } else {
+                            av
+                        });
                     }
                     OP_LDC2_W => {
                         st.stack.push(AbsVal::new(bci, ValOrigin::Other, true));
@@ -2217,6 +2286,7 @@ fn analyze_method_for_detectors<'a>(
                             origin,
                             is_cat2,
                             const_int: None,
+                            const_null: None,
                             try_lock: None,
                         });
                     }
@@ -2226,6 +2296,7 @@ fn analyze_method_for_detectors<'a>(
                                 consumed_producers[idx].extend(&val.producers);
                                 val.producers.insert(bci);
                                 val.const_int = None;
+                                val.const_null = None;
                                 val.try_lock = None;
                                 if let ValOrigin::Field(o, n, d) = &val.origin {
                                     val.origin =
@@ -2239,6 +2310,7 @@ fn analyze_method_for_detectors<'a>(
                             consumed_producers[idx].extend(&v.producers);
                             v.producers.insert(bci);
                             v.const_int = None;
+                            v.const_null = None;
                             v.try_lock = None;
                             v.is_cat2 =
                                 matches!(op, OP_I2L | OP_I2D | OP_F2L | OP_F2D | OP_D2L | OP_L2D);
@@ -2281,6 +2353,7 @@ fn analyze_method_for_detectors<'a>(
                             origin: ValOrigin::Other,
                             is_cat2: false,
                             const_int: None,
+                            const_null: None,
                             try_lock,
                         });
                     }
@@ -2412,6 +2485,11 @@ fn analyze_method_for_detectors<'a>(
                             .skip(usize::from(has_receiver))
                             .map(|v| (v.origin.clone(), v.producers.clone()))
                             .collect();
+                        let arg_consts: Vec<(Option<i64>, Option<bool>)> = popped
+                            .iter()
+                            .skip(usize::from(has_receiver))
+                            .map(|v| (v.const_int, v.const_null))
+                            .collect();
                         match call_args.get_mut(&idx) {
                             None => {
                                 call_args.insert(idx, args);
@@ -2426,6 +2504,24 @@ fn analyze_method_for_detectors<'a>(
                             }
                             Some(existing) => {
                                 *existing = args;
+                            }
+                        }
+                        match call_arg_consts.get_mut(&idx) {
+                            None => {
+                                call_arg_consts.insert(idx, arg_consts);
+                            }
+                            Some(existing) if existing.len() == arg_consts.len() => {
+                                for (e, a) in existing.iter_mut().zip(arg_consts) {
+                                    if e.0 != a.0 {
+                                        e.0 = None;
+                                    }
+                                    if e.1 != a.1 {
+                                        e.1 = None;
+                                    }
+                                }
+                            }
+                            Some(existing) => {
+                                *existing = arg_consts;
                             }
                         }
 
@@ -2548,7 +2644,7 @@ fn analyze_method_for_detectors<'a>(
                         }
                     }
                     OP_NEW => {
-                        st.stack.push(AbsVal::new(bci, ValOrigin::Other, false));
+                        st.stack.push(AbsVal::new(bci, ValOrigin::Other, false).with_const_null(false));
                     }
                     OP_CHECKCAST => {
                         if let Some(mut v) = st.stack.pop() {
@@ -2560,10 +2656,16 @@ fn analyze_method_for_detectors<'a>(
                         }
                     }
                     OP_NEWARRAY | OP_ANEWARRAY | OP_ARRAYLENGTH | OP_INSTANCEOF => {
+                        let is_new_arr = op == OP_NEWARRAY || op == OP_ANEWARRAY;
                         if let Some(v) = st.stack.pop() {
                             consumed_producers[idx].extend(v.producers);
                         }
-                        st.stack.push(AbsVal::new(bci, ValOrigin::Other, false));
+                        let av = AbsVal::new(bci, ValOrigin::Other, false);
+                        st.stack.push(if is_new_arr {
+                            av.with_const_null(false)
+                        } else {
+                            av
+                        });
                     }
                     OP_MONITORENTER => {
                         let lock = st
@@ -2742,6 +2844,7 @@ fn analyze_method_for_detectors<'a>(
         operand_origins,
         receiver_producers,
         call_args,
+        call_arg_consts,
         lock_acquires,
         calls,
         cfg_analysis,
@@ -2959,11 +3062,9 @@ fn cas_guard_dominates(am: &AnalyzedMethod<'_>, prog: &ProgramIndex<'_>, r_idx: 
         let Some((owner, name, desc)) = invoke_target(am.cv, insn) else {
             continue;
         };
-        let is_bool_cas_or_trylock = (is_cas_call(&owner, &name) && desc.ends_with(")Z"))
-            || (name == "tryLock" && desc == "()Z" && prog.is_lock_type(&owner));
-        if !(is_cas_call(&owner, &name) || (name == "tryLock" && prog.is_lock_type(&owner))) {
+        let Some(guard_op) = classify_atomic_guard_op(prog, &owner, &name, &desc) else {
             continue;
-        }
+        };
         for (c, ci) in am.insns.iter().enumerate() {
             if !is_cond_branch(ci.opcode) || !am.consumed_producers[c].contains(&insn.bci) {
                 continue;
@@ -2987,22 +3088,79 @@ fn cas_guard_dominates(am: &AnalyzedMethod<'_>, prog: &ProgramIndex<'_>, r_idx: 
             if !(arm0_reaches ^ arm1_reaches) {
                 continue;
             }
-            let is_direct_bool = is_bool_cas_or_trylock
-                && am.consumed_producers[c].iter().all(|&pb| {
-                    pb == insn.bci
-                        || am.bci_to_idx.get(&pb).is_some_and(|&pi| {
-                            local_load_slot(&am.insns[pi]).is_some()
-                                || local_store_slot(&am.insns[pi]).is_some()
-                        })
-                });
-            let winner_controls = if is_direct_bool {
-                match ci.opcode {
+            let is_direct_result = am.consumed_producers[c].iter().all(|&pb| {
+                pb == insn.bci
+                    || am.bci_to_idx.get(&pb).is_some_and(|&pi| {
+                        local_load_slot(&am.insns[pi]).is_some()
+                            || local_store_slot(&am.insns[pi]).is_some()
+                    })
+            });
+            if !is_direct_result {
+                continue;
+            }
+            let winner_controls = match guard_op {
+                AtomicGuardOp::SuccessBool => match ci.opcode {
+                    // `IFEQ` branches on 0 (`false` = fail), so fallthrough `arm0` is `true` (winner).
                     OP_IFEQ => arm0_reaches && !arm1_reaches,
+                    // `IFNE` branches on non-zero (`true` = winner), so branch target `arm1` is winner.
                     OP_IFNE => arm1_reaches && !arm0_reaches,
-                    _ => true,
+                    _ => false,
+                },
+                AtomicGuardOp::PreviousValue => {
+                    let arg_const = am.call_arg_consts.get(&i).and_then(|v| v.last().copied());
+                    if desc.ends_with(")Z") {
+                        match arg_const.and_then(|(ci_val, _)| ci_val) {
+                            // `AtomicBoolean.getAndSet(true)` returns PREVIOUS value:
+                            // `false` (0) means this thread flipped `false -> true` (winner).
+                            Some(1) => match ci.opcode {
+                                OP_IFNE => arm0_reaches && !arm1_reaches,
+                                OP_IFEQ => arm1_reaches && !arm0_reaches,
+                                _ => false,
+                            },
+                            // `AtomicBoolean.getAndSet(false)` wins when previous value was `true` (non-zero).
+                            Some(0) => match ci.opcode {
+                                OP_IFEQ => arm0_reaches && !arm1_reaches,
+                                OP_IFNE => arm1_reaches && !arm0_reaches,
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                    } else if desc.ends_with(")I") {
+                        match arg_const.and_then(|(ci_val, _)| ci_val) {
+                            // `AtomicInteger.getAndSet(k != 0)` wins when previous value was 0.
+                            Some(nv) if nv != 0 => match ci.opcode {
+                                OP_IFNE => arm0_reaches && !arm1_reaches,
+                                OP_IFEQ => arm1_reaches && !arm0_reaches,
+                                _ => false,
+                            },
+                            // `AtomicInteger.getAndSet(0)` wins when previous value was non-zero.
+                            Some(0) => match ci.opcode {
+                                OP_IFEQ => arm0_reaches && !arm1_reaches,
+                                OP_IFNE => arm1_reaches && !arm0_reaches,
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                    } else if desc.ends_with(';') {
+                        match arg_const.and_then(|(_, is_null)| is_null) {
+                            // `AtomicReference.getAndSet(null)` wins when previous value was non-null.
+                            Some(true) => match ci.opcode {
+                                OP_IFNULL => arm0_reaches && !arm1_reaches,
+                                OP_IFNONNULL => arm1_reaches && !arm0_reaches,
+                                _ => false,
+                            },
+                            // `AtomicReference.getAndSet(nonNull)` wins when previous value was null.
+                            Some(false) => match ci.opcode {
+                                OP_IFNONNULL => arm0_reaches && !arm1_reaches,
+                                OP_IFNULL => arm1_reaches && !arm0_reaches,
+                                _ => false,
+                            },
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
                 }
-            } else {
-                true
             };
             if winner_controls {
                 return true;
@@ -3904,7 +4062,8 @@ fn detect_unsynchronized_cta(
     // Index the unlocked candidate instructions once instead of rescanning the method per read.
     let mut branches: Vec<usize> = Vec::new();
     let mut field_writes: HashMap<(String, String, String), Vec<usize>> = HashMap::new();
-    let mut coll_writes: HashMap<(String, String, String), Vec<(usize, String)>> = HashMap::new();
+    let mut coll_writes: HashMap<(String, String, String), Vec<(usize, String, String)>> =
+        HashMap::new();
     for (idx, insn) in am.insns.iter().enumerate() {
         let op = insn.opcode;
         if is_cond_branch(op) {
@@ -3924,12 +4083,10 @@ fn detect_unsynchronized_cta(
                 }
             }
         } else if is_invoke(op) && am.min_static_lock_depth[idx] == 0 {
-            let Some((o, m, _)) = invoke_target(am.cv, insn) else {
+            let Some((o, m, d)) = invoke_target(am.cv, insn) else {
                 continue;
             };
-            let is_write = is_collection_cta_write(&o, &m)
-                || (m == "replace" && is_collection_cta_write(&o, "put"));
-            if !is_write {
+            if !is_collection_cta_write(&o, &m, &d) {
                 continue;
             }
             if let Some(ValOrigin::Field(fo, fnm, fdesc)) = am.operand_origins[idx].first() {
@@ -3940,7 +4097,7 @@ fn detect_unsynchronized_cta(
                     coll_writes
                         .entry((fo.clone(), fnm.clone(), fdesc.clone()))
                         .or_default()
-                        .push((idx, m));
+                        .push((idx, m, d));
                 }
             }
         }
@@ -4141,7 +4298,7 @@ fn detect_unsynchronized_cta(
             if c_locked || c_idx <= r_idx || !am.consumed_producers[c_idx].contains(&r_insn.bci) {
                 continue;
             }
-            for (w_idx, w_method) in writes {
+            for (w_idx, w_method, _) in writes {
                 if *w_idx <= c_idx {
                     continue;
                 }
@@ -4164,9 +4321,10 @@ fn detect_unsynchronized_cta(
         if hit.is_none() && c_method == "get" {
             hit = writes
                 .iter()
-                .find(|(w_idx, w_method)| {
+                .find(|(w_idx, w_method, w_desc)| {
                     *w_idx > r_idx
-                        && matches!(w_method.as_str(), "put" | "replace")
+                        && (w_method == "put"
+                            || (w_method == "replace" && desc_param_count(w_desc) != 3))
                         && value_depends_on(am, *w_idx, r_insn.bci)
                         && cfg_reachable_between_scoped(
                             am,
@@ -4178,7 +4336,7 @@ fn detect_unsynchronized_cta(
                             is_static_coll,
                         )
                 })
-                .map(|(w_idx, w_method)| (None, *w_idx, w_method.as_str()));
+                .map(|(w_idx, w_method, _)| (None, *w_idx, w_method.as_str()));
         }
         let Some((c_idx, w_idx, w_method)) = hit else {
             continue;
@@ -9025,6 +9183,327 @@ mod tests {
                 .iter()
                 .any(|f| f.kind == ConcurrencyBugKind::LockAcquisitionOrderCycle),
             "definitely-held inner lockB must remain suppressed as reentrant: {findings3:#?}"
+        );
+    }
+
+    #[test]
+    fn ag_stat_11_concurrent_map_conditional_replace_and_remove_not_flagged_as_cta() {
+        let cmap_ty = "java/util/concurrent/ConcurrentMap";
+        let map_field_desc = "Ljava/util/concurrent/ConcurrentMap;";
+        let get_desc = "(Ljava/lang/Object;)Ljava/lang/Object;";
+        let ck_desc = "(Ljava/lang/Object;)Z";
+        let replace3_desc = "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z";
+        let replace2_desc = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        let remove2_desc = "(Ljava/lang/Object;Ljava/lang/Object;)Z";
+        let remove1_desc = "(Ljava/lang/Object;)Ljava/lang/Object;";
+
+        // 1. Negative: `val = map.get(k); if (val != null) map.replace(k, val, newVal)` -> 0 findings.
+        let mut b_rep3 = MiniClassBuilder::new("com/example/SafeCmapReplace3", "java/lang/Object");
+        b_rep3.add_field(0x0002 | ACC_FINAL, "cache", map_field_desc);
+        let f = b_rep3.fieldref("com/example/SafeCmapReplace3", "cache", map_field_desc);
+        let m_get = b_rep3.iface_methodref(cmap_ty, "get", get_desc);
+        let m_rep3 = b_rep3.iface_methodref(cmap_ty, "replace", replace3_desc);
+        // 0: aload_0; 1: getfield; 4: aload_1; 5: invokeinterface get(5) -> 10: astore_3 (0x4e)
+        // 11: aload_3(0x2d); 12: ifnull +14 (-> 26); 15: aload_0; 16: getfield; 19: aload_1; 20: aload_3; 21: aload_2; 22: invokeinterface replace3(5) -> 27: pop(0x57); 28: return
+        // wait: recalculating offsets cleanly:
+        // 0: aload_0(1) 1: getfield(3) 4: aload_1(1) 5: invokeinterface get(5) 10: astore_3(1)
+        // 11: aload_3(1) 12: ifnull +18 (-> 30)(3)
+        // 15: aload_0(1) 16: getfield(3) 19: aload_1(1) 20: aload_3(1) 21: aload_2(1) 22: invokeinterface replace3(5) 27: pop(1)
+        // 28: return(1) -- wait make 12: ifnull +16 (-> 28)!
+        let mut c_rep3 = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_rep3.extend_from_slice(&u16_be(f));
+        c_rep3.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        c_rep3.extend_from_slice(&u16_be(m_get));
+        c_rep3.extend_from_slice(&[2, 0, 0x4E, 0x2D, OP_IFNULL]);
+        c_rep3.extend_from_slice(&16i16.to_be_bytes());
+        c_rep3.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c_rep3.extend_from_slice(&u16_be(f));
+        c_rep3.extend_from_slice(&[OP_ALOAD_1, 0x2D, OP_ALOAD_2, OP_INVOKEINTERFACE]);
+        c_rep3.extend_from_slice(&u16_be(m_rep3));
+        c_rep3.extend_from_slice(&[4, 0, OP_POP, OP_RETURN]);
+        b_rep3.add_method(
+            0x0001,
+            "safeReplace",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V".into(),
+            5,
+            4,
+            c_rep3,
+            vec![],
+        );
+        let bytes_rep3 = b_rep3.build();
+        assert!(
+            run_concurrency_detectors(&[parse_class(&bytes_rep3).unwrap()])
+                .unwrap()
+                .is_empty(),
+            "3-arg ConcurrentMap.replace(K,V,V) must not be flagged as CTA"
+        );
+
+        // 2. Negative: `val = map.get(k); if (val != null) map.remove(k, val)` -> 0 findings.
+        let mut b_rem2 = MiniClassBuilder::new("com/example/SafeCmapRemove2", "java/lang/Object");
+        b_rem2.add_field(0x0002 | ACC_FINAL, "cache", map_field_desc);
+        let f2 = b_rem2.fieldref("com/example/SafeCmapRemove2", "cache", map_field_desc);
+        let m_get2 = b_rem2.iface_methodref(cmap_ty, "get", get_desc);
+        let m_rem2 = b_rem2.iface_methodref(cmap_ty, "remove", remove2_desc);
+        // 0: aload_0 1: getfield 4: aload_1 5: invokeinterface get(5) 10: astore_2(0x4D)
+        // 11: aload_2(0x2C) 12: ifnull +15 (-> 27)
+        // 15: aload_0 16: getfield 19: aload_1 20: aload_2(0x2C) 21: invokeinterface remove2(5) 26: pop 27: return
+        let mut c_rem2 = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_rem2.extend_from_slice(&u16_be(f2));
+        c_rem2.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        c_rem2.extend_from_slice(&u16_be(m_get2));
+        c_rem2.extend_from_slice(&[2, 0, 0x4D, 0x2C, OP_IFNULL]);
+        c_rem2.extend_from_slice(&15i16.to_be_bytes());
+        c_rem2.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c_rem2.extend_from_slice(&u16_be(f2));
+        c_rem2.extend_from_slice(&[OP_ALOAD_1, 0x2C, OP_INVOKEINTERFACE]);
+        c_rem2.extend_from_slice(&u16_be(m_rem2));
+        c_rem2.extend_from_slice(&[3, 0, OP_POP, OP_RETURN]);
+        b_rem2.add_method(
+            0x0001,
+            "safeRemove",
+            "(Ljava/lang/Object;)V".into(),
+            4,
+            3,
+            c_rem2,
+            vec![],
+        );
+        let bytes_rem2 = b_rem2.build();
+        assert!(
+            run_concurrency_detectors(&[parse_class(&bytes_rem2).unwrap()])
+                .unwrap()
+                .is_empty(),
+            "2-arg ConcurrentMap.remove(K,V) must not be flagged as CTA"
+        );
+
+        // 3. Positive: `val = map.get(k); map.replace(k, val)` (2-arg unconditional get-then-replace) -> 1 finding.
+        let mut b_rep2 = MiniClassBuilder::new("com/example/BadCmapReplace2", "java/lang/Object");
+        b_rep2.add_field(0x0002 | ACC_FINAL, "cache", map_field_desc);
+        let f3 = b_rep2.fieldref("com/example/BadCmapReplace2", "cache", map_field_desc);
+        let m_get3 = b_rep2.iface_methodref(cmap_ty, "get", get_desc);
+        let m_rep2 = b_rep2.iface_methodref(cmap_ty, "replace", replace2_desc);
+        let mut c_rep2 = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_rep2.extend_from_slice(&u16_be(f3));
+        c_rep2.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        c_rep2.extend_from_slice(&u16_be(m_get3));
+        c_rep2.extend_from_slice(&[2, 0, 0x4D, OP_ALOAD_0, OP_GETFIELD]); // astore_2
+        c_rep2.extend_from_slice(&u16_be(f3));
+        c_rep2.extend_from_slice(&[OP_ALOAD_1, 0x2C, OP_INVOKEINTERFACE]); // aload_2
+        c_rep2.extend_from_slice(&u16_be(m_rep2));
+        c_rep2.extend_from_slice(&[3, 0, OP_POP, OP_RETURN]);
+        b_rep2.add_method(
+            0x0001,
+            "badReplace",
+            "(Ljava/lang/Object;)V".into(),
+            4,
+            3,
+            c_rep2,
+            vec![],
+        );
+        let rep2_findings =
+            run_concurrency_detectors(&[parse_class(&b_rep2.build()).unwrap()]).unwrap();
+        assert_eq!(rep2_findings.len(), 1);
+        assert_eq!(
+            rep2_findings[0].kind,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct
+        );
+
+        // 4. Positive: `if (map.containsKey(k)) map.remove(k)` (1-arg unconditional remove) -> 1 finding.
+        let mut b_rem1 = MiniClassBuilder::new("com/example/BadCmapRemove1", "java/lang/Object");
+        b_rem1.add_field(0x0002 | ACC_FINAL, "cache", map_field_desc);
+        let f4 = b_rem1.fieldref("com/example/BadCmapRemove1", "cache", map_field_desc);
+        let m_ck = b_rem1.iface_methodref(cmap_ty, "containsKey", ck_desc);
+        let m_rem1 = b_rem1.iface_methodref(cmap_ty, "remove", remove1_desc);
+        // 0: aload_0 1: getfield 4: aload_1 5: invokeinterface containsKey(5)
+        // 10: ifeq +14 (-> 24)
+        // 13: aload_0 14: getfield 17: aload_1 18: invokeinterface remove1(5) 23: pop 24: return
+        let mut c_rem1 = vec![OP_ALOAD_0, OP_GETFIELD];
+        c_rem1.extend_from_slice(&u16_be(f4));
+        c_rem1.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        c_rem1.extend_from_slice(&u16_be(m_ck));
+        c_rem1.extend_from_slice(&[2, 0, OP_IFEQ]);
+        c_rem1.extend_from_slice(&14i16.to_be_bytes());
+        c_rem1.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        c_rem1.extend_from_slice(&u16_be(f4));
+        c_rem1.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        c_rem1.extend_from_slice(&u16_be(m_rem1));
+        c_rem1.extend_from_slice(&[2, 0, OP_POP, OP_RETURN]);
+        b_rem1.add_method(
+            0x0001,
+            "badRemove",
+            "(Ljava/lang/Object;)V".into(),
+            3,
+            2,
+            c_rem1,
+            vec![],
+        );
+        let rem1_findings =
+            run_concurrency_detectors(&[parse_class(&b_rem1.build()).unwrap()]).unwrap();
+        assert_eq!(rem1_findings.len(), 1);
+        assert_eq!(
+            rem1_findings[0].kind,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct
+        );
+    }
+
+    #[test]
+    fn ag_stat_12_get_and_set_guard_models_previous_value_polarity() {
+        fn build_atomic_bool_guard_case(cls: &str, branch_op: u8, early_return: bool) -> Vec<u8> {
+            let mut b = MiniClassBuilder::new(cls, "java/lang/Object");
+            b.add_field(
+                0x0002 | ACC_FINAL,
+                "flag",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;",
+            );
+            b.add_field(0x0002 | ACC_VOLATILE, "done", "Z");
+            let f_flag = b.fieldref(cls, "flag", "Ljava/util/concurrent/atomic/AtomicBoolean;");
+            let f_done = b.fieldref(cls, "done", "Z");
+            let m_gas = b.methodref("java/util/concurrent/atomic/AtomicBoolean", "getAndSet", "(Z)Z");
+
+            let mut code = vec![OP_ALOAD_0, OP_GETFIELD];
+            code.extend_from_slice(&u16_be(f_flag));
+            code.extend_from_slice(&[0x04, OP_INVOKEVIRTUAL]); // iconst_1 (true)
+            code.extend_from_slice(&u16_be(m_gas));
+            code.push(branch_op);
+            if early_return {
+                // branch_op -> +4 skips `return` into CTA on `done`
+                code.extend_from_slice(&4i16.to_be_bytes());
+                code.push(OP_RETURN);
+            } else {
+                // branch_op -> +15 skips CTA on `done`
+                code.extend_from_slice(&15i16.to_be_bytes());
+            }
+            code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+            code.extend_from_slice(&u16_be(f_done));
+            code.push(OP_IFNE);
+            code.extend_from_slice(&8i16.to_be_bytes());
+            code.extend_from_slice(&[OP_ALOAD_0, 0x04, OP_PUTFIELD]);
+            code.extend_from_slice(&u16_be(f_done));
+            code.push(OP_RETURN);
+            b.add_method(0x0001, "run", "()V".into(), 3, 1, code, vec![]);
+            b.build()
+        }
+
+        // Valid `if (!flag.getAndSet(true)) { ... }` (prev == false == 0 falls through) -> suppressed.
+        let safe_block = build_atomic_bool_guard_case("com/example/SafeGasBlock", OP_IFNE, false);
+        assert!(
+            run_concurrency_detectors(&[parse_class(&safe_block).unwrap()])
+                .unwrap()
+                .is_empty(),
+            "valid `!flag.getAndSet(true)` guard must suppress CTA"
+        );
+
+        // Valid `if (flag.getAndSet(true)) return; ...` (prev == false == 0 jumps past return) -> suppressed.
+        let safe_early = build_atomic_bool_guard_case("com/example/SafeGasEarly", OP_IFEQ, true);
+        assert!(
+            run_concurrency_detectors(&[parse_class(&safe_early).unwrap()])
+                .unwrap()
+                .is_empty(),
+            "valid `if (flag.getAndSet(true)) return;` guard must suppress CTA"
+        );
+
+        // Inverted `if (flag.getAndSet(true)) { ... }` (loser branch protected!) -> MUST report CTA.
+        let bad_block = build_atomic_bool_guard_case("com/example/BadGasBlock", OP_IFEQ, false);
+        let bad_block_findings =
+            run_concurrency_detectors(&[parse_class(&bad_block).unwrap()]).unwrap();
+        assert_eq!(bad_block_findings.len(), 1);
+        assert_eq!(
+            bad_block_findings[0].kind,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct
+        );
+
+        // Inverted `if (!flag.getAndSet(true)) return; ...` (winner returns, losers continue!) -> MUST report CTA.
+        let bad_early = build_atomic_bool_guard_case("com/example/BadGasEarly", OP_IFNE, true);
+        let bad_early_findings =
+            run_concurrency_detectors(&[parse_class(&bad_early).unwrap()]).unwrap();
+        assert_eq!(bad_early_findings.len(), 1);
+        assert_eq!(
+            bad_early_findings[0].kind,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct
+        );
+
+        // AtomicReference.getAndSet(null) vs getAndSet(new Object()).
+        fn build_atomic_ref_case(cls: &str, pass_null: bool, branch_op: u8) -> Vec<u8> {
+            let mut b = MiniClassBuilder::new(cls, "java/lang/Object");
+            b.add_field(
+                0x0002 | ACC_FINAL,
+                "token",
+                "Ljava/util/concurrent/atomic/AtomicReference;",
+            );
+            b.add_field(0x0002 | ACC_VOLATILE, "done", "Z");
+            let f_tok = b.fieldref(
+                cls,
+                "token",
+                "Ljava/util/concurrent/atomic/AtomicReference;",
+            );
+            let f_done = b.fieldref(cls, "done", "Z");
+            let m_gas = b.methodref(
+                "java/util/concurrent/atomic/AtomicReference",
+                "getAndSet",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+            );
+            let obj_cls = b.class("java/lang/Object");
+            let obj_init = b.methodref("java/lang/Object", "<init>", "()V");
+
+            let mut code = vec![OP_ALOAD_0, OP_GETFIELD];
+            code.extend_from_slice(&u16_be(f_tok));
+            if pass_null {
+                code.push(OP_ACONST_NULL);
+            } else {
+                code.push(OP_NEW);
+                code.extend_from_slice(&u16_be(obj_cls));
+                code.push(OP_DUP);
+                code.push(OP_INVOKESPECIAL);
+                code.extend_from_slice(&u16_be(obj_init));
+            }
+            code.push(OP_INVOKEVIRTUAL);
+            code.extend_from_slice(&u16_be(m_gas));
+            code.push(branch_op);
+            code.extend_from_slice(&15i16.to_be_bytes());
+            code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+            code.extend_from_slice(&u16_be(f_done));
+            code.push(OP_IFNE);
+            code.extend_from_slice(&8i16.to_be_bytes());
+            code.extend_from_slice(&[OP_ALOAD_0, 0x04, OP_PUTFIELD]);
+            code.extend_from_slice(&u16_be(f_done));
+            code.push(OP_RETURN);
+            b.add_method(0x0001, "run", "()V".into(), 4, 1, code, vec![]);
+            b.build()
+        }
+
+        // `if (token.getAndSet(null) != null) { ... }` (`ifnull` skips non-winner) -> suppressed.
+        let safe_ref_null =
+            build_atomic_ref_case("com/example/SafeRefNull", true, OP_IFNULL);
+        assert!(
+            run_concurrency_detectors(&[parse_class(&safe_ref_null).unwrap()])
+                .unwrap()
+                .is_empty()
+        );
+        // Inverted `if (token.getAndSet(null) == null) { ... }` (`ifnonnull`) -> reports CTA.
+        let bad_ref_null =
+            build_atomic_ref_case("com/example/BadRefNull", true, OP_IFNONNULL);
+        assert_eq!(
+            run_concurrency_detectors(&[parse_class(&bad_ref_null).unwrap()])
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // `if (token.getAndSet(new Object()) == null) { ... }` (`ifnonnull` skips non-winner) -> suppressed.
+        let safe_ref_obj =
+            build_atomic_ref_case("com/example/SafeRefObj", false, OP_IFNONNULL);
+        assert!(
+            run_concurrency_detectors(&[parse_class(&safe_ref_obj).unwrap()])
+                .unwrap()
+                .is_empty()
+        );
+        // Inverted `if (token.getAndSet(new Object()) != null) { ... }` (`ifnull`) -> reports CTA.
+        let bad_ref_obj =
+            build_atomic_ref_case("com/example/BadRefObj", false, OP_IFNULL);
+        assert_eq!(
+            run_concurrency_detectors(&[parse_class(&bad_ref_obj).unwrap()])
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

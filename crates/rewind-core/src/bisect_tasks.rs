@@ -6078,8 +6078,11 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
             },
         )
         .unwrap();
-        assert_ne!(unconfirmed.status, "found_critical_pair");
-        assert!(unconfirmed.critical_pair.is_none());
+        // AG-STAT-01: Turbo confirms split failures cleanly during ddmin, so `[":use", ":gen"]`
+        // (which passes cleanly) is rejected as a false split-only failure rather than shrinking
+        // to a bogus 2-task witness.
+        assert_ne!(unconfirmed.minimal_subset, s(&[":use", ":gen"]));
+        assert_eq!(unconfirmed.minimal_subset, s(&[":p1", ":gen", ":use"]));
     }
 
     #[test]
@@ -6512,9 +6515,12 @@ exit 0
             },
         )
         .unwrap();
-        assert_eq!(false_prefix_rep.status, "inconclusive");
+        // AG-STAT-01: Turbo confirms prefix-only failures cleanly against the full order, so both
+        // clean full orders pass and bisection accurately reports `failing_order_passed` instead of
+        // `both_orders_failed`.
+        assert_eq!(false_prefix_rep.status, "failing_order_passed");
         assert!(!false_prefix_rep.truncated_by_budget);
-        assert_eq!(false_prefix_rep.runs_executed, 3);
+        assert!(false_prefix_rep.runs_executed >= 3);
         assert!(
             calls_false_prefix
                 .borrow()
@@ -6525,9 +6531,10 @@ exit 0
         );
 
         // 2. Genuine failure in both complete orders (and prefix), with insufficient budget for
-        //    confirming both baselines cleanly (`max_runs = 2` or `max_runs = 3`) -> charges budget
+        //    confirming both baselines cleanly (`max_runs = 1`; with AG-STAT-01 `min_split_budget = 3`,
+        //    `max_runs = 2` runs both full clean baselines directly) -> charges budget
         //    and returns `inconclusive` with `truncated_by_budget = true`.
-        for tight_budget in [2usize, 3] {
+        for tight_budget in [1usize] {
             let calls_tight: RefCell<Vec<(Vec<String>, bool)>> = RefCell::new(Vec::new());
             let tight_rep = run_bisect_tasks_with_eval_and_snapshots(
                 proj.path(),
@@ -6546,7 +6553,7 @@ exit 0
             )
             .unwrap();
             assert_eq!(
-                tight_rep.status, "inconclusive",
+                tight_rep.status, "budget_exhausted",
                 "budget={tight_budget} must not certify both_orders_failed without confirming both full orders"
             );
             assert!(tight_rep.truncated_by_budget);

@@ -6,10 +6,59 @@ import csv
 import hashlib
 import io
 import os
+import posixpath
+import re
 import zipfile
 
 # Fixed DOS timestamp (1980-01-01 00:00:00) for bit-reproducible wheels.
 FIXED_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+_DIRECT_URL_PREFIX_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\s*(?:\[[^\]]*\])?\s*@)\s*(\S+)(.*)$"
+)
+
+
+def normalize_arcname(raw_arcname: str) -> str:
+    """Normalize and validate a relative POSIX wheel archive path."""
+    cleaned = raw_arcname.replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or cleaned.endswith("/"):
+        raise ValueError(
+            f"Invalid wheel archive path '{raw_arcname}': must be a relative file path"
+        )
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        raise ValueError(
+            f"Invalid wheel archive path '{raw_arcname}' (normalized to '{norm}')"
+        )
+    return norm
+
+
+def format_extra_requires_dist(extra: str, dep: str) -> str:
+    """Format an optional Requires-Dist header value according to PEP 508."""
+    stripped = dep.strip()
+    url_match = _DIRECT_URL_PREFIX_RE.match(stripped)
+    if url_match:
+        prefix, url, remainder = url_match.groups()
+        req_part = f"{prefix} {url}"
+        rest = remainder.lstrip()
+        if not rest:
+            return f'{req_part} ; extra == "{extra}"'
+        if not rest.startswith(";"):
+            raise ValueError(
+                f"Invalid direct-URL optional dependency '{dep}': expected ';' after URL"
+            )
+        marker_part = rest[1:].strip()
+        if marker_part:
+            return f'{req_part} ; ({marker_part}) and extra == "{extra}"'
+        return f'{req_part} ; extra == "{extra}"'
+
+    if ";" in stripped:
+        req_part, marker_part = stripped.split(";", 1)
+        marker_clean = marker_part.strip()
+        if marker_clean:
+            return f'{req_part.strip()}; ({marker_clean}) and extra == "{extra}"'
+        return f'{req_part.strip()}; extra == "{extra}"'
+    return f'{stripped}; extra == "{extra}"'
 
 
 def record_hash(data: bytes) -> str:
@@ -47,10 +96,32 @@ def build_wheel(
     provides_extra: list[str] | None = None,
     extra_requires_dist: list[str] | None = None,
     entry_points: str = "",
+    src_sources: dict[str, str] | None = None,
 ) -> None:
     """Build a deterministic pure-Python wheel from in-memory source entries."""
     dist_info = f"{name}-{version}.dist-info"
-    entries: dict[str, bytes] = dict(src_entries)
+    entries: dict[str, bytes] = {}
+    entry_sources: dict[str, str] = {}
+
+    for raw_arcname, data in src_entries.items():
+        norm_arcname = normalize_arcname(raw_arcname)
+        source_label = (src_sources or {}).get(norm_arcname, raw_arcname)
+        if norm_arcname in entries:
+            raise ValueError(
+                f"Duplicate wheel archive path '{norm_arcname}': "
+                f"provided by '{entry_sources[norm_arcname]}' and '{source_label}'"
+            )
+        entries[norm_arcname] = data
+        entry_sources[norm_arcname] = source_label
+
+    def set_generated_entry(arcname: str, data: bytes) -> None:
+        if arcname in entries:
+            raise ValueError(
+                f"Duplicate wheel archive path '{arcname}': "
+                f"collides between '{entry_sources[arcname]}' and generated '{arcname}'"
+            )
+        entries[arcname] = data
+        entry_sources[arcname] = f"generated:{arcname}"
 
     metadata_lines = [
         "Metadata-Version: 2.1",
@@ -60,28 +131,23 @@ def build_wheel(
         f"Requires-Python: {requires_python}",
     ]
     for dep in requires_dist or []:
-        metadata_lines.append(f"Requires-Dist: {dep}")
+        metadata_lines.append(f"Requires-Dist: {dep.strip()}")
 
     provides_extras = list(provides_extra or [])
     extra_deps: list[tuple[str, str]] = []
     for item in extra_requires_dist or []:
         extra, dep = item.split("=", 1)
+        extra = extra.strip()
         if extra not in provides_extras:
             provides_extras.append(extra)
         extra_deps.append((extra, dep))
     for extra in sorted(dict.fromkeys(provides_extras)):
         metadata_lines.append(f"Provides-Extra: {extra}")
     for extra, dep in extra_deps:
-        if ";" in dep:
-            req_part, marker_part = dep.split(";", 1)
-            metadata_lines.append(
-                f'Requires-Dist: {req_part.strip()}; ({marker_part.strip()}) and extra == "{extra}"'
-            )
-        else:
-            metadata_lines.append(f'Requires-Dist: {dep}; extra == "{extra}"')
+        metadata_lines.append(f"Requires-Dist: {format_extra_requires_dist(extra, dep)}")
 
     metadata = ("\n".join(metadata_lines) + "\n").encode("utf-8")
-    entries[f"{dist_info}/METADATA"] = metadata
+    set_generated_entry(f"{dist_info}/METADATA", metadata)
 
     wheel = (
         "Wheel-Version: 1.0\n"
@@ -89,12 +155,20 @@ def build_wheel(
         "Root-Is-Purelib: true\n"
         "Tag: py3-none-any\n"
     ).encode("utf-8")
-    entries[f"{dist_info}/WHEEL"] = wheel
+    set_generated_entry(f"{dist_info}/WHEEL", wheel)
 
     if entry_points:
-        entries[f"{dist_info}/entry_points.txt"] = (entry_points.strip() + "\n").encode("utf-8")
+        set_generated_entry(
+            f"{dist_info}/entry_points.txt",
+            (entry_points.strip() + "\n").encode("utf-8"),
+        )
 
     record_path = f"{dist_info}/RECORD"
+    if record_path in entries:
+        raise ValueError(
+            f"Duplicate wheel archive path '{record_path}': "
+            f"collides between '{entry_sources[record_path]}' and generated '{record_path}'"
+        )
     entries[record_path] = build_record(entries, record_path)
 
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
@@ -125,9 +199,17 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     src_entries: dict[str, bytes] = {}
+    src_sources: dict[str, str] = {}
     for arcname, filepath in args.file:
+        norm_arcname = normalize_arcname(arcname)
+        if norm_arcname in src_entries:
+            raise ValueError(
+                f"Duplicate wheel archive path '{norm_arcname}': "
+                f"provided by '{src_sources[norm_arcname]}' and '{filepath}'"
+            )
+        src_sources[norm_arcname] = filepath
         with open(filepath, "rb") as f:
-            src_entries[arcname] = f.read()
+            src_entries[norm_arcname] = f.read()
 
     build_wheel(
         output=args.output,
@@ -140,6 +222,7 @@ def main(argv: list[str] | None = None) -> None:
         provides_extra=args.provides_extra,
         extra_requires_dist=args.extra_requires_dist,
         entry_points=args.entry_points,
+        src_sources=src_sources,
     )
 
 

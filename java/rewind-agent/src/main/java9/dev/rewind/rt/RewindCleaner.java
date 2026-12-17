@@ -1,7 +1,9 @@
 package dev.rewind.rt;
 
 import java.lang.ref.Cleaner;
+import java.lang.ref.PhantomReference;
 import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -14,6 +16,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Deterministic {@link Cleaner} helper.
@@ -30,6 +33,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class RewindCleaner {
 
     private static final Set<TrackedCleanable> ACTIVE = ConcurrentHashMap.newKeySet();
+    private static final ReferenceQueue<Object> PHANTOM_QUEUE = new ReferenceQueue<>();
     private static final LinkedBlockingQueue<Runnable> LATE_ACTIONS = new LinkedBlockingQueue<>();
     private static final AtomicInteger LATE_RUNNING = new AtomicInteger(0);
     private static volatile RewindThread lateWorker;
@@ -86,6 +90,7 @@ public final class RewindCleaner {
         }
 
         TrackedCleanable ref = new TrackedCleanable(obj, SEQ.getAndIncrement(), action);
+        drainPhantomQueue();
         ACTIVE.add(ref);
         Runnable guardedAction = () -> {
             // Runs on the real cleaner thread at a GC-timing-dependent moment (or synchronously from
@@ -128,13 +133,78 @@ public final class RewindCleaner {
         return 0;
     }
 
+    private static void drainPhantomQueue() {
+        Reference<?> polled;
+        while ((polled = PHANTOM_QUEUE.poll()) != null) {
+            if (polled instanceof TrackedCleanable) {
+                TrackedCleanable tc = (TrackedCleanable) polled;
+                tc.phantomEnqueued = true;
+                tc.weakProbe = null;
+            }
+        }
+    }
+
+    private static void awaitPhantomEnqueueSettled() {
+        List<TrackedCleanable> waiting = new ArrayList<>();
+        for (TrackedCleanable tc : ACTIVE) {
+            if (!tc.sessionCleared && !tc.cleaned.get()
+                    && !tc.phantomEnqueued && !tc.guardFired && !tc.weakClearedWaited) {
+                WeakReference<Object> probe = tc.weakProbe;
+                if (probe != null && probe.get() == null) {
+                    waiting.add(tc);
+                }
+            }
+        }
+        if (waiting.isEmpty()) {
+            return;
+        }
+        long deadlineNs = System.nanoTime() + 10_000_000L;
+        while (System.nanoTime() < deadlineNs) {
+            drainPhantomQueue();
+            boolean allSettled = true;
+            for (int i = 0; i < waiting.size(); i++) {
+                TrackedCleanable tc = waiting.get(i);
+                if (!tc.phantomEnqueued && !tc.guardFired && !tc.cleaned.get()) {
+                    allSettled = false;
+                    break;
+                }
+            }
+            if (allSettled) {
+                break;
+            }
+            Thread.yield();
+            LockSupport.parkNanos(50_000L);
+        }
+        drainPhantomQueue();
+        for (int i = 0; i < waiting.size(); i++) {
+            TrackedCleanable tc = waiting.get(i);
+            tc.weakClearedWaited = true;
+            tc.weakProbe = null;
+        }
+    }
+
     public static int pollAfterCollection() {
+        drainPhantomQueue();
         if (ACTIVE.isEmpty()) {
             return 0;
         }
+        boolean anyPendingWeakClear = false;
+        for (TrackedCleanable tc : ACTIVE) {
+            if (!tc.sessionCleared && !tc.cleaned.get()
+                    && !tc.phantomEnqueued && !tc.guardFired && !tc.weakClearedWaited) {
+                WeakReference<Object> probe = tc.weakProbe;
+                if (probe != null && probe.get() == null) {
+                    anyPendingWeakClear = true;
+                    break;
+                }
+            }
+        }
+        if (anyPendingWeakClear) {
+            awaitPhantomEnqueueSettled();
+        }
         List<TrackedCleanable> ready = new ArrayList<>();
         for (TrackedCleanable tc : ACTIVE) {
-            if (!tc.sessionCleared && !tc.cleaned.get() && tc.get() == null) {
+            if (!tc.sessionCleared && !tc.cleaned.get() && (tc.phantomEnqueued || tc.guardFired)) {
                 ready.add(tc);
             }
         }
@@ -147,6 +217,8 @@ public final class RewindCleaner {
             if (!ACTIVE.remove(tc)) {
                 continue;
             }
+            tc.weakProbe = null;
+            tc.clear();
             if (tc.cleaned.compareAndSet(false, true)) {
                 invoked++;
                 try {
@@ -173,11 +245,13 @@ public final class RewindCleaner {
     public static void clearSession() {
         for (TrackedCleanable tc : ACTIVE) {
             tc.sessionCleared = true;
+            tc.weakProbe = null;
             if (tc.guardFired) {
                 runLate(tc);
             }
         }
         ACTIVE.clear();
+        drainPhantomQueue();
     }
 
     /** Test hook: true once every action handed to the late worker so far has finished. */
@@ -215,11 +289,15 @@ public final class RewindCleaner {
                     } catch (InterruptedException e) {
                         continue;
                     }
+                    RewindScheduler.enterForeignAsyncWork();
+                    RewindScheduler.enterSchedulerInternal();
                     try {
                         r.run();
                     } catch (Throwable ignored) {
                         // Like the JDK Cleaner: an exception from a cleaning action is ignored.
                     } finally {
+                        RewindScheduler.exitSchedulerInternal();
+                        RewindScheduler.exitForeignAsyncWork();
                         LATE_RUNNING.decrementAndGet();
                     }
                 }
@@ -238,16 +316,20 @@ public final class RewindCleaner {
         }
     }
 
-    private static final class TrackedCleanable extends WeakReference<Object> implements Cleaner.Cleanable {
+    private static final class TrackedCleanable extends PhantomReference<Object> implements Cleaner.Cleanable {
         final long seq;
         final AtomicBoolean cleaned = new AtomicBoolean(false);
         final Runnable action;
         volatile boolean sessionCleared = false;
         volatile boolean guardFired = false;
+        volatile boolean phantomEnqueued = false;
+        volatile boolean weakClearedWaited = false;
+        volatile WeakReference<Object> weakProbe;
         volatile Cleaner.Cleanable underlying;
 
         TrackedCleanable(Object referent, long seq, Runnable action) {
-            super(referent);
+            super(referent, PHANTOM_QUEUE);
+            this.weakProbe = new WeakReference<>(referent);
             this.seq = seq;
             this.action = action;
         }
@@ -255,6 +337,8 @@ public final class RewindCleaner {
         @Override
         public void clean() {
             ACTIVE.remove(this);
+            weakProbe = null;
+            clear();
             try {
                 if (cleaned.compareAndSet(false, true)) {
                     action.run();

@@ -4079,6 +4079,31 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
+        private static String threadLocalRandomHook(String name, String descriptor) {
+            if ("nextInt".equals(name)
+                    && ("()I".equals(descriptor) || "(I)I".equals(descriptor) || "(II)I".equals(descriptor))) {
+                return "tlrNextInt";
+            }
+            if ("nextLong".equals(name)
+                    && ("()J".equals(descriptor) || "(J)J".equals(descriptor) || "(JJ)J".equals(descriptor))) {
+                return "tlrNextLong";
+            }
+            if ("nextDouble".equals(name)
+                    && ("()D".equals(descriptor) || "(D)D".equals(descriptor) || "(DD)D".equals(descriptor))) {
+                return "tlrNextDouble";
+            }
+            if ("nextFloat".equals(name) && "()F".equals(descriptor)) {
+                return "tlrNextFloat";
+            }
+            if ("nextGaussian".equals(name) && "()D".equals(descriptor)) {
+                return "tlrNextGaussian";
+            }
+            if ("nextBoolean".equals(name) && "()Z".equals(descriptor)) {
+                return "tlrNextBoolean";
+            }
+            return null;
+        }
+
         private static String fileInstanceHook(String name, String descriptor) {
             if ("list".equals(name)
                     && ("()[Ljava/lang/String;".equals(descriptor)
@@ -4578,6 +4603,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/lang/Math".equals(owner) && "random".equals(name) && "()D".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
                 }
+                if ("java/util/concurrent/ThreadLocalRandom".equals(owner)
+                        && "current".equals(name)
+                        && "()Ljava/util/concurrent/ThreadLocalRandom;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "threadLocalRandom", desc, false);
+                }
                 if ("java/util/UUID".equals(owner) && "randomUUID".equals(name) && "()Ljava/util/UUID;".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, RANDOM_HOOKS, "randomUUID", "()Ljava/util/UUID;", false);
                 }
@@ -4677,6 +4707,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/security/SecureRandom;" + desc.substring(1), false);
                     }
                 }
+                String effectiveTlrOwner = owner;
+                if ("java/util/Random".equals(owner)) {
+                    String resolvedOwner = resolveMethodRefReceiverOwner(desc, indyDesc, bsmArgs);
+                    if ("java/util/concurrent/ThreadLocalRandom".equals(resolvedOwner)) {
+                        effectiveTlrOwner = resolvedOwner;
+                    }
+                }
+                if ("java/util/concurrent/ThreadLocalRandom".equals(effectiveTlrOwner)) {
+                    String tlrHook = threadLocalRandomHook(name, desc);
+                    if (tlrHook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, tlrHook,
+                                "(Ljava/util/concurrent/ThreadLocalRandom;" + desc.substring(1), false);
+                    }
+                }
                 if ("java/lang/Runtime".equals(owner) && "availableProcessors".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "availableProcessors", "(Ljava/lang/Runtime;)I", false);
                 }
@@ -4714,7 +4758,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if (ATOMIC_METHODS.contains(name)) {
                     String effectiveOwner = owner;
                     if ("java/lang/Number".equals(owner)) {
-                        String resolvedOwner = resolveNumberMethodRefReceiverOwner(desc, indyDesc, bsmArgs);
+                        String resolvedOwner = resolveMethodRefReceiverOwner(desc, indyDesc, bsmArgs);
                         if (resolvedOwner != null) {
                             effectiveOwner = resolvedOwner;
                         }
@@ -4877,7 +4921,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return h;
         }
 
-        private static String resolveNumberMethodRefReceiverOwner(
+        private static String resolveMethodRefReceiverOwner(
                 String desc,
                 String indyDesc,
                 Object[] bsmArgs
@@ -6015,22 +6059,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return;
             }
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/ThreadLocalRandom".equals(owner)) {
-                if ("nextInt".equals(name) && ("()I".equals(descriptor) || "(I)I".equals(descriptor) || "(II)I".equals(descriptor))) {
+                String tlrHook = threadLocalRandomHook(name, descriptor);
+                if (tlrHook != null) {
                     String hookDesc = "(Ljava/util/concurrent/ThreadLocalRandom;" + descriptor.substring(1);
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextInt", hookDesc, false);
-                    return;
-                }
-                if ("nextLong".equals(name) && ("()J".equals(descriptor) || "(J)J".equals(descriptor))) {
-                    String hookDesc = "(Ljava/util/concurrent/ThreadLocalRandom;" + descriptor.substring(1);
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextLong", hookDesc, false);
-                    return;
-                }
-                if ("nextDouble".equals(name) && "()D".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextDouble", "(Ljava/util/concurrent/ThreadLocalRandom;)D", false);
-                    return;
-                }
-                if ("nextBoolean".equals(name) && "()Z".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextBoolean", "(Ljava/util/concurrent/ThreadLocalRandom;)Z", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, tlrHook, hookDesc, false);
                     return;
                 }
             }

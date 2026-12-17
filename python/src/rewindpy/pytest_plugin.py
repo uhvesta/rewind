@@ -58,7 +58,12 @@ from .runtime import (
     diff_state_snapshots,
     mark_active_target_reached,
 )
-from .scheduler import VALID_FAULT_INJECT, get_active_scheduler, resolve_clock_epoch_preset
+from .scheduler import (
+    VALID_FAULT_INJECT,
+    RewindAbortError,
+    get_active_scheduler,
+    resolve_clock_epoch_preset,
+)
 
 try:
     from .scheduler import is_multiprocessing_child
@@ -1567,6 +1572,7 @@ def _run_single_seed(
     seed: int,
 ) -> None:
     outcome_exc: list[BaseException] = []
+    body_exc: list[BaseException] = []
 
     def _wrapped_runtest() -> None:
         mark_active_target_reached(item.nodeid)
@@ -1574,6 +1580,11 @@ def _run_single_seed(
             orig_runtest()
         except (pytest.skip.Exception, pytest.xfail.Exception, pytest.exit.Exception) as exc:
             outcome_exc.append(exc)
+            raise
+        except RewindAbortError:
+            raise
+        except BaseException as exc:
+            body_exc.append(exc)
             raise
 
     tracker = getattr(item.session, "_rewind_temp_tracker", None)
@@ -1680,6 +1691,12 @@ def _run_single_seed(
     if outcome_exc:
         raise outcome_exc[0]
     if res.status != "pass":
+        if (
+            body_exc
+            and res.status == "fail"
+            and (res.failure is None or res.failure.kind in ("exception", "assertion"))
+        ):
+            raise body_exc[0]
         detail = res.failure.message if res.failure is not None else f"status={res.status}"
         extra = ""
         if res.failure is not None and res.failure.deadlock is not None:

@@ -18,7 +18,10 @@ import org.opentest4j.TestAbortedException;
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 
 /**
  * JUnit 5 auto-discovered Extension (via META-INF/services) that wraps each test
@@ -71,12 +74,118 @@ public final class RewindExtension implements
 
         String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));
         if (!isBlank(storeDir)) {
-            String testSlug = context.getRequiredTestClass().getName() + "_" + context.getRequiredTestMethod().getName()
-                    + "_seed" + Long.toUnsignedString(cfg.seed);
+            String testSlug = buildTestSlug(context, cfg.seed);
             cfg.runDir = Paths.get(storeDir).resolve(testSlug).toAbsolutePath();
             cfg.runId = testSlug;
         }
         return cfg;
+    }
+
+    private static String resolveTestClassName(ExtensionContext context) {
+        if (context == null) {
+            return null;
+        }
+        java.util.Optional<Class<?>> opt = context.getTestClass();
+        if (opt != null && opt.isPresent()) {
+            return opt.get().getName();
+        }
+        try {
+            Class<?> required = context.getRequiredTestClass();
+            return required != null ? required.getName() : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String resolveTestMethodName(ExtensionContext context) {
+        if (context == null) {
+            return null;
+        }
+        java.util.Optional<Method> opt = context.getTestMethod();
+        if (opt != null && opt.isPresent()) {
+            return opt.get().getName();
+        }
+        try {
+            Method required = context.getRequiredTestMethod();
+            return required != null ? required.getName() : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String buildTestSlug(ExtensionContext context, long seed) {
+        String className = resolveTestClassName(context);
+        if (isBlank(className)) {
+            className = "unknown";
+        }
+        String methodName = resolveTestMethodName(context);
+        if (isBlank(methodName)) {
+            methodName = sanitizeSlugPart(context != null ? context.getDisplayName() : null);
+        }
+        String base = className + "_" + methodName;
+        String uniqueId = context != null ? context.getUniqueId() : null;
+        if (!isBlank(uniqueId) && !isPlainUnparameterizedMethodUniqueId(uniqueId, className, methodName)) {
+            base = base + "_u" + shortStableUniqueIdHash(uniqueId);
+        }
+        return base + "_seed" + Long.toUnsignedString(seed);
+    }
+
+    private static boolean isPlainUnparameterizedMethodUniqueId(String uniqueId, String className, String methodName) {
+        String prefix = "/[class:" + className + "]/[method:" + methodName + "(";
+        int idx = uniqueId.lastIndexOf(prefix);
+        if (idx < 0 || !uniqueId.endsWith(")]")) {
+            return false;
+        }
+        int paramsStart = idx + prefix.length();
+        int paramsEnd = uniqueId.length() - 2;
+        if (paramsEnd < paramsStart) {
+            return false;
+        }
+        String params = uniqueId.substring(paramsStart, paramsEnd);
+        return params.indexOf('/') < 0
+                && params.indexOf('[') < 0
+                && params.indexOf(']') < 0
+                && uniqueId.indexOf("[test-template") < 0
+                && uniqueId.indexOf("[dynamic-test") < 0;
+    }
+
+    private static String sanitizeSlugPart(String raw) {
+        if (isBlank(raw)) {
+            return "unknown";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), 48));
+        for (int i = 0; i < raw.length() && sb.length() < 48; i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : "unknown";
+    }
+
+    private static String shortStableUniqueIdHash(String uniqueId) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(uniqueId.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                int v = digest[i] & 0xFF;
+                if (v < 0x10) {
+                    hex.append('0');
+                }
+                hex.append(Integer.toHexString(v));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            return Long.toHexString(uniqueId.hashCode() & 0xFFFFFFFFL);
+        }
     }
 
     @Override
@@ -129,7 +238,7 @@ public final class RewindExtension implements
         }
 
         long baseSeed = parseBaseSeed();
-        String testId = context.getRequiredTestClass().getName() + "#" + context.getRequiredTestMethod().getName();
+        String testId = resolveContextTarget(context);
         long executedSeeds = 0L;
         for (long i = 0L; i < seeds; i++) {
             long curSeed = baseSeed + i;
@@ -250,8 +359,8 @@ public final class RewindExtension implements
         if (context == null) {
             return null;
         }
-        String cls = context.getTestClass().isPresent() ? context.getTestClass().get().getName() : null;
-        String m = context.getTestMethod().isPresent() ? context.getTestMethod().get().getName() : null;
+        String cls = resolveTestClassName(context);
+        String m = resolveTestMethodName(context);
         if (cls != null && m != null) {
             return cls + "#" + m;
         }
@@ -272,7 +381,7 @@ public final class RewindExtension implements
         }
         boolean assumptionAborted = failure instanceof TestAbortedException;
         SessionResult result = sched.endSession(assumptionAborted ? null : failure);
-        String testId = context.getRequiredTestClass().getName() + "#" + context.getRequiredTestMethod().getName();
+        String testId = resolveContextTarget(context);
         printSummary(testId, result);
         if (failure == null && !"pass".equals(result.status)) {
             throw buildSessionFailureThrowable(result, sched.getConfig().seed);
