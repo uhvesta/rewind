@@ -125,7 +125,10 @@ static bool trace_file_contains_path(const char *file_path,
 #define TEST_CLOSE(fd) rewind_close(fd)
 #define TEST_DUP2(oldfd, newfd) rewind_dup2(oldfd, newfd)
 #define TEST_OPEN(p, flags) rewind_open(p, flags)
+#define TEST_OPEN_MODE(p, flags, mode) rewind_open(p, flags, mode)
 #define TEST_OPENAT(dfd, p, flags) rewind_openat(dfd, p, flags)
+#define TEST_OPENAT_MODE(dfd, p, flags, mode) rewind_openat(dfd, p, flags, mode)
+#define TEST_FOPEN(p, mode) rewind_fopen(p, mode)
 #define TEST_STAT(p, st) rewind_stat(p, st)
 #define TEST_LSTAT(p, st) rewind_lstat(p, st)
 #define TEST_RENAME(oldp, newp) rewind_rename(oldp, newp)
@@ -134,7 +137,10 @@ static bool trace_file_contains_path(const char *file_path,
 #define TEST_CLOSE(fd) close(fd)
 #define TEST_DUP2(oldfd, newfd) dup2(oldfd, newfd)
 #define TEST_OPEN(p, flags) open(p, flags)
+#define TEST_OPEN_MODE(p, flags, mode) open(p, flags, mode)
 #define TEST_OPENAT(dfd, p, flags) openat(dfd, p, flags)
+#define TEST_OPENAT_MODE(dfd, p, flags, mode) openat(dfd, p, flags, mode)
+#define TEST_FOPEN(p, mode) fopen(p, mode)
 #define TEST_STAT(p, st) stat(p, st)
 #define TEST_LSTAT(p, st) lstat(p, st)
 #define TEST_RENAME(oldp, newp) rename(oldp, newp)
@@ -1207,6 +1213,123 @@ static void test_following_missing_leaf_and_dangling_symlink_resolution(const ch
     CHECK(rmdir(real_dir) == 0);
 }
 
+static void test_open_excl_and_fopen_x_do_not_follow_symlinks(const char *tmp_dir) {
+    /* AE-GBN-05: O_CREAT|O_EXCL and fopen(..., "...x") do not follow final-component
+     * symlinks on failure, resolving to canonical_parent/leaf instead of the target
+     * or <unresolved-symlink>. */
+    reset_trace_state_for_test();
+    char trace_base[4096];
+    int n = snprintf(trace_base, sizeof(trace_base), "%s/ae05_trace.rwtr", tmp_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(trace_base));
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char real_dir[4608];
+    char dir_link[4608];
+    char secret_dir[4608];
+    char secret_target[4608];
+    char existing_sym[4608];
+    char dangling_sym[4608];
+    char new_excl_req[4608];
+    CHECK(snprintf(real_dir, sizeof(real_dir), "%s/ae05_real", tmp_dir) > 0);
+    CHECK(snprintf(dir_link, sizeof(dir_link), "%s/ae05_link", tmp_dir) > 0);
+    CHECK(snprintf(secret_dir, sizeof(secret_dir), "%s/ae05_secret", tmp_dir) > 0);
+    CHECK(snprintf(secret_target, sizeof(secret_target), "%s/secret.txt", secret_dir) > 0);
+    CHECK(snprintf(existing_sym, sizeof(existing_sym), "%s/existing_sym", dir_link) > 0);
+    CHECK(snprintf(dangling_sym, sizeof(dangling_sym), "%s/dangling_sym", dir_link) > 0);
+    CHECK(snprintf(new_excl_req, sizeof(new_excl_req), "%s/new_excl.txt", dir_link) > 0);
+    CHECK(mkdir(real_dir, 0755) == 0);
+    CHECK(mkdir(secret_dir, 0755) == 0);
+    CHECK(symlink(real_dir, dir_link) == 0);
+
+    int sfd = rewind_raw_open(secret_target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(sfd >= 0);
+    CHECK(rewind_raw_close(sfd) == 0);
+
+    CHECK(symlink(secret_target, existing_sym) == 0);
+    char missing_target[4608];
+    CHECK(snprintf(missing_target, sizeof(missing_target), "%s/missing.txt", secret_dir) > 0);
+    CHECK(symlink(missing_target, dangling_sym) == 0);
+
+    char canon_real[4096];
+    char canon_secret[4096];
+    CHECK(realpath(real_dir, canon_real) != NULL);
+    CHECK(realpath(secret_target, canon_secret) != NULL);
+
+    char expected_existing_res[4608];
+    char expected_dangling_res[4608];
+    char expected_new_res[4608];
+    CHECK(snprintf(expected_existing_res, sizeof(expected_existing_res), "%s/existing_sym", canon_real) > 0);
+    CHECK(snprintf(expected_dangling_res, sizeof(expected_dangling_res), "%s/dangling_sym", canon_real) > 0);
+    CHECK(snprintf(expected_new_res, sizeof(expected_new_res), "%s/new_excl.txt", canon_real) > 0);
+
+    CHECK(rewind_trace_sink_ready());
+
+    /* 1. open / openat with O_CREAT | O_EXCL must fail with EEXIST and resolve non-following. */
+    errno = 0;
+    CHECK(TEST_OPEN_MODE(existing_sym, O_RDWR | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST);
+    errno = 0;
+    CHECK(TEST_OPEN_MODE(dangling_sym, O_RDONLY | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST);
+
+    int dfd = rewind_raw_open(dir_link, O_RDONLY, 0);
+    CHECK(dfd >= 0);
+    errno = 0;
+    CHECK(TEST_OPENAT_MODE(dfd, "existing_sym", O_RDWR | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST);
+    CHECK(rewind_raw_close(dfd) == 0);
+
+    /* 2. fopen(..., "w+x") and "wx" on existing/dangling symlinks fail with EEXIST and resolve non-following. */
+    errno = 0;
+    CHECK(TEST_FOPEN(existing_sym, "w+x") == NULL && errno == EEXIST);
+    errno = 0;
+    CHECK(TEST_FOPEN(dangling_sym, "w+x") == NULL && errno == EEXIST);
+    errno = 0;
+    CHECK(TEST_FOPEN(existing_sym, "wx") == NULL && errno == EEXIST);
+
+    /* 3. fopen(..., "w+x") on nonexistent leaf succeeds and resolves to canonical real path. */
+    FILE *new_fp = TEST_FOPEN(new_excl_req, "w+x");
+    CHECK(new_fp != NULL);
+    CHECK(fclose(new_fp) == 0);
+
+    /* 4. O_CREAT without O_EXCL continues to follow existing symlinks. */
+    int follow_fd = TEST_OPEN_MODE(existing_sym, O_RDONLY | O_CREAT, 0644);
+    CHECK(follow_fd >= 0);
+    CHECK(TEST_CLOSE(follow_fd) == 0);
+
+    /* Assert trace records for non-following O_CREAT|O_EXCL and fopen("...x"). */
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, existing_sym, expected_existing_res) >= 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, existing_sym, canon_secret) == 0u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_WRITE, existing_sym, expected_existing_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_WRITE, existing_sym, canon_secret) == 0u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, dangling_sym, expected_dangling_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, dangling_sym, "<unresolved-symlink>") == 0u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, dangling_sym, expected_dangling_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, dangling_sym, "<unresolved-symlink>") == 0u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN_RDWR, new_excl_req, expected_new_res) == 1u);
+    CHECK(trace_file_count_pair(
+        g_trace_file_path, REWIND_TRACE_OP_OPEN, existing_sym, canon_secret) == 1u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(expected_new_res) == 0);
+    CHECK(unlink(existing_sym) == 0);
+    CHECK(unlink(dangling_sym) == 0);
+    CHECK(unlink(dir_link) == 0);
+    CHECK(unlink(secret_target) == 0);
+    CHECK(rmdir(secret_dir) == 0);
+    CHECK(rmdir(real_dir) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -1301,6 +1424,7 @@ int main(void) {
     test_relative_trace_dest_across_fork_and_chdir(tmp_dir);
     test_rename_destination_canonicalizes_parent_when_leaf_missing(tmp_dir);
     test_following_missing_leaf_and_dangling_symlink_resolution(tmp_dir);
+    test_open_excl_and_fopen_x_do_not_follow_symlinks(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

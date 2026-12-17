@@ -3119,6 +3119,16 @@ where
         .iter()
         .filter(|d| !is_uncompared_status(&d.status))
         .count();
+    let verified_from_cache_outputs = filtered_summary
+        .diffs
+        .iter()
+        .filter(|d| !is_uncompared_status(&d.status))
+        .filter(|d| {
+            resolve_output_owners(&d.relative_path, d.report.as_ref(), &provenance)
+                .iter()
+                .any(|owner| is_from_cache_task(owner, from_cache_list, &provenance))
+        })
+        .count();
     let identical_outputs = filtered_summary
         .diffs
         .iter()
@@ -3333,6 +3343,13 @@ where
             CacheRelocationVerdict::Inconclusive,
             Some(reason.clone()),
             format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
+        )
+    } else if explicit_outputs.is_empty() && verified_from_cache_outputs == 0 {
+        let reason = "FROM-CACHE hits were observed, but none of the compared outputs could be verified as outputs of a FROM-CACHE task (task output provenance unavailable or unmatched; pass --output-path)".to_string();
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason} ({checked})."),
         )
     } else {
         let ts_note = if timestamps > 0 {
@@ -3735,6 +3752,20 @@ mod tests {
     #[test]
     fn verify_cache_hits_with_timestamp_only_diff_is_relocatable_and_named() {
         let report = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/libs/plain.jar"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
             write_out(
                 dir,
                 "build/libs/plain.jar",
@@ -5258,8 +5289,22 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             vec!["build/libs/link.txt".to_string()]
         );
 
-        // 4. Matching contained symlink target + identical target content -> Relocatable.
-        let report_identical_sym = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+        // 4. Matching contained symlink target + identical target content (with provenance) -> Relocatable.
+        let report_identical_sym = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/libs/link.txt"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
             write_out(dir, "dist/real.txt", b"identical\n")?;
             fs::create_dir_all(dir.join("build/libs"))?;
             symlink("../../dist/real.txt", dir.join("build/libs/link.txt"))?;
@@ -6665,5 +6710,83 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
             "expected diff for whitespace-suffixed cached output, got {:?}",
             report.diffs
         );
+    }
+
+    #[test]
+    fn ae_stat_05_requires_verified_from_cache_provenance_or_explicit_outputs() {
+        // 1. FROM-CACHE task observed, but provenance is unavailable and no explicit output_paths
+        //    were given: unrelated uncached `build/stable.txt` must NOT prove Relocatable.
+        let no_prov = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "build/stable.txt", b"identical\n")
+        });
+        assert!(!no_prov.relocatable);
+        assert_eq!(no_prov.verdict, CacheRelocationVerdict::Inconclusive);
+        assert_eq!(no_prov.compared_outputs, 1);
+        assert!(no_prov
+            .verdict_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("provenance")));
+
+        // 2. Provenance exists, but only names an unrelated non-FROM-CACHE / absent task output
+        //    while unowned `build/stable.txt` is identical -> still Inconclusive.
+        let unmatched_prov = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/libs/missing.jar"]
+                    },
+                    {
+                        "taskPath": ":helper",
+                        "outcome": "UP-TO-DATE",
+                        "outputs": ["build/helper.txt"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            write_out(dir, "build/stable.txt", b"identical\n")
+        });
+        assert!(!unmatched_prov.relocatable);
+        assert_eq!(unmatched_prov.verdict, CacheRelocationVerdict::Inconclusive);
+
+        // 3. Provenance attributes a compared output (`build/libs/app.jar`) to FROM-CACHE `:jar`
+        //    -> Relocatable.
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let with_prov = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": ":jar",
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/libs/app.jar"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            write_out(dir, "build/libs/app.jar", valid_empty_zip)?;
+            write_out(dir, "build/stable.txt", b"identical\n")
+        });
+        assert!(with_prov.relocatable, "{with_prov:?}");
+        assert_eq!(with_prov.verdict, CacheRelocationVerdict::Relocatable);
+
+        // 4. Explicit `--output-path` without provenance -> Relocatable.
+        let with_explicit = run_mock_verify_cache(
+            vec!["build/stable.txt".to_string()],
+            true,
+            true,
+            |_, dir| write_out(dir, "build/stable.txt", b"identical\n"),
+        );
+        assert!(with_explicit.relocatable, "{with_explicit:?}");
+        assert_eq!(with_explicit.verdict, CacheRelocationVerdict::Relocatable);
     }
 }

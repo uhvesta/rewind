@@ -636,6 +636,25 @@ fn is_excluded_snapshot_input_path(rel: &Path, excluded_outputs: &BTreeSet<Strin
     })
 }
 
+fn hash_snapshot_path_components(path: &Path, hasher: &mut Sha256) {
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let count = u32::try_from(comps.len()).unwrap_or(u32::MAX);
+    hasher.update(count.to_be_bytes());
+    for comp in comps {
+        let (tag, bytes): (u8, &[u8]) = match comp {
+            Component::Prefix(p) => (1, p.as_os_str().as_encoded_bytes()),
+            Component::RootDir => (2, comp.as_os_str().as_encoded_bytes()),
+            Component::CurDir => (3, comp.as_os_str().as_encoded_bytes()),
+            Component::ParentDir => (4, comp.as_os_str().as_encoded_bytes()),
+            Component::Normal(s) => (5, s.as_encoded_bytes()),
+        };
+        hasher.update([tag]);
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        hasher.update(len.to_be_bytes());
+        hasher.update(bytes);
+    }
+}
+
 fn hash_project_inputs_dir(
     root: &Path,
     dir: &Path,
@@ -664,7 +683,6 @@ fn hash_project_inputs_dir(
         if is_excluded_snapshot_input_path(rel, excluded_outputs) {
             continue;
         }
-        let rel_posix = normalize_slash(&rel.to_string_lossy());
 
         if ft.is_dir() {
             if matches!(
@@ -682,7 +700,7 @@ fn hash_project_inputs_dir(
             let canon_dir = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if active_dirs.insert(canon_dir.clone()) {
                 hasher.update(b"D\0");
-                hasher.update(rel_posix.as_bytes());
+                hash_snapshot_path_components(rel, hasher);
                 hasher.update(b"\n");
                 let res = hash_project_inputs_dir(
                     root,
@@ -698,9 +716,9 @@ fn hash_project_inputs_dir(
             let target = fs::read_link(&path)
                 .with_context(|| format!("failed to read symlink '{}'", path.display()))?;
             hasher.update(b"S\0");
-            hasher.update(rel_posix.as_bytes());
+            hash_snapshot_path_components(rel, hasher);
             hasher.update(b"\0");
-            hasher.update(target.to_string_lossy().as_bytes());
+            hash_snapshot_path_components(&target, hasher);
             hasher.update(b"\0");
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
@@ -759,7 +777,7 @@ fn hash_project_inputs_dir(
                 }
             }
             hasher.update(b"F\0");
-            hasher.update(rel_posix.as_bytes());
+            hash_snapshot_path_components(rel, hasher);
             hasher.update(b"\0");
             hash_file_payload(&path, None, hasher)?;
             hasher.update(b"\n");
@@ -2514,7 +2532,14 @@ pub struct BuildSyscallEvent {
     pub unresolved_dirfd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_unresolved_dirfd: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nofollow_leaf: bool,
     pub raw_line: String,
+}
+
+fn has_syscall_flag(expr: &str, flag: &str) -> bool {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == flag)
 }
 
 fn unescape_trace_path(raw: &str) -> String {
@@ -3357,12 +3382,22 @@ fn parse_json_trace_item_with_state(
         }
         None => (None, None),
     };
+    let nofollow_leaf = matches!(
+        op_lower.as_str(),
+        "statx" | "newfstatat" | "fstatat" | "fstatat64"
+    ) && (has_syscall_flag(flags, "AT_SYMLINK_NOFOLLOW")
+        || obj.get("nofollow").and_then(|v| v.as_bool()).unwrap_or(false)
+        || obj
+            .get("nofollowLeaf")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false));
     Some(BuildSyscallEvent {
         op,
         path,
         dst_path,
         unresolved_dirfd,
         dst_unresolved_dirfd,
+        nofollow_leaf,
         raw_line: serde_json::to_string(item).unwrap_or_default(),
     })
 }
@@ -3508,6 +3543,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3538,6 +3574,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3574,6 +3611,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3596,6 +3634,7 @@ fn parse_trace_line_with_state(
                                 dst_path: None,
                                 unresolved_dirfd: None,
                                 dst_unresolved_dirfd: None,
+                                nofollow_leaf: false,
                                 raw_line: trimmed.to_string(),
                             });
                         }
@@ -3603,6 +3642,12 @@ fn parse_trace_line_with_state(
                 }
                 return None;
             }
+            let flags_expr = if sc_name == "statx" {
+                parts.get(2).map(String::as_str).unwrap_or("")
+            } else {
+                parts.get(3).map(String::as_str).unwrap_or("")
+            };
+            let nofollow_leaf = has_syscall_flag(flags_expr, "AT_SYMLINK_NOFOLLOW");
             let cwd = cwd_tracker.cwd_for_pid(pid_key);
             let (path, unresolved_dirfd) =
                 resolve_dirfd_pathname_with_cwd(dirfd, Some(&cwd), raw_path);
@@ -3612,6 +3657,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3631,6 +3677,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3648,6 +3695,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3669,6 +3717,7 @@ fn parse_trace_line_with_state(
                 dst_path: Some(dst),
                 unresolved_dirfd,
                 dst_unresolved_dirfd,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3698,6 +3747,7 @@ fn parse_trace_line_with_state(
                 dst_path: Some(dst_resolved),
                 unresolved_dirfd,
                 dst_unresolved_dirfd,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3714,6 +3764,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3734,6 +3785,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
+                nofollow_leaf: false,
                 raw_line: trimmed.to_string(),
             })
         }
@@ -4351,6 +4403,7 @@ fn split_parent_and_leaf<'a>(raw: &str, p: &'a Path) -> Option<(PathBuf, &'a std
     Some((parent, leaf))
 }
 
+#[cfg(test)]
 fn resolve_trace_path_in_project(
     raw_path: &str,
     project_dir: &Path,
@@ -4586,9 +4639,12 @@ pub fn audit_build_syscalls_from_trace(
                     }
                     continue;
                 }
-                if let Some(rel) =
-                    resolve_trace_path_in_project(&ev.path, &cfg.project_dir, &canonical_project)
-                {
+                if let Some(rel) = resolve_trace_path_in_project_with_leaf_policy(
+                    &ev.path,
+                    &cfg.project_dir,
+                    &canonical_project,
+                    !ev.nofollow_leaf,
+                ) {
                     if is_gradle_scaffolding_path(&rel) {
                         continue;
                     }
@@ -8981,5 +9037,115 @@ mod tests {
         fs::write(proj.path().join("generated\\result.txt"), "input-v2\n").unwrap();
         let fp3 = compute_project_input_fingerprint(proj.path(), &excluded).unwrap();
         assert_ne!(fp1, fp3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ae_stat_07_snapshot_path_components_never_conflate_unix_backslash_with_nested_dir() {
+        let proj_single = tempdir().unwrap();
+        fs::write(proj_single.path().join("C:\\input"), "payload\n").unwrap();
+
+        let proj_nested = tempdir().unwrap();
+        fs::create_dir_all(proj_nested.path().join("C:")).unwrap();
+        fs::write(proj_nested.path().join("C:/input"), "payload\n").unwrap();
+
+        let excluded = BTreeSet::new();
+        let fp_single = compute_project_input_fingerprint(proj_single.path(), &excluded).unwrap();
+        let fp_nested = compute_project_input_fingerprint(proj_nested.path(), &excluded).unwrap();
+        assert_ne!(
+            fp_single, fp_nested,
+            "single Unix file named 'C:\\input' must not collide with directory 'C:' + 'input'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ae_stat_06_statx_and_newfstatat_preserve_at_symlink_nofollow_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let proj = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_target = outside.path().join("outside-target.txt");
+        fs::write(&outside_target, "outside\n").unwrap();
+
+        fs::create_dir_all(proj.path().join("inputs")).unwrap();
+        fs::write(proj.path().join("inputs/declared.txt"), "declared\n").unwrap();
+        // Two in-project symlinks:
+        // 1. Points to an outside file (lstat / nofollow reads the in-project link path itself).
+        symlink(&outside_target, proj.path().join("inputs/link-out.txt")).unwrap();
+        // 2. Points to a declared in-project target (`declared.txt`), while the symlink path itself
+        //    (`link-to-declared.txt`) is undeclared.
+        symlink(
+            proj.path().join("inputs/declared.txt"),
+            proj.path().join("inputs/link-to-declared.txt"),
+        )
+        .unwrap();
+
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["inputs/declared.txt"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let trace = format!(
+            "\
+10 newfstatat(AT_FDCWD, \"{p}/inputs/link-out.txt\", {{st_mode=S_IFLNK|0777}}, AT_SYMLINK_NOFOLLOW) = 0
+10 statx(AT_FDCWD, \"{p}/inputs/link-to-declared.txt\", AT_STATX_SYNC_AS_STAT|AT_SYMLINK_NOFOLLOW, STATX_ALL, {{stx_mask=STATX_BASIC_STATS}}) = 0
+10 newfstatat(AT_FDCWD, \"{p}/inputs/link-to-declared.txt\", {{st_mode=S_IFREG|0644}}, 0) = 0
+"
+        );
+        let parsed = parse_build_syscall_trace(&trace);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].nofollow_leaf);
+        assert!(parsed[1].nofollow_leaf);
+        assert!(!parsed[2].nofollow_leaf);
+
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep = audit_build_syscalls_from_trace(&cfg, &trace, "strace").unwrap();
+        assert!(!rep.passed, "{rep:#?}");
+        let reads: Vec<&str> = rep.undeclared_reads.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            reads.contains(&"inputs/link-out.txt"),
+            "expected nofollow outside-pointing symlink read to be flagged: {reads:?}"
+        );
+        assert!(
+            reads.contains(&"inputs/link-to-declared.txt"),
+            "expected nofollow symlink-to-declared-target read to be flagged: {reads:?}"
+        );
+
+        // JSON trace items also respect AT_SYMLINK_NOFOLLOW.
+        let json_trace = serde_json::json!([
+            {
+                "op": "statx",
+                "path": format!("{p}/inputs/link-out.txt"),
+                "flags": "AT_SYMLINK_NOFOLLOW"
+            }
+        ])
+        .to_string();
+        let json_rep = audit_build_syscalls_from_trace(&cfg, &json_trace, "json").unwrap();
+        assert!(!json_rep.passed);
+        assert_eq!(
+            json_rep
+                .undeclared_reads
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inputs/link-out.txt"]
+        );
     }
 }

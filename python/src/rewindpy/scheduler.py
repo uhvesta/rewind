@@ -7369,11 +7369,20 @@ class RewindScheduler:
         require_done_ev: bool = False,
         timeout: float | None = None,
         loc: str = "",
+        real_endtime: float | None = None,
     ) -> bool:
         def _is_ready() -> bool:
             return bool(done_ev.is_set() or (single_fut is not None and single_fut.done()))
 
         if self._should_bypass_sync():
+            if real_endtime is not None and math.isfinite(real_endtime):
+                rem = max(0.0, real_endtime - _orig.orig_monotonic())
+                eff_bypass = rem if timeout is None else min(float(timeout), rem)
+                return (
+                    bool(done_ev.wait(eff_bypass))
+                    if single_fut is None
+                    else bool(single_fut.done())
+                )
             return bool(done_ev.wait(timeout)) if single_fut is None else bool(single_fut.done())
         if timeout is not None:
             if not isinstance(timeout, (int, float)):
@@ -7383,13 +7392,22 @@ class RewindScheduler:
             eff_timeout: float | None = None if math.isinf(timeout) else float(timeout)
         else:
             eff_timeout = None
-        real_endtime = (
-            _orig.orig_monotonic() + eff_timeout
-            if (eff_timeout is not None and math.isfinite(eff_timeout))
-            else None
-        )
+        if real_endtime is None:
+            real_endtime = (
+                _orig.orig_monotonic() + eff_timeout
+                if (eff_timeout is not None and math.isfinite(eff_timeout))
+                else None
+            )
+        elif not math.isfinite(real_endtime):
+            real_endtime = None
         if _is_ready():
             return True
+        if real_endtime is not None:
+            rem_real = real_endtime - _orig.orig_monotonic()
+            if rem_real <= 0:
+                return _is_ready()
+            if eff_timeout is None:
+                eff_timeout = rem_real
         unique_fids = list(dict.fromkeys(fut_ids)) or [0]
         ticket: _NativeCfWaitTicket | None = None
         try:
@@ -7486,6 +7504,7 @@ class RewindScheduler:
         fut: Any,
         timeout: float | None = None,
         loc: str = "",
+        real_endtime: float | None = None,
     ) -> bool:
         """Wait cooperatively on a concurrent.futures.Future backed by native threading.Condition."""
         if self._should_bypass_sync():
@@ -7513,6 +7532,7 @@ class RewindScheduler:
                 require_done_ev=False,
                 timeout=timeout,
                 loc=loc,
+                real_endtime=real_endtime,
             )
         finally:
             if callable(add_cb) and cond is not None:
@@ -7533,6 +7553,7 @@ class RewindScheduler:
         done_ev: Any,
         timeout: float | None = None,
         loc: str = "",
+        real_endtime: float | None = None,
     ) -> bool:
         """Wait cooperatively for a bulk waiter Event tied to native-condition Futures."""
         return self._wait_native_cf_ticket(
@@ -7542,6 +7563,7 @@ class RewindScheduler:
             require_done_ev=True,
             timeout=timeout,
             loc=loc,
+            real_endtime=real_endtime,
         )
 
     def _poll_native_cf_waiters_locked(

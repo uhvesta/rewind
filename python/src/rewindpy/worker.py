@@ -2921,8 +2921,15 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             else:
                 body = script / "__main__.py" if script.is_dir() else script
                 _validate_script(body)
-                mark_active_target_reached(target)
-                runpy.run_path(str(script), run_name="__main__")
+                script_dir = str(script.parent)
+                prev_sys_path = sys.path[:]
+                try:
+                    if not script.is_dir() and (not sys.path or sys.path[0] != script_dir):
+                        sys.path.insert(0, script_dir)
+                    mark_active_target_reached(target)
+                    runpy.run_path(str(script), run_name="__main__")
+                finally:
+                    sys.path[:] = prev_sys_path
         finally:
             sys.argv = old_argv
 

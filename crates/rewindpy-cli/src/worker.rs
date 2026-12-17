@@ -548,7 +548,11 @@ impl WorkerAdapter for PythonWorker {
     /// the worker can import or read.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let cmd = self.build_module_command(req, "rewindpy.worker");
-        let rewindpy = rewindpy_sources_digest(self);
+        let rewindpy = rewindpy_sources_digest_with_cap(
+            self,
+            rewind_core::hash::MAX_PYTHON_PROJECT_DATA_FILES,
+            rewind_core::hash::MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
         let pythonpath_deps = pythonpath_sources_digest(self);
         let effective_venv = self
             .venv_dir
@@ -587,14 +591,18 @@ impl WorkerAdapter for PythonWorker {
         } else {
             "syssite:off"
         });
-        extra.push(rewindpy.as_str());
+        extra.push(rewindpy.digest.as_str());
         extra.push(pythonpath_deps.digest.as_str());
         extra.push(venv_deps.digest.as_str());
         for entry in &ambient {
             extra.push(entry.as_str());
         }
         let fp = rewind_core::runner::worker_command_fingerprint(&cmd, &extra);
-        if pythonpath_deps.uncacheable || venv_deps.uncacheable || site_inputs.uncacheable {
+        if rewindpy.uncacheable
+            || pythonpath_deps.uncacheable
+            || venv_deps.uncacheable
+            || site_inputs.uncacheable
+        {
             format!("{}{fp}", rewind_core::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
         } else {
             fp
@@ -1291,10 +1299,6 @@ fn pythonpath_sources_digest_with_cap(
         .filter_map(|r| fs::canonicalize(&r).ok())
         .collect();
 
-    let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
-        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        buf.extend_from_slice(bytes);
-    };
     let mut manifest: Vec<u8> = Vec::new();
     for root in dir_roots {
         let skip_top_rewindpy = fs::canonicalize(root.join("rewindpy"))
@@ -1306,57 +1310,68 @@ fn pythonpath_sources_digest_with_cap(
             max_data_files,
             max_data_bytes,
         );
-        uncacheable |= walked.uncacheable;
-        push_field(&mut manifest, b"pp-root");
-        push_field(
+        push_manifest_field(&mut manifest, b"pp-root");
+        push_manifest_field(
             &mut manifest,
             rewind_core::hash::encode_path_lossless(&root).as_bytes(),
         );
-        for (rel, path) in walked.files {
-            push_field(&mut manifest, b"f");
-            push_field(&mut manifest, rel.as_bytes());
-            if let Ok((digest, exec_bits)) =
-                rewind_core::hash::hash_file_sha256_and_exec_bits(&path)
-            {
-                push_field(&mut manifest, &digest);
-                push_field(&mut manifest, &exec_bits.to_le_bytes());
-            } else {
-                uncacheable = true;
-                push_field(&mut manifest, b"unreadable");
-            }
-        }
-        for dir_rel in walked.dirs {
-            push_field(&mut manifest, b"d");
-            push_field(&mut manifest, dir_rel.as_bytes());
-        }
-        for (rel, info) in walked.symlink_entries {
-            push_field(&mut manifest, b"s");
-            push_field(&mut manifest, rel.as_bytes());
-            push_field(&mut manifest, info.as_bytes());
-        }
+        feed_walked_python_tree(&mut manifest, &walked, &mut uncacheable);
     }
     for (label, path) in file_entries {
-        push_field(&mut manifest, b"pp-file");
-        push_field(&mut manifest, label.as_bytes());
+        push_manifest_field(&mut manifest, b"pp-file");
+        push_manifest_field(&mut manifest, label.as_bytes());
         if let Ok((digest, exec_bits)) = rewind_core::hash::hash_file_sha256_and_exec_bits(&path) {
-            push_field(&mut manifest, &digest);
-            push_field(&mut manifest, &exec_bits.to_le_bytes());
+            push_manifest_field(&mut manifest, &digest);
+            push_manifest_field(&mut manifest, &exec_bits.to_le_bytes());
         } else {
             uncacheable = true;
-            push_field(&mut manifest, b"unreadable");
+            push_manifest_field(&mut manifest, b"unreadable");
         }
     }
     for (label, info) in entry_symlinks {
-        push_field(&mut manifest, b"pp-symlink");
-        push_field(&mut manifest, label.as_bytes());
-        push_field(&mut manifest, info.as_bytes());
+        push_manifest_field(&mut manifest, b"pp-symlink");
+        push_manifest_field(&mut manifest, label.as_bytes());
+        push_manifest_field(&mut manifest, info.as_bytes());
     }
     if uncacheable {
-        push_field(&mut manifest, b"uncacheable");
+        push_manifest_field(&mut manifest, b"uncacheable");
     }
     PythonpathSourcesDigest {
         digest: rewind_core::hash::sha256_hex(&manifest),
         uncacheable,
+    }
+}
+
+fn push_manifest_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn feed_walked_python_tree(
+    manifest: &mut Vec<u8>,
+    walked: &rewind_core::hash::PythonpathTreeWalk,
+    uncacheable: &mut bool,
+) {
+    *uncacheable |= walked.uncacheable;
+    for (rel, path) in &walked.files {
+        push_manifest_field(manifest, b"f");
+        push_manifest_field(manifest, rel.as_bytes());
+        if let Ok((digest, exec_bits)) = rewind_core::hash::hash_file_sha256_and_exec_bits(path) {
+            push_manifest_field(manifest, &digest);
+            push_manifest_field(manifest, &exec_bits.to_le_bytes());
+        } else {
+            *uncacheable = true;
+            push_manifest_field(manifest, b"unreadable");
+        }
+    }
+    for dir_rel in &walked.dirs {
+        push_manifest_field(manifest, b"d");
+        push_manifest_field(manifest, dir_rel.as_bytes());
+    }
+    for (rel, info) in &walked.symlink_entries {
+        push_manifest_field(manifest, b"s");
+        push_manifest_field(manifest, rel.as_bytes());
+        push_manifest_field(manifest, info.as_bytes());
     }
 }
 
@@ -1379,70 +1394,87 @@ fn rewindpy_package_roots(worker: &PythonWorker) -> Vec<PathBuf> {
     roots
 }
 
-/// Digest of every `rewindpy/**/*.py` visible through the worker's PYTHONPATH entries or venv
-/// site-packages, memoized per process (sources do not change under a running CLI).
-fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static MEMO: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-
-    let roots = rewindpy_package_roots(worker);
+/// Digest of every non-ignored source and package resource file under `rewindpy/` visible through
+/// the worker's `PYTHONPATH` entries or venv `site-packages`, using the shared bounded tree
+/// walker so edits to package data files invalidate the pass cache.
+fn rewindpy_sources_digest_with_cap(
+    worker: &PythonWorker,
+    max_data_files: usize,
+    max_data_bytes: u64,
+) -> PythonpathSourcesDigest {
     let mut out = String::new();
-    for root in roots.into_iter().filter(|r| r.is_dir()) {
+    let mut uncacheable = false;
+    for root in rewindpy_package_roots(worker) {
+        let lmeta = match fs::symlink_metadata(&root) {
+            Ok(m) => m,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                uncacheable = true;
+                continue;
+            }
+        };
         let root_key = rewind_core::hash::encode_path_lossless(&root);
-        let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(d) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&root) {
-            let _ = write!(out, "{root_key}={d};");
+        let mut symlink_info: Option<String> = None;
+        if lmeta.file_type().is_symlink() {
+            let target_str = fs::read_link(&root)
+                .map(|p| rewind_core::hash::encode_path_lossless(&p))
+                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+            match fs::metadata(&root) {
+                Ok(rmeta) if rmeta.is_dir() => {
+                    symlink_info = Some(format!("dir:{target_str}"));
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    uncacheable = true;
+                    let _ = write!(out, "{root_key}=unresolved:{target_str};");
+                    continue;
+                }
+            }
+        } else if !lmeta.is_dir() {
             continue;
         }
-        let mut files = Vec::new();
-        let mut stack = vec![root.clone()];
-        let mut visited = std::collections::HashSet::new();
-        if let Ok(canon) = fs::canonicalize(&root) {
-            visited.insert(canon);
+
+        let walked = rewind_core::hash::collect_pythonpath_tree_with_skip_top_rewindpy(
+            &root,
+            false,
+            max_data_files,
+            max_data_bytes,
+        );
+        let mut manifest: Vec<u8> = Vec::new();
+        if let Some(info) = symlink_info {
+            push_manifest_field(&mut manifest, b"rw-symlink");
+            push_manifest_field(&mut manifest, info.as_bytes());
         }
-        while let Some(dir) = stack.pop() {
-            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    if let Ok(canon) = fs::canonicalize(&p) {
-                        if visited.insert(canon) {
-                            stack.push(p);
-                        }
-                    } else {
-                        stack.push(p);
-                    }
-                } else if p.extension().is_some_and(|x| x == "py") {
-                    files.push(p);
-                }
-            }
-        }
-        files.sort_by(|a, b| {
-            rewind_core::hash::to_posix_relative(&root, a)
-                .cmp(&rewind_core::hash::to_posix_relative(&root, b))
-        });
-        let mut manifest = Vec::new();
-        for f in files {
-            manifest.extend_from_slice(rewind_core::hash::to_posix_relative(&root, &f).as_bytes());
-            manifest.push(0);
-            match rewind_core::hash::hash_file_sha256_and_exec_bits(&f) {
-                Ok((digest, exec_bits)) => {
-                    manifest.extend_from_slice(&digest);
-                    manifest.extend_from_slice(&exec_bits.to_le_bytes());
-                }
-                Err(_) => {
-                    manifest.extend_from_slice(b"unreadable");
-                }
-            }
-            manifest.push(0);
+        let mut root_uncacheable = false;
+        feed_walked_python_tree(&mut manifest, &walked, &mut root_uncacheable);
+        if root_uncacheable {
+            push_manifest_field(&mut manifest, b"uncacheable");
+            uncacheable = true;
         }
         let d = rewind_core::hash::sha256_hex(&manifest);
-        memo.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(root.clone(), d.clone());
         let _ = write!(out, "{root_key}={d};");
     }
-    out
+    PythonpathSourcesDigest {
+        digest: out,
+        uncacheable,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
+    rewindpy_sources_digest_with_cap(
+        worker,
+        rewind_core::hash::MAX_PYTHON_PROJECT_DATA_FILES,
+        rewind_core::hash::MAX_PYTHON_PROJECT_DATA_BYTES,
+    )
+    .digest
 }
 
 #[cfg(test)]
@@ -3525,6 +3557,70 @@ pub(crate) mod tests {
         assert_ne!(
             fp2, fp3,
             "mutating uncovered top-level rewindpy in ambient PYTHONPATH must invalidate launch_fingerprint"
+        );
+    }
+
+    #[test]
+    fn ae_rust_04_rewindpy_package_resources_invalidate_launch_fingerprint_and_respect_cap() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("ae_rust_04_rewindpy_resources");
+        let app = ws.path.join("app");
+        let worker_pp = ws.path.join("worker_pp");
+        let rw_dir = worker_pp.join("rewindpy");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(rw_dir.join("data")).unwrap();
+        fs::create_dir_all(rw_dir.join("__pycache__")).unwrap();
+        fs::write(rw_dir.join("__init__.py"), "W = 1\n").unwrap();
+        let cfg_path = rw_dir.join("config.json");
+        fs::write(&cfg_path, r#"{"mode": "a"}"#).unwrap();
+        let nested_data = rw_dir.join("data/rules.yaml");
+        fs::write(&nested_data, "timeout: 1\n").unwrap();
+        let stale_pyc = rw_dir.join("__pycache__/stale.cpython-312.pyc");
+        fs::write(&stale_pyc, b"PYC-1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), worker_pp]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp0 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp0));
+
+        // Disposable bytecode in `rewindpy/__pycache__` stays ignored.
+        fs::write(&stale_pyc, b"PYC-2").unwrap();
+        assert_eq!(fp0, worker.launch_fingerprint(&req));
+
+        // In-place edit to `rewindpy/config.json` invalidates `launch_fingerprint` (not masked by memoization).
+        fs::write(&cfg_path, r#"{"mode": "b"}"#).unwrap();
+        let fp1 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp0, fp1,
+            "editing rewindpy/config.json in place must invalidate launch_fingerprint"
+        );
+
+        // In-place edit to nested resource `rewindpy/data/rules.yaml` also invalidates `launch_fingerprint`.
+        fs::write(&nested_data, "timeout: 2\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp1, fp2,
+            "editing nested rewindpy/data/rules.yaml must invalidate launch_fingerprint"
+        );
+
+        // Empty resource subdirectory inside `rewindpy/` invalidates `launch_fingerprint`.
+        fs::create_dir_all(rw_dir.join("empty_assets")).unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(
+            fp2, fp3,
+            "adding empty subdir inside rewindpy must invalidate launch_fingerprint"
+        );
+
+        // Bounded tree walker flags `uncacheable` when package data files exceed the cap.
+        let capped = rewindpy_sources_digest_with_cap(&worker, 1, 1024 * 1024);
+        assert!(
+            capped.uncacheable,
+            "exceeding bounded resource file cap inside rewindpy must mark uncacheable"
         );
     }
 }

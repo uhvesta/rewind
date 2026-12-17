@@ -14,6 +14,7 @@ PY_SRC=""
 PY_PKG_DEST=""
 PY_TOML_DEST=""
 PY_MARKER=""
+PY_OWNER_ID="rewind-installer-owner=python-runtime-v1"
 PY_STAGE=""
 PY_BACKUP=""
 PY_TOML_TMP=""
@@ -431,6 +432,45 @@ verify_bin_destinations() {
   done
 }
 
+has_py_ownership_marker() {
+  [[ -f "$PY_MARKER" && ! -L "$PY_MARKER" ]] && grep -qx "$PY_OWNER_ID" "$PY_MARKER" 2>/dev/null
+}
+
+verify_python_destination_and_ownership() {
+  PY_ROOT="$REWIND_HOME/python"
+  PY_SRC="$PY_ROOT/src"
+  PY_PKG_DEST="$PY_SRC/rewindpy"
+  PY_TOML_DEST="$PY_ROOT/pyproject.toml"
+  PY_MARKER="$PY_ROOT/.rewind-installed"
+  PY_OWNER_ID="rewind-installer-owner=python-runtime-v1"
+
+  if [[ -e "$PY_TOML_DEST" && -d "$PY_TOML_DEST" ]]; then
+    echo "Error: expected file at $PY_TOML_DEST, found directory" >&2
+    exit 1
+  fi
+  if [[ -e "$PY_MARKER" && -d "$PY_MARKER" ]]; then
+    echo "Error: expected file at $PY_MARKER, found directory" >&2
+    exit 1
+  fi
+  if [[ -e "$PY_PKG_DEST" && ! -d "$PY_PKG_DEST" ]]; then
+    echo "Error: expected directory at $PY_PKG_DEST, found non-directory" >&2
+    exit 1
+  fi
+
+  if [[ -e "$PY_MARKER" || -L "$PY_MARKER" ]]; then
+    if ! has_py_ownership_marker; then
+      echo "Error: invalid ownership marker at $PY_MARKER; refusing to modify $PY_ROOT" >&2
+      exit 1
+    fi
+  fi
+  if [[ -e "$PY_PKG_DEST" || -L "$PY_PKG_DEST" || -e "$PY_TOML_DEST" || -L "$PY_TOML_DEST" ]]; then
+    if ! has_py_ownership_marker; then
+      echo "Error: refusing to overwrite existing Python files in $PY_ROOT without ownership marker ($PY_MARKER)" >&2
+      exit 1
+    fi
+  fi
+}
+
 CALLER_PWD="$(pwd -P)"
 
 resolve_tmp_base() {
@@ -500,6 +540,7 @@ BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 check_install_paths_safe
 verify_rewind_home_layout
 verify_bin_destinations
+verify_python_destination_and_ownership
 
 # 1. JVM jars first: the Rust build scripts (crates/rewind-cli/build.rs,
 #    crates/rewindjvm-cli/build.rs) embed whatever jars are exported via
@@ -818,42 +859,7 @@ fi
 #    there are never erased.
 check_install_paths_safe
 verify_rewind_home_layout
-PY_ROOT="$REWIND_HOME/python"
-PY_SRC="$PY_ROOT/src"
-PY_PKG_DEST="$PY_SRC/rewindpy"
-PY_TOML_DEST="$PY_ROOT/pyproject.toml"
-PY_MARKER="$PY_ROOT/.rewind-installed"
-PY_OWNER_ID="rewind-installer-owner=python-runtime-v1"
-
-if [[ -e "$PY_TOML_DEST" && -d "$PY_TOML_DEST" ]]; then
-  echo "Error: expected file at $PY_TOML_DEST, found directory" >&2
-  exit 1
-fi
-if [[ -e "$PY_MARKER" && -d "$PY_MARKER" ]]; then
-  echo "Error: expected file at $PY_MARKER, found directory" >&2
-  exit 1
-fi
-if [[ -e "$PY_PKG_DEST" && ! -d "$PY_PKG_DEST" ]]; then
-  echo "Error: expected directory at $PY_PKG_DEST, found non-directory" >&2
-  exit 1
-fi
-
-has_py_ownership_marker() {
-  [[ -f "$PY_MARKER" && ! -L "$PY_MARKER" ]] && grep -qx "$PY_OWNER_ID" "$PY_MARKER" 2>/dev/null
-}
-
-if [[ -e "$PY_MARKER" || -L "$PY_MARKER" ]]; then
-  if ! has_py_ownership_marker; then
-    echo "Error: invalid ownership marker at $PY_MARKER; refusing to modify $PY_ROOT" >&2
-    exit 1
-  fi
-fi
-if [[ -e "$PY_PKG_DEST" || -L "$PY_PKG_DEST" || -e "$PY_TOML_DEST" || -L "$PY_TOML_DEST" ]]; then
-  if ! has_py_ownership_marker; then
-    echo "Error: refusing to overwrite existing Python files in $PY_ROOT without ownership marker ($PY_MARKER)" >&2
-    exit 1
-  fi
-fi
+verify_python_destination_and_ownership
 
 mkdir -p "$PY_SRC"
 verify_rewind_home_layout

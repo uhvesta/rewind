@@ -142,6 +142,15 @@ enum StagedInputKind {
     ExtraAllowed,
 }
 
+/// Entry kind preserved in an allowlist for post-execution trace verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum AllowlistEntryKind {
+    /// Exact regular-file entry (no descendant prefix matching).
+    RegularFile,
+    /// Explicitly declared directory entry (descendant prefix matching allowed).
+    Directory,
+}
+
 fn is_windows_absolute_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let is_drive = bytes.len() >= 2
@@ -469,6 +478,21 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
                         .dirs
                         .extend(parse_input_files_value_strict(path, task_path, key, val)?);
                 }
+            }
+            if !parsed.dirs.is_empty() {
+                let dir_keys: BTreeSet<String> = parsed
+                    .dirs
+                    .iter()
+                    .map(|d| {
+                        normalize_slash_path(d)
+                            .trim_end_matches('/')
+                            .to_string()
+                    })
+                    .collect();
+                parsed.files.retain(|f| {
+                    let norm = normalize_slash_path(f);
+                    !dir_keys.contains(norm.trim_end_matches('/'))
+                });
             }
             seen_key.then_some(parsed)
         };
@@ -827,14 +851,26 @@ fn load_declared_inputs_for_task(
         if !norm_producer.is_empty() {
             upstream_task_set.insert(norm_producer);
         }
-        for (out_raw, out_is_dir) in other_outputs
-            .files
+        let producer_dir_norms: BTreeSet<String> = other_outputs
+            .dirs
             .iter()
-            .map(|p| (p, false))
-            .chain(other_outputs.dirs.iter().map(|p| (p, true)))
+            .map(|d| {
+                normalize_manifest_path_for_overlap(project_dir, &canonical_project, d)
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .collect();
+        for (out_raw, out_is_dir) in other_outputs
+            .dirs
+            .iter()
+            .map(|p| (p, true))
+            .chain(other_outputs.files.iter().map(|p| (p, false)))
         {
             let out_norm =
                 normalize_manifest_path_for_overlap(project_dir, &canonical_project, out_raw);
+            if !out_is_dir && producer_dir_norms.contains(out_norm.trim_end_matches('/')) {
+                continue;
+            }
             for (in_raw, in_norm, in_kind) in &target_inputs_norm {
                 match classify_path_overlap(&out_norm, in_norm) {
                     Some(PathOverlapKind::Exact) | Some(PathOverlapKind::ChildInsideParent) => {
@@ -858,6 +894,18 @@ fn load_declared_inputs_for_task(
             }
         }
     }
+    let upstream_dir_norms: BTreeSet<String> = upstream_output_dir_set
+        .iter()
+        .map(|d| {
+            normalize_manifest_path_for_overlap(project_dir, &canonical_project, d)
+                .trim_end_matches('/')
+                .to_string()
+        })
+        .collect();
+    upstream_output_file_set.retain(|f| {
+        let f_norm = normalize_manifest_path_for_overlap(project_dir, &canonical_project, f);
+        !upstream_dir_norms.contains(f_norm.trim_end_matches('/'))
+    });
     let upstream_tasks: Vec<String> = upstream_task_set.into_iter().collect();
 
     Ok(TaskManifestContext {
@@ -1218,11 +1266,22 @@ fn is_scaffolding_filename(name: &str) -> bool {
         || name.ends_with(".gradle.kts")
 }
 
+fn insert_allowlist_entry(
+    allowlisted_real_paths: &mut BTreeSet<PathBuf>,
+    allowlisted_entries: &mut BTreeMap<PathBuf, AllowlistEntryKind>,
+    path: PathBuf,
+    entry_kind: AllowlistEntryKind,
+) {
+    allowlisted_real_paths.insert(path.clone());
+    allowlisted_entries.entry(path).or_insert(entry_kind);
+}
+
 fn populate_scaffolding_copies(
     project_dir: &Path,
     sandbox_dir: &Path,
     recorded: &mut BTreeSet<String>,
     allowlisted_real_paths: &mut BTreeSet<PathBuf>,
+    allowlisted_entries: &mut BTreeMap<PathBuf, AllowlistEntryKind>,
 ) -> Result<()> {
     let canonical_sandbox =
         fs::canonicalize(sandbox_dir).unwrap_or_else(|_| sandbox_dir.to_path_buf());
@@ -1282,7 +1341,12 @@ fn populate_scaffolding_copies(
                 .unwrap_or_else(|_| entry.path().to_path_buf());
             stage_private_copy(&canonical_src, sandbox_dir, &canonical_sandbox, rel, false)?;
             recorded.insert(rel_norm);
-            allowlisted_real_paths.insert(canonical_src);
+            insert_allowlist_entry(
+                allowlisted_real_paths,
+                allowlisted_entries,
+                canonical_src,
+                AllowlistEntryKind::RegularFile,
+            );
         }
     }
     Ok(())
@@ -1364,6 +1428,7 @@ fn stage_allowed_input_path(
     kind: StagedInputKind,
     recorded: &mut BTreeSet<String>,
     allowlisted_real_paths: &mut BTreeSet<PathBuf>,
+    allowlisted_entries: &mut BTreeMap<PathBuf, AllowlistEntryKind>,
     staged_dirs: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     if let Some(rel) = to_project_relative(project_dir, canonical_project, raw)? {
@@ -1383,6 +1448,11 @@ fn stage_allowed_input_path(
             }
             let allow_dir = matches!(kind, StagedInputKind::Directory | StagedInputKind::ExtraAllowed)
                 && target_is_dir;
+            let entry_kind = if allow_dir {
+                AllowlistEntryKind::Directory
+            } else {
+                AllowlistEntryKind::RegularFile
+            };
             let mut targets_to_stage = vec![rel.clone()];
             if real_src != src {
                 if let Ok(target_rel) = real_src.strip_prefix(canonical_project) {
@@ -1420,10 +1490,20 @@ fn stage_allowed_input_path(
             }
             let raw_path = Path::new(raw);
             if raw_path.is_absolute() && raw_path.exists() {
-                allowlisted_real_paths.insert(raw_path.to_path_buf());
+                insert_allowlist_entry(
+                    allowlisted_real_paths,
+                    allowlisted_entries,
+                    raw_path.to_path_buf(),
+                    entry_kind,
+                );
             }
-            allowlisted_real_paths.insert(src);
-            allowlisted_real_paths.insert(real_src);
+            insert_allowlist_entry(allowlisted_real_paths, allowlisted_entries, src, entry_kind);
+            insert_allowlist_entry(
+                allowlisted_real_paths,
+                allowlisted_entries,
+                real_src,
+                entry_kind,
+            );
         }
     } else if cfg!(windows) || !is_windows_absolute_path(raw) {
         let p = PathBuf::from(raw);
@@ -1439,8 +1519,20 @@ fn stage_allowed_input_path(
                     real_src.display()
                 );
             }
-            allowlisted_real_paths.insert(p);
-            allowlisted_real_paths.insert(real_src);
+            let entry_kind = if matches!(kind, StagedInputKind::Directory | StagedInputKind::ExtraAllowed)
+                && target_is_dir
+            {
+                AllowlistEntryKind::Directory
+            } else {
+                AllowlistEntryKind::RegularFile
+            };
+            insert_allowlist_entry(allowlisted_real_paths, allowlisted_entries, p, entry_kind);
+            insert_allowlist_entry(
+                allowlisted_real_paths,
+                allowlisted_entries,
+                real_src,
+                entry_kind,
+            );
         }
     }
     Ok(())
@@ -1459,6 +1551,7 @@ fn populate_declared_input_copies(
     extra_allowed: &[PathBuf],
     recorded: &mut BTreeSet<String>,
     allowlisted_real_paths: &mut BTreeSet<PathBuf>,
+    allowlisted_entries: &mut BTreeMap<PathBuf, AllowlistEntryKind>,
 ) -> Result<()> {
     let mut staged_dirs = Vec::new();
     for raw in declared_input_files {
@@ -1471,6 +1564,7 @@ fn populate_declared_input_copies(
             StagedInputKind::RegularFile,
             recorded,
             allowlisted_real_paths,
+            allowlisted_entries,
             &mut staged_dirs,
         )?;
     }
@@ -1485,6 +1579,7 @@ fn populate_declared_input_copies(
             StagedInputKind::Directory,
             recorded,
             allowlisted_real_paths,
+            allowlisted_entries,
             &mut staged_dirs,
         )?;
     }
@@ -1499,6 +1594,7 @@ fn populate_declared_input_copies(
             StagedInputKind::RegularFile,
             recorded,
             allowlisted_real_paths,
+            allowlisted_entries,
             &mut staged_dirs,
         )?;
     }
@@ -1513,6 +1609,7 @@ fn populate_declared_input_copies(
             StagedInputKind::Directory,
             recorded,
             allowlisted_real_paths,
+            allowlisted_entries,
             &mut staged_dirs,
         )?;
     }
@@ -1528,6 +1625,7 @@ fn populate_declared_input_copies(
             StagedInputKind::ExtraAllowed,
             recorded,
             allowlisted_real_paths,
+            allowlisted_entries,
             &mut staged_dirs,
         )?;
     }
@@ -3150,6 +3248,7 @@ struct StagedVerifySandbox {
     symlinked_scaffolding: BTreeSet<String>,
     symlinked_inputs: BTreeSet<String>,
     allowlisted_real_paths: BTreeSet<PathBuf>,
+    allowlisted_entries: BTreeMap<PathBuf, AllowlistEntryKind>,
 }
 
 fn stage_verify_inputs_sandbox(
@@ -3165,12 +3264,14 @@ fn stage_verify_inputs_sandbox(
     let mut symlinked_scaffolding = BTreeSet::new();
     let mut symlinked_inputs = BTreeSet::new();
     let mut allowlisted_real_paths = BTreeSet::new();
+    let mut allowlisted_entries = BTreeMap::new();
 
     populate_scaffolding_copies(
         canonical_project,
         &sandbox_dir,
         &mut symlinked_scaffolding,
         &mut allowlisted_real_paths,
+        &mut allowlisted_entries,
     )?;
     populate_declared_input_copies(
         &cfg.project_dir,
@@ -3184,6 +3285,7 @@ fn stage_verify_inputs_sandbox(
         &cfg.extra_allowed_paths,
         &mut symlinked_inputs,
         &mut allowlisted_real_paths,
+        &mut allowlisted_entries,
     )?;
     populate_empty_input_dirs(
         &cfg.project_dir,
@@ -3201,6 +3303,7 @@ fn stage_verify_inputs_sandbox(
         symlinked_scaffolding,
         symlinked_inputs,
         allowlisted_real_paths,
+        allowlisted_entries,
     })
 }
 
@@ -4425,27 +4528,28 @@ fn recorded_resolved_aliases(path: &Path) -> Vec<PathBuf> {
     aliases
 }
 
-/// Analyze traced read events against `canonical_project` and `allowlisted_real_paths`,
+/// Analyze traced read events against `canonical_project` and typed `allowlisted_entries`,
 /// using recorded access-time resolved targets when present (falling back to path
 /// normalization for legacy events) and flagging truncated or unresolved read events.
 pub fn analyze_traced_reads(
     events: &[TraceEvent],
     canonical_project: &Path,
-    allowlisted_real_paths: &BTreeSet<PathBuf>,
+    allowlisted_entries: &BTreeMap<PathBuf, AllowlistEntryKind>,
 ) -> TracedReadAnalysis {
     let norm_project = resolve_existing_or_lexical_path(canonical_project);
     let project_aliases = macos_seatbelt_path_aliases(&norm_project);
 
-    let mut allow_aliases: Vec<(PathBuf, bool)> = Vec::new();
-    for allowed in allowlisted_real_paths {
+    let mut allow_aliases: Vec<(PathBuf, AllowlistEntryKind)> = Vec::new();
+    for (allowed, entry_kind) in allowlisted_entries {
         let norm_allowed = if allowed.is_relative() {
-            resolve_existing_or_lexical_path(&norm_project.join(allowed))
+            norm_project.join(allowed)
+        } else if let Ok(rel) = allowed.strip_prefix(canonical_project) {
+            norm_project.join(rel)
         } else {
-            resolve_existing_or_lexical_path(allowed)
+            allowed.to_path_buf()
         };
-        let is_file = norm_allowed.is_file();
-        for alias in macos_seatbelt_path_aliases(&norm_allowed) {
-            allow_aliases.push((alias, is_file));
+        for alias in recorded_resolved_aliases(&norm_allowed) {
+            allow_aliases.push((alias, *entry_kind));
         }
     }
 
@@ -4514,10 +4618,9 @@ pub fn analyze_traced_reads(
         let is_allowlisted = !has_parent_dir
             && candidate_aliases.iter().any(|cand| {
                 !cand.components().any(|c| matches!(c, Component::ParentDir))
-                    && allow_aliases.iter().any(|(allowed, is_file)| {
-                        if *is_file {
-                            cand == allowed
-                        } else {
+                    && allow_aliases.iter().any(|(allowed, entry_kind)| match entry_kind {
+                        AllowlistEntryKind::RegularFile => cand == allowed,
+                        AllowlistEntryKind::Directory => {
                             cand == allowed || cand.starts_with(allowed)
                         }
                     })
@@ -4570,16 +4673,16 @@ pub fn analyze_traced_reads(
     }
 }
 
-/// Find sorted, deduplicated project-relative read accesses outside `allowlisted_real_paths`.
+/// Find sorted, deduplicated project-relative read accesses outside typed `allowlisted_entries`.
 /// Errors if any read access event was truncated (`ev.truncated == true`) or carried an
 /// unresolved relative path marker (`<unresolved-dirfd:...>`, `<unresolved-cwd>/...`) as
 /// verification evidence is incomplete.
 pub fn find_undeclared_traced_reads(
     events: &[TraceEvent],
     canonical_project: &Path,
-    allowlisted_real_paths: &BTreeSet<PathBuf>,
+    allowlisted_entries: &BTreeMap<PathBuf, AllowlistEntryKind>,
 ) -> Result<Vec<String>> {
-    let analysis = analyze_traced_reads(events, canonical_project, allowlisted_real_paths);
+    let analysis = analyze_traced_reads(events, canonical_project, allowlisted_entries);
     if analysis.incomplete {
         let mut reasons = Vec::new();
         if !analysis.truncated_reads.is_empty() {
@@ -5945,7 +6048,8 @@ mod tests {
             fs::write(path, "").unwrap();
         }
         let mut paths = BTreeSet::new();
-        populate_scaffolding_copies(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
+        let mut entries = BTreeMap::new();
+        populate_scaffolding_copies(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new(), &mut entries)
             .unwrap();
         assert!(paths.contains("build-logic/build.gradle.kts"));
         assert!(paths.contains("build-logic/src/main/kotlin/Conventions.kt"));
@@ -5974,7 +6078,8 @@ mod tests {
             fs::write(path, "").unwrap();
         }
         let mut paths = BTreeSet::new();
-        populate_scaffolding_copies(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
+        let mut entries = BTreeMap::new();
+        populate_scaffolding_copies(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new(), &mut entries)
             .unwrap();
         assert_eq!(paths.len(), 3);
         assert!(!paths.contains("buildSrc/build/stale"));
@@ -6132,7 +6237,10 @@ mod tests {
         assert!(!events[5].truncated);
 
         let project = Path::new("/proj");
-        let allowlisted = BTreeSet::from([PathBuf::from("/proj/src/main/resources/declared.txt")]);
+        let allowlisted = BTreeMap::from([(
+            PathBuf::from("/proj/src/main/resources/declared.txt"),
+            AllowlistEntryKind::RegularFile,
+        )]);
         let undeclared = find_undeclared_traced_reads(&events, project, &allowlisted).unwrap();
         let expected_rel_long = long_path.strip_prefix("/proj/").unwrap().to_string();
         assert_eq!(
@@ -6187,7 +6295,7 @@ mod tests {
         assert!(events[1].opcode.is_write_access());
 
         let project = Path::new("/proj");
-        let analysis = analyze_traced_reads(&events, project, &BTreeSet::new());
+        let analysis = analyze_traced_reads(&events, project, &BTreeMap::new());
         assert!(analysis.incomplete);
         assert_eq!(analysis.undeclared_reads, vec!["src/rw.dat".to_string()]);
         assert_eq!(
@@ -6195,7 +6303,7 @@ mod tests {
             vec!["<unresolved-dirfd:9>/secret.txt".to_string()]
         );
         let unresolved_err =
-            find_undeclared_traced_reads(&events, project, &BTreeSet::new()).unwrap_err();
+            find_undeclared_traced_reads(&events, project, &BTreeMap::new()).unwrap_err();
         assert!(
             unresolved_err.to_string().contains("incomplete")
                 && unresolved_err.to_string().contains("unresolved read event"),
@@ -7049,7 +7157,7 @@ mod tests {
         let (hdr_c, events_c) = TraceRingReader::decode_bytes(&cwd_tag).unwrap();
         assert!(!hdr_c.is_incomplete());
         assert_eq!(events_c[0].path, "<unresolved-cwd>/secret.txt");
-        let analysis_c = analyze_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new());
+        let analysis_c = analyze_traced_reads(&events_c, Path::new("/proj"), &BTreeMap::new());
         assert!(analysis_c.incomplete);
         assert_eq!(
             analysis_c.unresolved_reads,
@@ -7060,7 +7168,7 @@ mod tests {
             vec!["src/real_read.txt".to_string()]
         );
         let err_c =
-            find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new())
+            find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeMap::new())
                 .unwrap_err();
         assert!(
             err_c.to_string().contains("incomplete")
@@ -7081,7 +7189,7 @@ mod tests {
         let ok_write = find_undeclared_traced_reads(
             &unresolved_write_only,
             Path::new("/proj"),
-            &BTreeSet::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
         assert!(ok_write.is_empty());
@@ -7279,7 +7387,10 @@ mod tests {
 
         // 2. K-GBN-05: Lexical and canonical '..' path traversal cannot bypass project/build/allowlist checks.
         let fake_proj = Path::new("/proj");
-        let fake_allow = BTreeSet::from([PathBuf::from("/proj/declared")]);
+        let fake_allow = BTreeMap::from([(
+            PathBuf::from("/proj/declared"),
+            AllowlistEntryKind::Directory,
+        )]);
         let traversal_events = vec![
             TraceEvent {
                 opcode: TraceOpcode::Open,
@@ -7348,7 +7459,10 @@ mod tests {
         fs::create_dir_all(real_proj.join("build")).unwrap();
         fs::write(real_proj.join("declared_dir/ok.txt"), "ok").unwrap();
         fs::write(real_proj.join("secret.txt"), "secret").unwrap();
-        let real_allow = BTreeSet::from([real_proj.join("declared_dir")]);
+        let real_allow = BTreeMap::from([(
+            real_proj.join("declared_dir"),
+            AllowlistEntryKind::Directory,
+        )]);
         let real_events = vec![
             TraceEvent {
                 opcode: TraceOpcode::Open,
@@ -7585,7 +7699,10 @@ mod tests {
         assert!(read_err.to_string().contains("incomplete"), "{read_err}");
 
         // Even if an allowlist literally has U+FFFD, invalid UTF-8 trace events cannot match it.
-        let fffd_allow = BTreeSet::from([PathBuf::from("/proj/file_\u{FFFD}.txt")]);
+        let fffd_allow = BTreeMap::from([(
+            PathBuf::from("/proj/file_\u{FFFD}.txt"),
+            AllowlistEntryKind::RegularFile,
+        )]);
         let analysis = analyze_traced_reads(&bad_events, Path::new("/proj"), &fffd_allow);
         assert!(analysis.incomplete);
         assert_eq!(analysis.unresolved_reads.len(), 3);
@@ -7626,12 +7743,15 @@ mod tests {
                         truncated: false,
                     },
                 ];
-                let res = analyze_traced_reads(&evs, &proj_root, &BTreeSet::new());
+                let res = analyze_traced_reads(&evs, &proj_root, &BTreeMap::new());
                 assert!(res.incomplete);
                 assert_eq!(res.unresolved_reads.len(), 2);
                 assert_ne!(res.unresolved_reads[0], res.unresolved_reads[1]);
 
-                let exact_allow = BTreeSet::from([raw_target_a, raw_target_b]);
+                let exact_allow = BTreeMap::from([
+                    (raw_target_a, AllowlistEntryKind::RegularFile),
+                    (raw_target_b, AllowlistEntryKind::RegularFile),
+                ]);
                 let ok = find_undeclared_traced_reads(&evs, &proj_root, &exact_allow).unwrap();
                 assert!(ok.is_empty());
             }
@@ -8331,7 +8451,7 @@ mod tests {
         fs::remove_file(&sym_declared).unwrap();
         symlink(&secret_file, &sym_declared).unwrap();
 
-        let allow = BTreeSet::from([proj.join("declared")]);
+        let allow = BTreeMap::from([(proj.join("declared"), AllowlistEntryKind::Directory)]);
         let undeclared = find_undeclared_traced_reads(&events, &proj, &allow).unwrap();
         assert_eq!(
             undeclared,
@@ -8570,6 +8690,7 @@ mod tests {
         fs::create_dir_all(&sandbox).unwrap();
         let mut recorded = BTreeSet::new();
         let mut allowlisted = BTreeSet::new();
+        let mut allowlisted_entries = BTreeMap::new();
         populate_declared_input_copies(
             &proj,
             &proj,
@@ -8582,6 +8703,7 @@ mod tests {
             &[],
             &mut recorded,
             &mut allowlisted,
+            &mut allowlisted_entries,
         )
         .unwrap();
 
@@ -8633,7 +8755,8 @@ mod tests {
                 truncated: false,
             },
         ];
-        let undeclared = find_undeclared_traced_reads(&events, &proj, &allowlisted).unwrap();
+        let undeclared =
+            find_undeclared_traced_reads(&events, &proj, &allowlisted_entries).unwrap();
         assert_eq!(
             undeclared,
             vec![
@@ -8696,7 +8819,10 @@ mod tests {
         fs::remove_file(&ordinary).unwrap();
         symlink(&declared_ok, &ordinary).unwrap();
 
-        let allow = BTreeSet::from([fs::canonicalize(&declared_ok).unwrap()]);
+        let allow = BTreeMap::from([(
+            fs::canonicalize(&declared_ok).unwrap(),
+            AllowlistEntryKind::RegularFile,
+        )]);
         let undeclared = find_undeclared_traced_reads(&events, &proj, &allow).unwrap();
         assert_eq!(undeclared, vec!["ordinary.txt".to_string()]);
     }
@@ -9035,7 +9161,7 @@ mod tests {
             },
         ];
         let undeclared =
-            find_undeclared_traced_reads(&events, &proj, &staged.allowlisted_real_paths).unwrap();
+            find_undeclared_traced_reads(&events, &proj, &staged.allowlisted_entries).unwrap();
         assert_eq!(undeclared, vec!["shared/secret.txt".to_string()]);
     }
 
@@ -11155,7 +11281,7 @@ mod tests {
             },
         ];
         let undeclared =
-            find_undeclared_traced_reads(&trace_events, &proj, &staged.allowlisted_real_paths)
+            find_undeclared_traced_reads(&trace_events, &proj, &staged.allowlisted_entries)
                 .unwrap();
         assert_eq!(
             undeclared,
@@ -11322,7 +11448,10 @@ mod tests {
         fs::remove_file(&link_dir).unwrap();
         symlink(proj.join("declared"), &link_dir).unwrap();
 
-        let allow = BTreeSet::from([fs::canonicalize(proj.join("declared")).unwrap()]);
+        let allow = BTreeMap::from([(
+            fs::canonicalize(proj.join("declared")).unwrap(),
+            AllowlistEntryKind::Directory,
+        )]);
         let undeclared =
             find_undeclared_traced_reads(&missing_leaf_events, &proj, &allow).unwrap();
         assert_eq!(undeclared, vec!["secret/missing.txt".to_string()]);
@@ -11400,5 +11529,260 @@ mod tests {
             vec![dangling_in_declared.to_string_lossy().into_owned()]
         );
         assert!(find_undeclared_traced_reads(&fallback_dangling, &proj, &allow).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ae_gbn_03_preserves_allowlist_entry_kind_against_post_execution_mutations() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(proj.join("src/declared_dir")).unwrap();
+        fs::create_dir_all(proj.join("shared")).unwrap();
+        fs::create_dir_all(proj.join("build/reports/rewind")).unwrap();
+        fs::write(proj.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'ae03'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "// ae03\n").unwrap();
+
+        let decl_file = proj.join("src/declared_file");
+        let replaced_with_dir = proj.join("src/mutated_entry");
+        let deleted_file = proj.join("src/deleted_file");
+        let link_file = proj.join("src/link_file");
+        let link_target = proj.join("shared/allowed_target.txt");
+        let dir_child = proj.join("src/declared_dir/item.txt");
+        let secret_file = proj.join("shared/secret.txt");
+
+        fs::write(&decl_file, "file-ok\n").unwrap();
+        fs::write(&replaced_with_dir, "was-a-file\n").unwrap();
+        fs::write(&deleted_file, "deleted-later\n").unwrap();
+        fs::write(&link_target, "target-ok\n").unwrap();
+        symlink(&link_target, &link_file).unwrap();
+        fs::write(&dir_child, "dir-item\n").unwrap();
+        fs::write(&secret_file, "secret\n").unwrap();
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [{
+                "taskPath": ":ae03Task",
+                "inputFiles": [
+                    "src/declared_file",
+                    "src/mutated_entry",
+                    "src/deleted_file",
+                    "src/link_file"
+                ],
+                "inputDirs": ["src/declared_dir"]
+            }]
+        });
+        fs::write(
+            proj.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: proj.clone(),
+            task: ":ae03Task".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+        let ctx = load_declared_inputs_for_task(&proj, ":ae03Task", None).unwrap();
+        let staged = stage_verify_inputs_sandbox(&cfg, &proj, &ctx).unwrap();
+
+        assert_eq!(
+            staged.allowlisted_entries.get(&decl_file),
+            Some(&AllowlistEntryKind::RegularFile)
+        );
+        assert_eq!(
+            staged.allowlisted_entries.get(&replaced_with_dir),
+            Some(&AllowlistEntryKind::RegularFile)
+        );
+        assert_eq!(
+            staged.allowlisted_entries.get(&deleted_file),
+            Some(&AllowlistEntryKind::RegularFile)
+        );
+        assert_eq!(
+            staged.allowlisted_entries.get(&link_file),
+            Some(&AllowlistEntryKind::RegularFile)
+        );
+        assert_eq!(
+            staged.allowlisted_entries.get(&link_target),
+            Some(&AllowlistEntryKind::RegularFile)
+        );
+        assert_eq!(
+            staged.allowlisted_entries.get(&proj.join("src/declared_dir")),
+            Some(&AllowlistEntryKind::Directory)
+        );
+
+        // Mutate the workspace AFTER staging (simulating in-task mutations before trace analysis):
+        // 1. Replace `src/mutated_entry` (was RegularFile) with a directory containing `secret.txt`.
+        fs::remove_file(&replaced_with_dir).unwrap();
+        fs::create_dir_all(&replaced_with_dir).unwrap();
+        let injected_descendant = replaced_with_dir.join("secret.txt");
+        fs::write(&injected_descendant, "injected\n").unwrap();
+
+        // 2. Delete `src/deleted_file` (was RegularFile) and probe a nonexistent descendant under it.
+        fs::remove_file(&deleted_file).unwrap();
+        let deleted_descendant = deleted_file.join("ghost.txt");
+
+        // 3. Repoint `src/link_file` -> `shared/secret.txt`.
+        fs::remove_file(&link_file).unwrap();
+        symlink(&secret_file, &link_file).unwrap();
+
+        // 4. Remove `src/declared_dir` post-execution; pre-execution Directory kind still allows its child.
+        fs::remove_dir_all(proj.join("src/declared_dir")).unwrap();
+
+        let events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 1,
+                path: decl_file.to_string_lossy().into_owned(),
+                resolved_path: Some(decl_file.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 2,
+                path: injected_descendant.to_string_lossy().into_owned(),
+                resolved_path: Some(injected_descendant.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Stat,
+                pid: 1,
+                event_id: 3,
+                path: deleted_descendant.to_string_lossy().into_owned(),
+                resolved_path: Some(deleted_descendant.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 4,
+                path: link_file.to_string_lossy().into_owned(),
+                resolved_path: Some(secret_file.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 5,
+                path: dir_child.to_string_lossy().into_owned(),
+                resolved_path: Some(dir_child.to_string_lossy().into_owned()),
+                truncated: false,
+            },
+        ];
+
+        let undeclared =
+            find_undeclared_traced_reads(&events, &proj, &staged.allowlisted_entries).unwrap();
+        assert_eq!(
+            undeclared,
+            vec![
+                "shared/secret.txt".to_string(),
+                "src/deleted_file/ghost.txt".to_string(),
+                "src/mutated_entry/secret.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ae_gbn_04_reconciles_overlapping_output_files_and_output_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(proj.join("build/gen")).unwrap();
+        fs::create_dir_all(proj.join("build/empty_gen")).unwrap();
+        fs::create_dir_all(proj.join("build/reports/rewind")).unwrap();
+        fs::write(proj.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(proj.join("settings.gradle"), "rootProject.name = 'ae04'\n").unwrap();
+        fs::write(proj.join("build.gradle"), "// ae04\n").unwrap();
+        fs::write(proj.join("build/gen/used.txt"), "generated\n").unwrap();
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":producer",
+                    "inputFiles": [],
+                    "outputFiles": ["build/gen", "build/gen/used.txt"],
+                    "outputDirs": ["./build/gen/"]
+                },
+                {
+                    "taskPath": ":emptyDirProducer",
+                    "inputFiles": [],
+                    "outputFiles": ["build/empty_gen"],
+                    "outputDirs": ["./build/empty_gen/"]
+                },
+                {
+                    "taskPath": ":consumer",
+                    "inputFiles": ["build/gen/used.txt"],
+                    "inputDirs": ["build/gen"],
+                    "dependsOn": [":producer"]
+                },
+                {
+                    "taskPath": ":dirOnlyConsumer",
+                    "inputFiles": [],
+                    "inputDirs": ["build/empty_gen"],
+                    "dependsOn": [":emptyDirProducer"]
+                }
+            ]
+        });
+        let manifest_path = proj.join("build/reports/rewind/cache-fingerprints.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let parsed = parse_fingerprints_or_manifest(&manifest_path).unwrap();
+        let parsed_producer_outs = parsed[":producer"].outputs.as_ref().unwrap();
+        assert_eq!(
+            parsed_producer_outs.files,
+            BTreeSet::from(["build/gen/used.txt".to_string()])
+        );
+        assert_eq!(
+            parsed_producer_outs.dirs,
+            BTreeSet::from(["build/gen/".to_string()])
+        );
+        let parsed_empty_outs = parsed[":emptyDirProducer"].outputs.as_ref().unwrap();
+        assert!(parsed_empty_outs.files.is_empty(), "{:?}", parsed_empty_outs.files);
+        assert_eq!(
+            parsed_empty_outs.dirs,
+            BTreeSet::from(["build/empty_gen/".to_string()])
+        );
+
+        let dir_only_ctx = load_declared_inputs_for_task(&proj, ":dirOnlyConsumer", None).unwrap();
+        assert!(
+            dir_only_ctx.upstream_output_files.is_empty(),
+            "Directory in outputDirs must not remain in upstream_output_files: {:?}",
+            dir_only_ctx.upstream_output_files
+        );
+        assert_eq!(dir_only_ctx.upstream_output_dirs, vec!["build/empty_gen/".to_string()]);
+
+        let ctx = load_declared_inputs_for_task(&proj, ":consumer", None).unwrap();
+        assert_eq!(
+            ctx.upstream_output_files,
+            vec!["build/gen/used.txt".to_string()],
+            "Reconciled outputFiles should exclude the directory entry while preserving child regular files"
+        );
+        assert_eq!(ctx.upstream_output_dirs, vec!["build/gen/".to_string()]);
+
+        let cfg = VerifyInputsConfig {
+            project_dir: proj.clone(),
+            task: ":consumer".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert!(inv.work_dir.join("build/gen/used.txt").is_file());
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :consumer\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.passed);
     }
 }

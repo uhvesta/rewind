@@ -2576,16 +2576,40 @@ public final class RewindHooks {
         return false;
     }
 
+    public static boolean hasThreadThreadId() {
+        return ThreadIdHandle.MH != null;
+    }
+
+    public static boolean hasThreadIsVirtual() {
+        return THREAD_IS_VIRTUAL_METHOD != null;
+    }
+
     public static Thread.State threadGetState(Thread target) {
         if (target == null) {
             throw new NullPointerException();
         }
-        if (!RewindScheduler.isActive()) {
+        // getState() is overridable: an override is what the program asked for, active or not.
+        if (!RewindScheduler.isActive() || OVERRIDES_THREAD_GET_STATE.get(target.getClass())) {
             return target.getState();
         }
         RewindScheduler sched = RewindScheduler.current();
         return sched != null ? sched.getThreadState(target) : target.getState();
     }
+
+    static boolean overridesThreadGetState(Class<?> cls) {
+        return cls != null && OVERRIDES_THREAD_GET_STATE.get(cls);
+    }
+
+    private static final ClassValue<Boolean> OVERRIDES_THREAD_GET_STATE = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                return cls.getMethod("getState").getDeclaringClass() != Thread.class;
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return false;
+            }
+        }
+    };
 
     public static long threadGetId(Thread target) {
         if (target == null) {

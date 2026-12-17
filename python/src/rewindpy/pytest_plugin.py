@@ -1087,6 +1087,19 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "detect_async_leaks",
     )
 
+    obj = getattr(item, "obj", None)
+    has_explicit_dec_seeds = bool(
+        isinstance(dec_cfg, dict)
+        and "seeds" in dec_cfg
+        and dec_cfg["seeds"] is not None
+        and getattr(obj, "_rewind_explicit_seeds", True)
+    )
+    has_explicit_marker_seeds = bool(
+        marker is not None
+        and "seeds" in marker.kwargs
+        and marker.kwargs["seeds"] is not None
+    )
+
     if isinstance(dec_cfg, dict):
         for k in opt_keys:
             if k in dec_cfg and dec_cfg[k] is not None:
@@ -1210,7 +1223,11 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_seeds = config.getoption("--rewind-seeds")
     if cli_seed is not None:
         opts["seed"] = int(cli_seed)
-        if cli_seeds is None and marker is None and dec_cfg is None:
+        if (
+            cli_seeds is None
+            and not has_explicit_marker_seeds
+            and not has_explicit_dec_seeds
+        ):
             opts["seeds"] = 1
     if cli_seeds is not None:
         opts["seeds"] = int(cli_seeds)

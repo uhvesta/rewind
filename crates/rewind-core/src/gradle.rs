@@ -6914,6 +6914,10 @@ pub struct GradleTaskProbeMetadata {
     /// Absolute directory of the project that owns the probed task.
     #[serde(default)]
     pub project_dir: Option<PathBuf>,
+    /// Custom local dependency directory roots referenced by repositories (`flatDir`) or file
+    /// collections (`fileTree(dir: ...)` / directory `files(...)`), including initially empty ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_dirs: Vec<PathBuf>,
 }
 
 /// Parse the first `Test` task record printed by the classpath probe init script.
@@ -6953,6 +6957,14 @@ pub fn parse_gradle_task_probes(output: &str) -> Result<Vec<GradleTaskProbeMetad
             "REWIND_TEST_JVM_ARGS_JSON" => data.jvm_args = serde_json::from_str(value)?,
             "REWIND_TEST_SYSPROPS_JSON" => data.system_properties = serde_json::from_str(value)?,
             "REWIND_TEST_ENV_JSON" => data.environment = serde_json::from_str(value)?,
+            "REWIND_TEST_DEP_DIRS_JSON" => {
+                let parsed: Vec<PathBuf> = serde_json::from_str(value)?;
+                data.dependency_dirs = parsed
+                    .into_iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
+            }
+            "REWIND_TEST_DEP_DIRS" => data.dependency_dirs = paths(),
             _ => {}
         }
     }
@@ -7444,12 +7456,128 @@ pub fn build_gradle_classpath_probe_init_script(
     }
 
     format!(
-        "gradle.projectsEvaluated {{\n\
+        "def globalFlatDirs = new LinkedHashSet<File>()\n\
+         gradle.settingsEvaluated {{ settings ->\n\
+         \x20   try {{\n\
+         \x20       settings.dependencyResolutionManagement?.repositories?.each {{ repo ->\n\
+         \x20           if (repo instanceof org.gradle.api.artifacts.repositories.FlatDirectoryArtifactRepository) {{\n\
+         \x20               globalFlatDirs.addAll(repo.dirs)\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }} catch (Throwable ignored) {{}}\n\
+         }}\n\
+         gradle.projectsEvaluated {{\n\
          \x20   gradle.rootProject.allprojects {{ proj ->\n\
          \x20       proj.tasks.withType(org.gradle.api.tasks.testing.Test).matching {{ t ->\n\
          \x20           {matcher}\n\
          \x20       }}.all {{ t ->\n\
          {prop_lines}\
+         \x20           def depDirs = new LinkedHashSet<String>()\n\
+         \x20           def rootCanonPath = null\n\
+         \x20           def projCanonPath = null\n\
+         \x20           try {{ rootCanonPath = proj.rootDir.canonicalPath }} catch (Throwable ignored) {{}}\n\
+         \x20           try {{ projCanonPath = proj.projectDir.canonicalPath }} catch (Throwable ignored) {{}}\n\
+         \x20           def buildDirCanon = null\n\
+         \x20           try {{ buildDirCanon = proj.layout.buildDirectory.asFile.getOrNull()?.canonicalPath }} catch (Throwable ignored) {{}}\n\
+         \x20           if (buildDirCanon == null) {{\n\
+         \x20               try {{ buildDirCanon = proj.buildDir?.canonicalPath }} catch (Throwable ignored) {{}}\n\
+         \x20           }}\n\
+         \x20           def excludedRoots = new LinkedHashSet<String>()\n\
+         \x20           try {{\n\
+         \x20               t.testClassesDirs.files.each {{ f ->\n\
+         \x20                   try {{ excludedRoots.add(f.canonicalPath) }} catch (Throwable ignored) {{}}\n\
+         \x20               }}\n\
+         \x20           }} catch (Throwable ignored) {{}}\n\
+         \x20           if (buildDirCanon != null) {{ excludedRoots.add(buildDirCanon) }}\n\
+         \x20           def isUnder = {{ String child, String base ->\n\
+         \x20               base != null && (child == base || child.startsWith(base + File.separator))\n\
+         \x20           }}\n\
+         \x20           def hasExcludedRelSegment = {{ String canon, String base ->\n\
+         \x20               if (base == null || !canon.startsWith(base + File.separator)) return false\n\
+         \x20               def rel = canon.substring(base.length() + 1)\n\
+         \x20               return rel.split(/[\\\\\\/]/).any {{ seg ->\n\
+         \x20                   seg in ['build', 'target', 'src', '.git', '.gradle', '.rewind', '.rewind-rt', '.rewind-gradle-home', 'node_modules']\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20           def addDepDir = {{ File f ->\n\
+         \x20               if (f == null) return\n\
+         \x20               try {{\n\
+         \x20                   def canon = f.canonicalPath\n\
+         \x20                   if (excludedRoots.any {{ ex -> isUnder(canon, ex) }}) return\n\
+         \x20                   if (hasExcludedRelSegment(canon, rootCanonPath) || hasExcludedRelSegment(canon, projCanonPath)) return\n\
+         \x20                   if (canon == rootCanonPath || canon == projCanonPath) return\n\
+         \x20                   depDirs.add(canon)\n\
+         \x20               }} catch (Throwable ignored) {{}}\n\
+         \x20           }}\n\
+         \x20           globalFlatDirs.each {{ d -> addDepDir(d) }}\n\
+         \x20           try {{\n\
+         \x20               proj.repositories.each {{ repo ->\n\
+         \x20                   if (repo instanceof org.gradle.api.artifacts.repositories.FlatDirectoryArtifactRepository) {{\n\
+         \x20                       repo.dirs.each {{ d -> addDepDir(d) }}\n\
+         \x20                   }}\n\
+         \x20               }}\n\
+         \x20           }} catch (Throwable ignored) {{}}\n\
+         \x20           def structureVisitor = null\n\
+         \x20           try {{\n\
+         \x20               def visitorCls = Class.forName('org.gradle.api.internal.file.FileCollectionStructureVisitor')\n\
+         \x20               structureVisitor = java.lang.reflect.Proxy.newProxyInstance(\n\
+         \x20                   visitorCls.classLoader,\n\
+         \x20                   [visitorCls] as Class[],\n\
+         \x20                   {{ proxy, method, mArgs ->\n\
+         \x20                       if (method.name == 'prepareForVisit') {{\n\
+         \x20                           def ec = method.returnType.enumConstants\n\
+         \x20                           return ec?.find {{ it.name() == 'Continue' }} ?: ec?.find {{ true }}\n\
+         \x20                       }}\n\
+         \x20                       if (method.name == 'visitFileTree' && mArgs != null && mArgs.length >= 1 && mArgs[0] instanceof File) {{\n\
+         \x20                           addDepDir((File) mArgs[0])\n\
+         \x20                       }} else if (method.name == 'visitFileTreeBackedByFile' && mArgs != null && mArgs.length >= 1 && mArgs[0] instanceof File && ((File) mArgs[0]).isDirectory()) {{\n\
+         \x20                           addDepDir((File) mArgs[0])\n\
+         \x20                       }} else if (method.name == 'visitCollection' && mArgs != null && mArgs.length >= 2 && mArgs[1] instanceof Iterable) {{\n\
+         \x20                           mArgs[1].each {{ item ->\n\
+         \x20                               if (item instanceof File && item.isDirectory()) {{ addDepDir((File) item) }}\n\
+         \x20                           }}\n\
+         \x20                       }}\n\
+         \x20                       if (method.returnType == Boolean.TYPE || method.returnType == Boolean) return true\n\
+         \x20                       return null\n\
+         \x20                   }} as java.lang.reflect.InvocationHandler\n\
+         \x20               )\n\
+         \x20           }} catch (Throwable ignored) {{}}\n\
+         \x20           def seenNodes = Collections.newSetFromMap(new IdentityHashMap())\n\
+         \x20           def inspectNode\n\
+         \x20           inspectNode = {{ node ->\n\
+         \x20               if (node == null || !seenNodes.add(node)) return\n\
+         \x20               try {{\n\
+         \x20                   if (node instanceof org.gradle.api.file.DirectoryTree) {{\n\
+         \x20                       addDepDir(node.dir)\n\
+         \x20                       return\n\
+         \x20                   }}\n\
+         \x20                   if (node instanceof File) {{\n\
+         \x20                       if (node.isDirectory()) {{ addDepDir(node) }}\n\
+         \x20                       return\n\
+         \x20                   }}\n\
+         \x20                   if (node instanceof org.gradle.api.file.ConfigurableFileCollection) {{\n\
+         \x20                       try {{ node.from.each {{ item -> inspectNode(item) }} }} catch (Throwable ignored) {{}}\n\
+         \x20                   }}\n\
+         \x20                   if (node instanceof Iterable && !(node instanceof org.gradle.api.artifacts.Configuration)) {{\n\
+         \x20                       try {{ node.each {{ item -> inspectNode(item) }} }} catch (Throwable ignored) {{}}\n\
+         \x20                   }}\n\
+         \x20               }} catch (Throwable ignored) {{}}\n\
+         \x20           }}\n\
+         \x20           def inspectCollection = {{ fc ->\n\
+         \x20               if (fc == null) return\n\
+         \x20               inspectNode(fc)\n\
+         \x20               if (structureVisitor != null) {{\n\
+         \x20                   try {{ fc.visitStructure(structureVisitor) }} catch (Throwable ignored) {{}}\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20           try {{\n\
+         \x20               proj.configurations.each {{ cfg ->\n\
+         \x20                   cfg.allDependencies.withType(org.gradle.api.artifacts.FileCollectionDependency).each {{ dep ->\n\
+         \x20                       inspectCollection(dep.files)\n\
+         \x20                   }}\n\
+         \x20               }}\n\
+         \x20           }} catch (Throwable ignored) {{}}\n\
+         \x20           inspectCollection(t.classpath)\n\
          \x20           println(\"REWIND_TEST_TASK_PATH=\" + t.path)\n\
          \x20           println(\"REWIND_TEST_PROJECT_DIR=\" + proj.projectDir.absolutePath)\n\
          \x20           println(\"REWIND_TEST_WORKING_DIR=\" + t.workingDir.absolutePath)\n\
@@ -7459,6 +7587,7 @@ pub fn build_gradle_classpath_probe_init_script(
          \x20           println(\"REWIND_TEST_JAVA_EXE=\" + (t.javaLauncher.getOrNull()?.executablePath?.asFile?.absolutePath ?: t.executable ?: ''))\n\
          \x20           println(\"REWIND_TEST_CLASSES_DIRS=\" + t.testClassesDirs.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
          \x20           println(\"REWIND_TEST_CLASSPATH=\" + t.classpath.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
+         \x20           println(\"REWIND_TEST_DEP_DIRS_JSON=\" + groovy.json.JsonOutput.toJson(depDirs.toList()))\n\
          \x20       }}\n\
          \x20   }}\n\
          }}\n"
@@ -11179,6 +11308,7 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
             java_executable: None,
             task_path: Some(":test".to_string()),
             project_dir: Some(PathBuf::from("/proj")),
+            dependency_dirs: Vec::new(),
         }];
 
         let scrubbed = scrub_gradle_task_probes_for_cache(&input, &scrubber);
@@ -11551,5 +11681,66 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         write("vendor-jars/v2.jar", "vendor-2");
         probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
         assert_eq!(probe_count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ae_stat_08_initially_empty_dependency_dir_invalidates_probe_when_first_jar_added() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"ae08\"\n").unwrap();
+        fs::write(root.join("build.gradle.kts"), "dependencies { testImplementation(fileTree(\"vendor\")) }\n").unwrap();
+        let vendor = root.join("vendor");
+        fs::create_dir_all(&vendor).unwrap();
+        let test_classes = root.join("build/classes/java/test");
+        fs::create_dir_all(&test_classes).unwrap();
+
+        let wrapper = root.join("gradlew");
+        let count_file = root.join("probe-count");
+        let dep_dirs_json = serde_json::to_string(&vec![vendor.clone()]).unwrap();
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho 'REWIND_TEST_TASK_PATH=:test'\necho 'REWIND_TEST_PROJECT_DIR={}'\necho 'REWIND_TEST_CLASSPATH={}'\necho 'REWIND_TEST_DEP_DIRS_JSON={}'\n",
+                count_file.display(),
+                root.display(),
+                test_classes.display(),
+                dep_dirs_json,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+
+        let script = build_gradle_classpath_probe_init_script(&task, &props);
+        assert!(script.contains("FlatDirectoryArtifactRepository"));
+        assert!(script.contains("FileCollectionDependency"));
+        assert!(script.contains("REWIND_TEST_DEP_DIRS_JSON="));
+        assert!(!script.contains("testRuntimeClasspath"));
+
+        let first = probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(first[0].dependency_dirs, vec![vendor.clone()]);
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Unchanged empty `vendor` reuses cache.
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Dropping the first JAR into the previously empty `vendor` dir invalidates both probe and audit lookup.
+        fs::write(vendor.join("nested").join("first.jar"), b"").unwrap_or_else(|_| {
+            fs::create_dir_all(vendor.join("nested")).unwrap();
+            fs::write(vendor.join("nested/first.jar"), b"jar").unwrap();
+        });
+        let (_, src) = crate::classpath_audit::resolve_project_classpath(&root);
+        assert_eq!(
+            src.kind,
+            crate::classpath_audit::ClasspathSourceKind::HeuristicDiscovery
+        );
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
     }
 }

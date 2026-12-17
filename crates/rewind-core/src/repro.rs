@@ -1209,6 +1209,11 @@ pub fn normalize_test_id(id: &str) -> &str {
     id
 }
 
+fn is_class_level_victim(victim: &str) -> bool {
+    let v = normalize_test_id(victim);
+    !v.is_empty() && !v.contains('#') && !is_python_test_id(v)
+}
+
 /// `id` names the victim (`Class#method`), or a method of the victim class when the victim is a
 /// bare class name.
 pub fn test_id_matches_victim(id: &str, victim: &str) -> bool {
@@ -1429,6 +1434,77 @@ fn failure_matches_expected_signature(
     matched
 }
 
+fn classify_class_level_victim_without_attributed_failure(
+    run: &UninstrumentedRunResult,
+    victim: &str,
+    sig: Option<&ExpectedSignature>,
+) -> VictimOutcome {
+    let any_victim_passed = run
+        .passed_tests
+        .iter()
+        .any(|t| test_id_matches_victim(t, victim));
+    let unattributed_failures: Vec<&UninstrumentedTestFailure> = run
+        .failed_tests
+        .iter()
+        .filter(|f| f.test_id.trim().is_empty())
+        .collect();
+    let other_attributed_failure = run
+        .failed_tests
+        .iter()
+        .any(|f| !f.test_id.trim().is_empty() && !test_id_matches_victim(&f.test_id, victim));
+    let victim_only_order = if run.order.is_empty() {
+        !other_attributed_failure
+            && run
+                .passed_tests
+                .iter()
+                .all(|t| test_id_matches_victim(t, victim))
+    } else {
+        run.order.iter().all(|t| test_id_matches_victim(t, victim))
+    };
+    let all_ordered_victim_methods_passed = run
+        .order
+        .iter()
+        .filter(|t| test_id_matches_victim(t, victim) && normalize_test_id(t).contains('#'))
+        .all(|t| {
+            let nt = normalize_test_id(t);
+            run.passed_tests.iter().any(|p| normalize_test_id(p) == nt)
+        });
+    let aggregate_launch_ok = run.passed && run.exit_code.is_none_or(|c| c == 0);
+
+    if any_victim_passed {
+        let affirmative_aggregate_pass = unattributed_failures.is_empty()
+            && all_ordered_victim_methods_passed
+            && ((aggregate_launch_ok && run.failed_tests.is_empty())
+                || (!victim_only_order && other_attributed_failure));
+        if affirmative_aggregate_pass {
+            return VictimOutcome::Passed;
+        }
+        if victim_only_order
+            && !unattributed_failures.is_empty()
+            && sig.is_some_and(|s| !s.is_empty())
+            && unattributed_failures
+                .iter()
+                .all(|f| !failure_matches_expected_signature(f, run, sig))
+        {
+            return VictimOutcome::FailedUnmatched;
+        }
+        return VictimOutcome::Unknown;
+    }
+
+    if victim_only_order && !unattributed_failures.is_empty() {
+        if sig.is_some_and(|s| !s.is_empty())
+            && unattributed_failures
+                .iter()
+                .all(|f| !failure_matches_expected_signature(f, run, sig))
+        {
+            return VictimOutcome::FailedUnmatched;
+        }
+        return VictimOutcome::Unknown;
+    }
+
+    VictimOutcome::NotEntered
+}
+
 /// Classify the victim's outcome in one uninstrumented launch from the structured evidence only:
 /// the process exit status alone never makes a failure.
 pub fn classify_victim_outcome(
@@ -1451,6 +1527,9 @@ pub fn classify_victim_outcome(
         } else {
             VictimOutcome::FailedUnmatched
         };
+    }
+    if is_class_level_victim(victim) {
+        return classify_class_level_victim_without_attributed_failure(run, victim, sig);
     }
     if run.passed_tests.iter().any(|t| test_id_matches_victim(t, victim)) {
         return VictimOutcome::Passed;
@@ -1738,6 +1817,16 @@ pub fn apply_uninstrumented_run_dir_evidence(
                     {
                         frame_matches.push(t.clone());
                     }
+                } else if is_class_level_victim(t) {
+                    let cls = normalize_test_id(t);
+                    for &(fc, fm) in &frames {
+                        if fc == cls && fm != "<init>" && fm != "<clinit>" {
+                            let cand = format!("{fc}#{fm}");
+                            if !frame_matches.iter().any(|existing| existing == &cand) {
+                                frame_matches.push(cand);
+                            }
+                        }
+                    }
                 }
             }
             let unenriched_class_matches: Vec<usize> = failed
@@ -1863,13 +1952,20 @@ fn stderr_tail(stderr: &str) -> String {
     }
 }
 
-fn shuffled_order(order: &[String], isolated_entries: &[String], seed: u64) -> Vec<String> {
+fn recorded_predecessors(recorded: &[String], isolated_entries: &[String]) -> Vec<String> {
     let iso_set: BTreeSet<&str> = isolated_entries.iter().map(String::as_str).collect();
-    let mut preds: Vec<String> = order
+    let Some(last_iso_pos) = recorded.iter().rposition(|t| iso_set.contains(t.as_str())) else {
+        return Vec::new();
+    };
+    recorded[..last_iso_pos]
         .iter()
         .filter(|t| !iso_set.contains(t.as_str()))
         .cloned()
-        .collect();
+        .collect()
+}
+
+fn shuffled_order(order: &[String], isolated_entries: &[String], seed: u64) -> Vec<String> {
+    let mut preds = recorded_predecessors(order, isolated_entries);
     let mut rng = crate::prng::SplitMix64::new(seed);
     for i in (1..preds.len()).rev() {
         let j = (rng.next_u64() % (i as u64 + 1)) as usize;
@@ -1978,8 +2074,7 @@ fn measure_order_dependence(
         } => (oracle_victim, isolated_order),
     };
 
-    let iso_set: BTreeSet<&str> = iso_order.iter().map(String::as_str).collect();
-    if !recorded.iter().any(|t| !iso_set.contains(t.as_str())) {
+    if recorded_predecessors(&recorded, &iso_order).is_empty() {
         res.detail = "Recorded fork order has no test before the victim; no order to probe.".into();
         return Ok(res);
     }
@@ -2137,21 +2232,42 @@ fn measure_order_dependence(
         return Ok(res);
     }
 
+    let recorded_preds = recorded_predecessors(&recorded, &iso_order);
+    let recorded_pred_set: BTreeSet<&str> = recorded_preds.iter().map(String::as_str).collect();
     let iso_set: BTreeSet<&str> = iso_order.iter().map(String::as_str).collect();
-    let preds: Vec<String> = fo
-        .iter()
-        .filter(|t| !iso_set.contains(t.as_str()))
-        .cloned()
-        .collect();
+    let preds: Vec<String> = match fo.iter().rposition(|t| iso_set.contains(t.as_str())) {
+        Some(last_iso_pos) => fo[..last_iso_pos]
+            .iter()
+            .filter(|t| !iso_set.contains(t.as_str()) && recorded_pred_set.contains(t.as_str()))
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    };
     let mut polluter_note = "polluter: none (unconfirmed)".to_string();
     if preds.len() == 1 {
-        // The failing order is exactly [P, V] and [V] alone passes.
-        res.polluter = Some(preds[0].clone());
-        polluter_note = format!(
-            "polluter: {} (confirmed: [{}, V] failed {order_fail}x, [V] passed {iso_pass}x)",
-            preds[0], preds[0]
-        );
-    } else {
+        let mut expected_pair = vec![preds[0].clone()];
+        expected_pair.extend(iso_order.iter().cloned());
+        if fo == expected_pair {
+            // The failing order is literally [P, V] and [V] alone passes.
+            res.polluter = Some(preds[0].clone());
+            polluter_note = format!(
+                "polluter: {} (confirmed: [{}, V] failed {order_fail}x, [V] passed {iso_pass}x)",
+                preds[0], preds[0]
+            );
+        } else {
+            let p = &preds[0];
+            if prober.launch(expected_pair, "pair")? == VictimOutcome::FailedMatching {
+                res.polluter = Some(p.clone());
+                polluter_note = format!(
+                    "polluter: {p} (confirmed: [{p}, V] failed, [V] passed {iso_pass}x)"
+                );
+            } else {
+                polluter_note = format!(
+                    "polluter: none (unconfirmed: [{p}, V] did not fail with the capsule failure)"
+                );
+            }
+        }
+    } else if !preds.is_empty() {
         for p in preds.iter().rev().take(MAX_POLLUTER_PAIR_PROBES) {
             let mut pair = vec![p.clone()];
             pair.extend(iso_order.iter().cloned());
@@ -6539,5 +6655,387 @@ mod tests {
             "com.example.RaceTest#testRace()",
             "com.example.RaceTest"
         ));
+    }
+
+    #[test]
+    fn ae_rust_01_class_level_victim_isolated_pass_requires_aggregate_success_and_preserves_stack_method()
+    {
+        let cls = "com.example.ExampleTest";
+        let m_pass = "com.example.ExampleTest#alwaysPass";
+        let m_fail = "com.example.ExampleTest#alwaysFail";
+        let sig_rt = ExpectedSignature::from_exprs(&["RuntimeException".to_string()]);
+        let sig_assert = ExpectedSignature::from_exprs(&["AssertionError".to_string()]);
+
+        // 1. Class-level launch `[ExampleTest]` where `alwaysPass` passed (`ASSERTION_ENTRY`) and
+        //    `alwaysFail` threw a non-assertion `RuntimeException` with stack frame establishing
+        //    `ExampleTest.alwaysFail` preserves concrete method attribution `ExampleTest#alwaysFail`.
+        let stack_dir = tempdir().unwrap();
+        fs::write(
+            stack_dir.path().join("events.jsonl"),
+            format!(
+                "{}\n",
+                format_args!(r#"{{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{m_pass}","detail":""}}"#),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            stack_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.RuntimeException",
+                "failureMessage": "boom",
+                "stackTrace": "java.lang.RuntimeException: boom\n\tat com.example.ExampleTest.alwaysFail(ExampleTest.java:42)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut stack_res = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(&mut stack_res, stack_dir.path(), &[cls.to_string()]);
+        assert_eq!(stack_res.passed_tests, vec![m_pass.to_string()]);
+        assert_eq!(stack_res.failed_tests.len(), 1);
+        assert_eq!(stack_res.failed_tests[0].test_id, m_fail);
+        assert_eq!(
+            classify_victim_outcome(&stack_res, cls, Some(&sig_rt)),
+            VictimOutcome::FailedMatching
+        );
+        assert_eq!(
+            classify_victim_outcome(&stack_res, cls, Some(&sig_assert)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 2. Failing isolated launch `[ExampleTest#alwaysPass, ExampleTest#alwaysFail]` where
+        //    `alwaysPass` passed and `alwaysFail` threw an unattributed non-assertion exception
+        //    (helper frame only -> `test_id == ""`) MUST NEVER be classified as `Passed`.
+        let unattr_dir = tempdir().unwrap();
+        fs::write(
+            unattr_dir.path().join("events.jsonl"),
+            format!(
+                "{}\n",
+                format_args!(r#"{{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{m_pass}","detail":""}}"#),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            unattr_dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail",
+                "targetReached": true,
+                "failureClass": "java.lang.RuntimeException",
+                "failureMessage": "boom",
+                "stackTrace": "java.lang.RuntimeException: boom\n\tat com.example.Helper.crash(Helper.java:9)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut unattr_res = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(
+            &mut unattr_res,
+            unattr_dir.path(),
+            &[m_pass.to_string(), m_fail.to_string()],
+        );
+        assert_eq!(unattr_res.failed_tests[0].test_id, "");
+        assert_eq!(
+            classify_victim_outcome(&unattr_res, cls, None),
+            VictimOutcome::Unknown
+        );
+        assert_eq!(
+            classify_victim_outcome(&unattr_res, cls, Some(&sig_rt)),
+            VictimOutcome::Unknown
+        );
+        assert_eq!(
+            classify_victim_outcome(&unattr_res, cls, Some(&sig_assert)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 3. Failing isolated launch with no failure entry or incomplete method passes also
+        //    never classifies as `Passed`; only affirmative aggregate success yields `Passed`.
+        let fail_no_entry = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            order: vec![m_pass.to_string(), m_fail.to_string()],
+            runner_started: Some(true),
+            passed_tests: vec![m_pass.to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_victim_outcome(&fail_no_entry, cls, None),
+            VictimOutcome::Unknown
+        );
+
+        let partial_pass = UninstrumentedRunResult {
+            passed: true,
+            exit_code: Some(0),
+            order: vec![m_pass.to_string(), m_fail.to_string()],
+            runner_started: Some(true),
+            passed_tests: vec![m_pass.to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_victim_outcome(&partial_pass, cls, None),
+            VictimOutcome::Unknown
+        );
+
+        let full_pass = victim_pass_run(&[m_pass.to_string(), m_fail.to_string()]);
+        assert_eq!(
+            classify_victim_outcome(&full_pass, cls, None),
+            VictimOutcome::Passed
+        );
+
+        // 4. End-to-end `measure_order_dependence` with a class-level victim where isolated
+        //    `[alwaysPass, alwaysFail]` passes `alwaysPass` and throws an unattributed non-assertion
+        //    exception must NEVER prove `order_dependent`.
+        let dir = tempdir().unwrap();
+        let (mut cap, cap_path) = sample_capsule(dir.path());
+        cap.test_runs = vec![
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.AlphaTest".to_string()),
+                method_name: "testOk".to_string(),
+                outcome: "PASSED".to_string(),
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 0,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.ExampleTest".to_string()),
+                method_name: "alwaysPass".to_string(),
+                outcome: "PASSED".to_string(),
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 1,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.ExampleTest".to_string()),
+                method_name: "alwaysFail".to_string(),
+                outcome: "FAILED".to_string(),
+                failure_message: Some("boom".to_string()),
+                exception_chain: vec![CapsuleExceptionEntry {
+                    r#type: Some("java.lang.RuntimeException".to_string()),
+                    message: Some("boom".to_string()),
+                }],
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 2,
+                ..Default::default()
+            },
+        ];
+        cap.failures = vec![CapsuleFailure {
+            task_path: ":test".to_string(),
+            kind: "test_failure".to_string(),
+            summary: Some("java.lang.RuntimeException: boom".to_string()),
+            class_name: Some("com.example.ExampleTest".to_string()),
+            method_name: None,
+            fork: Some("Gradle Test Executor 0".to_string()),
+            exception_chain: Vec::new(),
+        }];
+        let mut plan = build_launch_plan(&cap, &cap_path).unwrap();
+        plan.target = cls.to_string();
+
+        let exec = ScriptedExecutor::new(move |order| {
+            let mut r = unattr_res.clone();
+            r.order = order.to_vec();
+            r
+        });
+        let probe = measure_order_dependence(&exec, &plan, Some(&sig_rt), &[], &[], 3).unwrap();
+        assert!(!probe.order_dependent);
+        assert_ne!(probe.isolated_passed, Some(true));
+        assert_eq!(probe.isolated_passes, 0);
+    }
+
+    #[test]
+    fn ae_rust_05_order_probe_uses_strict_predecessors_and_requires_exact_pair_for_shortcut() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = three_test_capsule(dir.path());
+        let sig = extract_expected_signature_from_capsule(&cap);
+        let after = "com.example.AfterTest#testAfter";
+
+        // 1. `[VICTIM, AFTER]` has NO test preceding `VICTIM` in `recorded`: must exit early
+        //    without running `[AFTER, VICTIM]` or blaming `AFTER`.
+        let mut plan_no_pred = build_launch_plan(&cap, &cap_path).unwrap();
+        plan_no_pred.test_order = vec![VICTIM.to_string(), after.to_string()];
+        let seen_no_pred = std::rc::Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
+        let seen_no_pred_ref = seen_no_pred.clone();
+        let exec_no_pred = ScriptedExecutor::new(move |order| {
+            seen_no_pred_ref.borrow_mut().push(order.to_vec());
+            if order.iter().any(|t| t == after) {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let probe_no_pred =
+            measure_order_dependence(&exec_no_pred, &plan_no_pred, sig.as_ref(), &[], &[], 3)
+                .unwrap();
+        assert!(!probe_no_pred.order_dependent);
+        assert_eq!(probe_no_pred.polluter, None);
+        assert!(probe_no_pred.detail.contains("no test before the victim"));
+        assert!(seen_no_pred.borrow().is_empty());
+
+        // 2a. `[A, VICTIM, AFTER]` fails in Stage 2: `fo` is `[A, VICTIM, AFTER]` != `[A, VICTIM]`,
+        //     so single-predecessor shortcut MUST NOT trigger; `[A, VICTIM]` is launched explicitly.
+        //     When `[A, VICTIM]` fails, `A` is confirmed as `polluter`.
+        let mut plan_trailing = build_launch_plan(&cap, &cap_path).unwrap();
+        plan_trailing.test_order = vec![A.to_string(), VICTIM.to_string(), after.to_string()];
+        let recorded_fail = vec![
+            victim_fail_run(&plan_trailing.test_order),
+            victim_fail_run(&plan_trailing.test_order),
+            victim_fail_run(&plan_trailing.test_order),
+        ];
+        let exec_pair_fails = ScriptedExecutor::new(|order| {
+            let a_pos = order.iter().position(|t| t == A);
+            let v_pos = order.iter().position(|t| t == VICTIM);
+            if matches!((a_pos, v_pos), (Some(ap), Some(vp)) if ap < vp) {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let probe_pair_confirmed = measure_order_dependence(
+            &exec_pair_fails,
+            &plan_trailing,
+            sig.as_ref(),
+            &recorded_fail,
+            &[],
+            3,
+        )
+        .unwrap();
+        assert!(probe_pair_confirmed.order_dependent);
+        assert_eq!(probe_pair_confirmed.polluter.as_deref(), Some(A));
+        assert!(
+            probe_pair_confirmed.runs.iter().any(|r| {
+                r.purpose == "pair"
+                    && r.order == vec![A.to_string(), VICTIM.to_string()]
+                    && r.victim_outcome == VictimOutcome::FailedMatching
+            }),
+            "must execute [A, VICTIM] explicitly when failing order is [A, VICTIM, AFTER]"
+        );
+
+        // 2b. Same `[A, VICTIM, AFTER]`, except `[A, VICTIM]` PASSES (failure required `AFTER`):
+        //     explicit `[A, VICTIM]` probe passes so `polluter` stays `None` (unconfirmed).
+        let exec_pair_passes = ScriptedExecutor::new(move |order| {
+            let has_after = order.iter().any(|t| t == after);
+            let has_a = order.iter().any(|t| t == A);
+            if has_a && has_after {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let probe_pair_unconfirmed = measure_order_dependence(
+            &exec_pair_passes,
+            &plan_trailing,
+            sig.as_ref(),
+            &recorded_fail,
+            &[],
+            3,
+        )
+        .unwrap();
+        assert!(probe_pair_unconfirmed.order_dependent);
+        assert_eq!(probe_pair_unconfirmed.polluter, None);
+        assert!(probe_pair_unconfirmed.runs.iter().any(|r| {
+            r.purpose == "pair"
+                && r.order == vec![A.to_string(), VICTIM.to_string()]
+                && r.victim_outcome == VictimOutcome::Passed
+        }));
+
+        // 3. `[A, B, VICTIM, AFTER]` with 0 Stage 2 failures: shuffled orders and pair/complement
+        //    probes must ONLY include `[A, B]`, never moving `AFTER` before `VICTIM`.
+        let mut plan_multi = build_launch_plan(&cap, &cap_path).unwrap();
+        plan_multi.test_order = vec![
+            A.to_string(),
+            B.to_string(),
+            VICTIM.to_string(),
+            after.to_string(),
+        ];
+        let exec_multi = ScriptedExecutor::new(move |order| {
+            let a_pos = order.iter().position(|t| t == A);
+            let after_pos = order.iter().position(|t| t == after);
+            let v_pos = order.iter().position(|t| t == VICTIM);
+            if matches!((a_pos, v_pos), (Some(ap), Some(vp)) if ap < vp)
+                || matches!((after_pos, v_pos), (Some(zp), Some(vp)) if zp < vp)
+            {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let probe_multi =
+            measure_order_dependence(&exec_multi, &plan_multi, sig.as_ref(), &[], &[], 3).unwrap();
+        assert!(probe_multi.order_dependent);
+        assert_eq!(probe_multi.polluter.as_deref(), Some(A));
+        assert!(probe_multi
+            .runs
+            .iter()
+            .filter(|r| r.purpose != "recorded")
+            .all(|r| !r.order.iter().any(|t| t == after)));
+
+        // 4. WholeClass `[ExampleTest#m1, A, ExampleTest#m2]` where `fo != [A, ExampleTest#m1, ExampleTest#m2]`
+        //    also executes `[A, ExampleTest#m1, ExampleTest#m2]` explicitly instead of shortcutting.
+        let m1 = "com.example.ExampleTest#m1";
+        let m2 = "com.example.ExampleTest#m2";
+        let mut plan_wc = build_launch_plan(&cap, &cap_path).unwrap();
+        plan_wc.target = "com.example.ExampleTest".to_string();
+        plan_wc.test_order = vec![m1.to_string(), A.to_string(), m2.to_string()];
+        let wc_fail = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            order: plan_wc.test_order.clone(),
+            runner_started: Some(true),
+            tests_executed: Some(3),
+            passed_tests: vec![A.to_string(), m1.to_string()],
+            failed_tests: vec![UninstrumentedTestFailure {
+                test_id: "com.example.ExampleTest".to_string(),
+                failure_class: Some("java.lang.AssertionError".to_string()),
+                message: Some("stale read".to_string()),
+                stack_excerpt: VICTIM_FAILURE.to_string(),
+            }],
+            ..Default::default()
+        };
+        let wc_recorded = vec![wc_fail.clone(), wc_fail.clone(), wc_fail];
+        let exec_wc = ScriptedExecutor::new(move |order| {
+            let m1_pos = order.iter().position(|t| t == m1);
+            let a_pos = order.iter().position(|t| t == A);
+            let m2_pos = order.iter().position(|t| t == m2);
+            if matches!((m1_pos, a_pos, m2_pos), (Some(i1), Some(ia), Some(i2)) if i1 < ia && ia < i2)
+            {
+                UninstrumentedRunResult {
+                    passed: false,
+                    exit_code: Some(1),
+                    order: order.to_vec(),
+                    runner_started: Some(true),
+                    tests_executed: Some(order.len()),
+                    passed_tests: vec![A.to_string(), m1.to_string()],
+                    failed_tests: vec![UninstrumentedTestFailure {
+                        test_id: "com.example.ExampleTest".to_string(),
+                        failure_class: Some("java.lang.AssertionError".to_string()),
+                        message: Some("stale read".to_string()),
+                        stack_excerpt: VICTIM_FAILURE.to_string(),
+                    }],
+                    ..Default::default()
+                }
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let probe_wc =
+            measure_order_dependence(&exec_wc, &plan_wc, sig.as_ref(), &wc_recorded, &[], 3)
+                .unwrap();
+        assert!(probe_wc.order_dependent);
+        assert_eq!(probe_wc.polluter, None);
+        assert!(probe_wc.runs.iter().any(|r| {
+            r.purpose == "pair"
+                && r.order == vec![A.to_string(), m1.to_string(), m2.to_string()]
+                && r.victim_outcome == VictimOutcome::Passed
+        }));
     }
 }

@@ -68,6 +68,9 @@ pub struct VictimBisectOutcome {
     /// Explicit per-test verdict for the victim test, when known by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub victim_failed: Option<bool>,
+    /// Test identifiers observed passing during this execution (e.g. from JUnit XML or pytest).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed_tests: Vec<String>,
     /// Test identifiers observed failing during this execution (e.g. from JUnit XML or pytest).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_tests: Vec<String>,
@@ -79,6 +82,7 @@ impl VictimBisectOutcome {
         Self {
             outcome,
             victim_failed: None,
+            passed_tests: Vec::new(),
             failed_tests: Vec::new(),
         }
     }
@@ -96,19 +100,21 @@ impl VictimBisectOutcome {
     }
 
     /// Returns `Some(true)` if per-test attribution confirms `victim` failed,
-    /// `Some(false)` if explicit `victim_failed` confirms `victim` did not fail,
+    /// `Some(false)` if explicit `victim_failed` or `passed_tests` confirms `victim` did not fail,
     /// or `None` when `victim` has no recorded outcome (even when `failed_tests`
     /// records failures for other tests).
     pub fn victim_reproduced_failure(&self, victim: &str) -> Option<bool> {
         if let Some(vf) = self.victim_failed {
             return Some(vf);
         }
-        if self
-            .failed_tests
-            .iter()
-            .any(|t| test_id_matches(t, victim) || crate::repro::test_id_matches_victim(t, victim))
-        {
+        let matches_victim = |t: &str| {
+            test_id_matches(t, victim) || crate::repro::test_id_matches_victim(t, victim)
+        };
+        if self.failed_tests.iter().any(|t| matches_victim(t)) {
             return Some(true);
+        }
+        if self.passed_tests.iter().any(|t| matches_victim(t)) {
+            return Some(false);
         }
         None
     }
@@ -507,6 +513,25 @@ where
     Ok(CandidateCheck::Accept(out))
 }
 
+fn solo_failure_contradiction_message(out: &VictimBisectOutcome, victim: &str) -> Option<String> {
+    let attr = out.victim_reproduced_failure(victim);
+    if attr == Some(false) {
+        return Some(format!(
+            "inconclusive: solo probe [{}] failed, but per-test attribution recorded '{}' as passing",
+            victim, victim
+        ));
+    }
+    if !out.failed_tests.is_empty() && attr != Some(true) {
+        return Some(format!(
+            "inconclusive: solo probe [{}] failed, but per-test attribution [{}] did not confirm '{}'",
+            victim,
+            out.failed_tests.join(", "),
+            victim
+        ));
+    }
+    None
+}
+
 fn with_victim(prefix: &[String], victim: &str) -> Vec<String> {
     let mut seq = Vec::with_capacity(prefix.len() + 1);
     seq.extend_from_slice(prefix);
@@ -563,12 +588,20 @@ where
     if matches!(&suite, Some(EvalResult::Outcome(o)) if o.is_valid_pass()) {
         for test in initial_order.iter().skip(1) {
             match eval.eval(std::slice::from_ref(test))? {
-                EvalResult::Outcome(o)
-                    if !o.is_valid_pass()
-                        && o.victim_reproduced_failure(test) != Some(false)
-                        && (o.failed_tests.is_empty()
-                            || o.victim_reproduced_failure(test) == Some(true)) =>
-                {
+                EvalResult::Outcome(o) if !o.is_valid_pass() => {
+                    if let Some(failure_message) = solo_failure_contradiction_message(&o, test) {
+                        return Ok(eval.build_report(
+                            "inconclusive",
+                            initial_order,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            None,
+                            false,
+                            None,
+                            Some(failure_message),
+                        ));
+                    }
                     target = Some(test.clone());
                     break;
                 }
@@ -633,7 +666,24 @@ where
                 EvalResult::InvalidProbe(bad) => {
                     return Ok(eval.build_inconclusive_report(initial_order, bad));
                 }
-                EvalResult::Outcome(out) if !out.is_valid_pass() => brittle_failure = Some(out),
+                EvalResult::Outcome(out) if !out.is_valid_pass() => {
+                    if let Some(failure_message) =
+                        solo_failure_contradiction_message(&out, explicit_victim)
+                    {
+                        return Ok(eval.build_report(
+                            "inconclusive",
+                            initial_order,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            cfg.victim.clone(),
+                            false,
+                            None,
+                            Some(failure_message),
+                        ));
+                    }
+                    brittle_failure = Some(out);
+                }
                 EvalResult::Outcome(_) => {}
             }
 
@@ -809,16 +859,9 @@ where
                 }
                 EvalResult::Outcome(first_out) if !first_out.is_valid_pass() => {
                     let v = initial_order[0].clone();
-                    let attr = first_out.victim_reproduced_failure(&v);
-                    if attr == Some(false)
-                        || (!first_out.failed_tests.is_empty() && attr != Some(true))
+                    if let Some(failure_message) =
+                        solo_failure_contradiction_message(&first_out, &v)
                     {
-                        let failure_message = Some(format!(
-                            "inconclusive: single-test prefix [{}] failed, but per-test attribution [{}] did not confirm '{}'",
-                            v,
-                            first_out.failed_tests.join(", "),
-                            v
-                        ));
                         return Ok(eval.build_report(
                             "inconclusive",
                             initial_order,
@@ -828,7 +871,7 @@ where
                             None,
                             false,
                             None,
-                            failure_message,
+                            Some(failure_message),
                         ));
                     }
                     return Ok(eval.build_report(
@@ -944,6 +987,20 @@ where
                     return Ok(eval.build_inconclusive_report(initial_order, bad));
                 }
                 EvalResult::Outcome(out) if !out.is_valid_pass() => {
+                    if let Some(failure_message) = solo_failure_contradiction_message(&out, &victim)
+                    {
+                        return Ok(eval.build_report(
+                            "inconclusive",
+                            initial_order,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            None,
+                            false,
+                            None,
+                            Some(failure_message),
+                        ));
+                    }
                     return Ok(eval.build_report(
                         "standalone_failure",
                         initial_order,
@@ -1780,6 +1837,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(passed, seq),
                     victim_failed: None,
+                    passed_tests: Vec::new(),
                     failed_tests,
                 })
             })
@@ -1804,6 +1862,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(passed, seq),
                     victim_failed: Some(victim_failed),
+                    passed_tests: Vec::new(),
                     failed_tests: Vec::new(),
                 })
             })
@@ -1828,6 +1887,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(!brittle_failed, seq),
                     victim_failed: Some(false),
+                    passed_tests: Vec::new(),
                     failed_tests: if brittle_failed {
                         vec!["T_brittle".to_string()]
                     } else {
@@ -1975,6 +2035,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(failed_tests.is_empty(), seq),
                     victim_failed: None,
+                    passed_tests: Vec::new(),
                     failed_tests,
                 })
             },
@@ -2010,6 +2071,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(failed_tests.is_empty(), seq),
                     victim_failed: Some(victim_failed),
+                    passed_tests: Vec::new(),
                     failed_tests,
                 })
             },
@@ -2029,6 +2091,7 @@ mod tests {
         let unrecorded_victim = VictimBisectOutcome {
             outcome: outcome(false, &["T_bystander".into(), "T_victim".into()]),
             victim_failed: None,
+            passed_tests: Vec::new(),
             failed_tests: vec!["T_bystander".to_string()],
         };
         assert_eq!(unrecorded_victim.victim_reproduced_failure("T_victim"), None);
@@ -2036,6 +2099,7 @@ mod tests {
         let recorded_victim_fail = VictimBisectOutcome {
             outcome: outcome(false, &["T_bystander".into(), "T_victim".into()]),
             victim_failed: None,
+            passed_tests: Vec::new(),
             failed_tests: vec!["T_bystander".to_string(), "T_victim".to_string()],
         };
         assert_eq!(
@@ -2065,12 +2129,14 @@ mod tests {
                             failure_message: Some("AssertionError: generic failure".to_string()),
                         },
                         victim_failed: None,
+                        passed_tests: Vec::new(),
                         failed_tests: vec!["T_bystander".to_string()],
                     });
                 }
                 Ok(VictimBisectOutcome {
                     outcome: outcome(false, seq),
                     victim_failed: Some(true),
+                    passed_tests: Vec::new(),
                     failed_tests: vec!["T_victim".to_string()],
                 })
             },
@@ -2097,6 +2163,7 @@ mod tests {
                     return Ok(VictimBisectOutcome {
                         outcome: outcome(false, seq),
                         victim_failed: None,
+                        passed_tests: Vec::new(),
                         failed_tests: vec!["T_bystander".to_string()],
                     });
                 }
@@ -2107,6 +2174,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(!victim_failed, seq),
                     victim_failed: Some(victim_failed),
+                    passed_tests: Vec::new(),
                     failed_tests: if victim_failed {
                         vec!["T_victim".to_string()]
                     } else {
@@ -2141,12 +2209,14 @@ mod tests {
                             failure_message: Some("FAILED T_bystander".to_string()),
                         },
                         victim_failed: None,
+                        passed_tests: Vec::new(),
                         failed_tests: vec!["T_bystander".to_string()],
                     });
                 }
                 Ok(VictimBisectOutcome {
                     outcome: outcome(true, seq),
                     victim_failed: Some(false),
+                    passed_tests: Vec::new(),
                     failed_tests: Vec::new(),
                 })
             },
@@ -2168,12 +2238,14 @@ mod tests {
                     return Ok(VictimBisectOutcome {
                         outcome: outcome(true, seq),
                         victim_failed: None,
+                        passed_tests: Vec::new(),
                         failed_tests: Vec::new(),
                     });
                 }
                 Ok(VictimBisectOutcome {
                     outcome: outcome(false, seq),
                     victim_failed: None,
+                    passed_tests: Vec::new(),
                     failed_tests: vec!["T_a".to_string()],
                 })
             })
@@ -2196,6 +2268,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(false, seq),
                     victim_failed: Some(false),
+                    passed_tests: Vec::new(),
                     failed_tests: Vec::new(),
                 })
             })
@@ -2228,6 +2301,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(!failed, seq),
                     victim_failed: None,
+                    passed_tests: Vec::new(),
                     failed_tests: if failed {
                         vec!["T_c".to_string()]
                     } else {
@@ -2254,6 +2328,7 @@ mod tests {
         let attr_case1 = VictimBisectOutcome {
             outcome: outcome(false, &[case1.into(), case2.into()]),
             victim_failed: None,
+            passed_tests: Vec::new(),
             failed_tests: vec![case1.to_string()],
         };
         assert_eq!(attr_case1.victim_reproduced_failure(case2), None);
@@ -2271,6 +2346,7 @@ mod tests {
                 Ok(VictimBisectOutcome {
                     outcome: outcome(!c1_failed, seq),
                     victim_failed: None,
+                    passed_tests: Vec::new(),
                     failed_tests: if c1_failed {
                         vec![case1.to_string()]
                     } else {
@@ -2282,5 +2358,170 @@ mod tests {
         .unwrap();
         assert_eq!(report.status, "inconclusive");
         assert_eq!(report.polluter, None);
+    }
+
+    #[test]
+    fn ae_rust_02_passed_tests_prevents_false_found_pair_on_auto_victim() {
+        let passed_victim = VictimBisectOutcome {
+            outcome: outcome(false, &["T_a".into(), "T_b".into()]),
+            victim_failed: None,
+            passed_tests: vec!["T_b".to_string()],
+            failed_tests: Vec::new(),
+        };
+        assert_eq!(passed_victim.victim_reproduced_failure("T_b"), Some(false));
+        assert_eq!(passed_victim.victim_reproduced_failure("T_a"), None);
+
+        // Automatic discovery (`victim: None`): `[T_a]` passes, `[T_a, T_b]` fails overall while
+        // `passed_tests` explicitly records `T_b` passing -> must return `inconclusive`, never `found_pair`.
+        let order: Vec<String> = ["T_a", "T_b", "T_c"].into_iter().map(String::from).collect();
+        let report =
+            bisect_test_order_with_victim_outcomes(&order, &BisectConfig::default(), |seq| {
+                if seq == ["T_a"] {
+                    return Ok(VictimBisectOutcome {
+                        outcome: outcome(true, seq),
+                        victim_failed: None,
+                        passed_tests: vec!["T_a".to_string()],
+                        failed_tests: Vec::new(),
+                    });
+                }
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(false, seq),
+                    victim_failed: None,
+                    passed_tests: vec!["T_a".to_string(), "T_b".to_string()],
+                    failed_tests: Vec::new(),
+                })
+            })
+            .unwrap();
+        assert_eq!(report.status, "inconclusive");
+        assert_eq!(report.victim, None);
+        assert_eq!(report.polluter, None);
+        assert!(report.minimal_order.is_empty());
+    }
+
+    #[test]
+    fn ae_rust_03_solo_failure_guard_returns_inconclusive_on_contradicting_attribution() {
+        let two_tests: Vec<String> = ["T_a", "T_victim"].into_iter().map(String::from).collect();
+
+        // 1. Explicit victim solo failure contradicted by explicit victim pass (`passed_tests` or
+        //    `victim_failed: Some(false)`) or unrelated `failed_tests` -> must return `inconclusive`,
+        //    both when prefix is non-empty and when prefix is empty.
+        for tests in [two_tests.clone(), vec!["T_victim".to_string()]] {
+            for (victim_failed, passed_tests, failed_tests) in [
+                (Some(false), Vec::new(), Vec::new()),
+                (None, vec!["T_victim".to_string()], Vec::new()),
+                (None, Vec::new(), vec!["T_unrelated".to_string()]),
+            ] {
+                let report = bisect_test_order_with_victim_outcomes(
+                    &tests,
+                    &BisectConfig {
+                        victim: Some("T_victim".to_string()),
+                        ..Default::default()
+                    },
+                    |seq| {
+                        if seq == ["T_victim"] {
+                            return Ok(VictimBisectOutcome {
+                                outcome: outcome(false, seq),
+                                victim_failed,
+                                passed_tests: passed_tests.clone(),
+                                failed_tests: failed_tests.clone(),
+                            });
+                        }
+                        Ok(VictimBisectOutcome::from_outcome(outcome(true, seq)))
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    report.status, "inconclusive",
+                    "tests={tests:?}, victim_failed={victim_failed:?}, passed={passed_tests:?}, failed={failed_tests:?}"
+                );
+                assert_eq!(report.dependency_kind, None);
+                assert!(report.state_setters.is_empty());
+                assert!(report.minimal_order.is_empty());
+            }
+        }
+
+        // 2. Auto-discovery passing-suite solo probe: `[T_a, T_victim]` passes, solo `[T_victim]`
+        //    fails with contradicting pass/unrelated failure attribution -> must return `inconclusive`.
+        for (passed_tests, failed_tests) in [
+            (vec!["T_victim".to_string()], Vec::new()),
+            (Vec::new(), vec!["T_unrelated".to_string()]),
+        ] {
+            let report = bisect_test_order_with_victim_outcomes(
+                &two_tests,
+                &BisectConfig::default(),
+                |seq| {
+                    if seq == ["T_victim"] {
+                        return Ok(VictimBisectOutcome {
+                            outcome: outcome(false, seq),
+                            victim_failed: None,
+                            passed_tests: passed_tests.clone(),
+                            failed_tests: failed_tests.clone(),
+                        });
+                    }
+                    Ok(VictimBisectOutcome::from_outcome(outcome(true, seq)))
+                },
+            )
+            .unwrap();
+            assert_eq!(report.status, "inconclusive");
+            assert_eq!(report.victim, None);
+            assert!(report.minimal_order.is_empty());
+        }
+
+        // 3. Auto-discovery binary-search solo probe: `[T_a, T_victim]` fails attributing `T_victim`,
+        //    `[T_a]` passes, then solo `[T_victim]` fails with contradicting attribution -> must
+        //    return `inconclusive`, never `standalone_failure`.
+        for (victim_failed, passed_tests, failed_tests) in [
+            (Some(false), Vec::new(), Vec::new()),
+            (None, vec!["T_victim".to_string()], Vec::new()),
+            (None, Vec::new(), vec!["T_unrelated".to_string()]),
+        ] {
+            let report = bisect_test_order_with_victim_outcomes(
+                &two_tests,
+                &BisectConfig::default(),
+                |seq| {
+                    if seq == ["T_a"] {
+                        return Ok(VictimBisectOutcome::from_outcome(outcome(true, seq)));
+                    }
+                    if seq == ["T_victim"] {
+                        return Ok(VictimBisectOutcome {
+                            outcome: outcome(false, seq),
+                            victim_failed,
+                            passed_tests: passed_tests.clone(),
+                            failed_tests: failed_tests.clone(),
+                        });
+                    }
+                    Ok(VictimBisectOutcome {
+                        outcome: outcome(false, seq),
+                        victim_failed: None,
+                        passed_tests: Vec::new(),
+                        failed_tests: vec!["T_victim".to_string()],
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(report.status, "inconclusive");
+            assert_eq!(report.victim, None);
+            assert!(report.minimal_order.is_empty());
+        }
+
+        // 4. Auto-discovery first-test solo probe `[T_a]` contradicted by `passed_tests` -> `inconclusive`.
+        let first_pass_report = bisect_test_order_with_victim_outcomes(
+            &two_tests,
+            &BisectConfig::default(),
+            |seq| {
+                if seq == ["T_a"] {
+                    return Ok(VictimBisectOutcome {
+                        outcome: outcome(false, seq),
+                        victim_failed: None,
+                        passed_tests: vec!["T_a".to_string()],
+                        failed_tests: Vec::new(),
+                    });
+                }
+                Ok(VictimBisectOutcome::from_outcome(outcome(false, seq)))
+            },
+        )
+        .unwrap();
+        assert_eq!(first_pass_report.status, "inconclusive");
+        assert_eq!(first_pass_report.victim, None);
     }
 }

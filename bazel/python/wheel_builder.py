@@ -2,7 +2,9 @@
 
 import argparse
 import base64
+import csv
 import hashlib
+import io
 import os
 import zipfile
 
@@ -16,6 +18,17 @@ def record_hash(data: bytes) -> str:
     return f"sha256={encoded}"
 
 
+def build_record(entries: dict[str, bytes], record_path: str) -> bytes:
+    """Serialize PEP 427 RECORD rows as UTF-8 CSV with fixed LF line endings."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    for arcname in sorted(entries.keys()):
+        data = entries[arcname]
+        writer.writerow([arcname, record_hash(data), str(len(data))])
+    writer.writerow([record_path, "", ""])
+    return buf.getvalue().encode("utf-8")
+
+
 def write_zip_entry(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
     zi = zipfile.ZipInfo(arcname, date_time=FIXED_ZIP_DATE_TIME)
     zi.compress_type = zipfile.ZIP_DEFLATED
@@ -23,41 +36,35 @@ def write_zip_entry(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
     zf.writestr(zi, data)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--name", required=True)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--summary", required=True)
-    parser.add_argument("--requires-python", required=True)
-    parser.add_argument("--requires-dist", action="append", default=[])
-    parser.add_argument("--provides-extra", action="append", default=[])
-    parser.add_argument("--extra-requires-dist", action="append", default=[], help="extra=requirement")
-    parser.add_argument("--entry-points", default="")
-    parser.add_argument("--src", action="append", default=[], help="arcname=filepath")
-    args = parser.parse_args()
-
-    dist_info = f"{args.name}-{args.version}.dist-info"
-    entries: dict[str, bytes] = {}
-
-    for item in args.src:
-        arcname, filepath = item.split("=", 1)
-        with open(filepath, "rb") as f:
-            entries[arcname] = f.read()
+def build_wheel(
+    output: str,
+    name: str,
+    version: str,
+    summary: str,
+    requires_python: str,
+    src_entries: dict[str, bytes],
+    requires_dist: list[str] | None = None,
+    provides_extra: list[str] | None = None,
+    extra_requires_dist: list[str] | None = None,
+    entry_points: str = "",
+) -> None:
+    """Build a deterministic pure-Python wheel from in-memory source entries."""
+    dist_info = f"{name}-{version}.dist-info"
+    entries: dict[str, bytes] = dict(src_entries)
 
     metadata_lines = [
         "Metadata-Version: 2.1",
-        f"Name: {args.name}",
-        f"Version: {args.version}",
-        f"Summary: {args.summary}",
-        f"Requires-Python: {args.requires_python}",
+        f"Name: {name}",
+        f"Version: {version}",
+        f"Summary: {summary}",
+        f"Requires-Python: {requires_python}",
     ]
-    for dep in args.requires_dist:
+    for dep in requires_dist or []:
         metadata_lines.append(f"Requires-Dist: {dep}")
 
-    provides_extras = list(args.provides_extra)
+    provides_extras = list(provides_extra or [])
     extra_deps: list[tuple[str, str]] = []
-    for item in args.extra_requires_dist:
+    for item in extra_requires_dist or []:
         extra, dep = item.split("=", 1)
         if extra not in provides_extras:
             provides_extras.append(extra)
@@ -84,21 +91,50 @@ def main() -> None:
     ).encode("utf-8")
     entries[f"{dist_info}/WHEEL"] = wheel
 
-    if args.entry_points:
-        entries[f"{dist_info}/entry_points.txt"] = (args.entry_points.strip() + "\n").encode("utf-8")
+    if entry_points:
+        entries[f"{dist_info}/entry_points.txt"] = (entry_points.strip() + "\n").encode("utf-8")
 
-    record_lines = []
-    for arcname in sorted(entries.keys()):
-        data = entries[arcname]
-        record_lines.append(f"{arcname},{record_hash(data)},{len(data)}")
     record_path = f"{dist_info}/RECORD"
-    record_lines.append(f"{record_path},,")
-    entries[record_path] = ("\n".join(record_lines) + "\n").encode("utf-8")
+    entries[record_path] = build_record(entries, record_path)
 
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    with zipfile.ZipFile(args.output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname in sorted(entries.keys()):
             write_zip_entry(zf, arcname, entries[arcname])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--summary", required=True)
+    parser.add_argument("--requires-python", required=True)
+    parser.add_argument("--requires-dist", action="append", default=[])
+    parser.add_argument("--provides-extra", action="append", default=[])
+    parser.add_argument("--extra-requires-dist", action="append", default=[], help="extra=requirement")
+    parser.add_argument("--entry-points", default="")
+    parser.add_argument("--src", action="append", default=[], help="arcname=filepath")
+    args = parser.parse_args()
+
+    src_entries: dict[str, bytes] = {}
+    for item in args.src:
+        arcname, filepath = item.split("=", 1)
+        with open(filepath, "rb") as f:
+            src_entries[arcname] = f.read()
+
+    build_wheel(
+        output=args.output,
+        name=args.name,
+        version=args.version,
+        summary=args.summary,
+        requires_python=args.requires_python,
+        src_entries=src_entries,
+        requires_dist=args.requires_dist,
+        provides_extra=args.provides_extra,
+        extra_requires_dist=args.extra_requires_dist,
+        entry_points=args.entry_points,
+    )
 
 
 if __name__ == "__main__":

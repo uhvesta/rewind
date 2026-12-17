@@ -57,6 +57,18 @@ pub fn audit_classpath(
     for loaded in &scan.classes {
         match parser::parse_class(&loaded.bytes) {
             Ok(cv) => {
+                if let Some(expected) = loaded.expected_internal_name.as_deref() {
+                    if cv.this_class.as_ref() != expected {
+                        parse_failures.push(zip_scan::InvalidClassFile {
+                            origin: loaded.source_origin.clone(),
+                            reason: format!(
+                                "class file this_class '{}' does not match classpath resource name '{expected}'",
+                                cv.this_class
+                            ),
+                        });
+                        continue;
+                    }
+                }
                 classes.push(cv);
                 origins.push(loaded.source_origin.clone());
             }
@@ -283,6 +295,38 @@ mod tests {
         let loose_upper = dir.path().join("Loose.CLASS");
         fs::write(&loose_upper, minimal_class_bytes("com/acme/Loose")).unwrap();
         let loose_report = audit_classpath(&[loose_upper], false, None, None).unwrap();
+        assert_eq!(loose_report.classes_scanned, 1);
+        assert!(!loose_report.incomplete);
+    }
+
+    #[test]
+    fn ae_stat_10_audit_classpath_reports_mismatched_this_class_and_marks_incomplete() {
+        let dir = tempdir().expect("tempdir");
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("com/acme")).unwrap();
+        fs::write(
+            classes_dir.join("com/acme/Plain.class"),
+            minimal_class_bytes("com/acme/Plain"),
+        )
+        .unwrap();
+        fs::write(
+            classes_dir.join("com/acme/Wrong.class"),
+            minimal_class_bytes("com/evil/Impostor"),
+        )
+        .unwrap();
+
+        let report = audit_classpath(&[classes_dir], false, None, None).unwrap();
+        assert_eq!(report.classes_scanned, 1);
+        assert!(report.incomplete);
+        assert_eq!(report.parse_failures.len(), 1);
+        assert!(report.parse_failures[0].origin.ends_with("Wrong.class"));
+        assert!(report.parse_failures[0].reason.contains("com/evil/Impostor"));
+        assert!(report.parse_failures[0].reason.contains("com/acme/Wrong"));
+
+        // Loose .class file with arbitrary filename still succeeds cleanly.
+        let loose = dir.path().join("Arbitrary.class");
+        fs::write(&loose, minimal_class_bytes("com/acme/Arbitrary")).unwrap();
+        let loose_report = audit_classpath(&[loose], false, None, None).unwrap();
         assert_eq!(loose_report.classes_scanned, 1);
         assert!(!loose_report.incomplete);
     }

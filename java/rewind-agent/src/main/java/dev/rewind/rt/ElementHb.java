@@ -176,6 +176,18 @@ final class ElementHb {
         return e;
     }
 
+    RewindScheduler.HbOverlayToken pushOverlay(Object e) {
+        if (e == null) {
+            return null;
+        }
+        syncSession();
+        Entry en = entries.get(e);
+        if (en == null || !en.hasFirst) {
+            return null;
+        }
+        return RewindScheduler.pushHbOverlay(sessionEpoch, en.first);
+    }
+
     /** Element left the collection without being handed to the caller (clear, remove): no edge. */
     void drop(Object e) {
         if (e == null) return;
@@ -284,9 +296,17 @@ final class ElementHb {
         }
 
         void acquire() {
-            if (clock != null && clockEpoch != 0L && clockEpoch == RewindScheduler.currentSessionEpoch()) {
-                RewindScheduler.mergeHbClock(clock);
-            }
+            RewindScheduler.mergeClock(clockEpoch, clock);
+        }
+
+        RewindScheduler.HbOverlayToken pushOverlay() {
+            return RewindScheduler.pushHbOverlay(clockEpoch, clock);
+        }
+
+        static <E> RewindScheduler.HbOverlayToken pushOverlay(Node<E> a, Node<E> b) {
+            return RewindScheduler.pushHbOverlay(
+                    a != null ? a.clockEpoch : 0L, a != null ? a.clock : null,
+                    b != null ? b.clockEpoch : 0L, b != null ? b.clock : null);
         }
     }
 
@@ -551,48 +571,42 @@ final class ElementHb {
             if (o == null || head == null) {
                 return false;
             }
-            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
-            boolean matched = false;
-            try {
-                for (Node<E> n = head; n != null; n = n.next) {
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
-                    n.acquire();
-                    if (o.equals(n.item)) {
-                        unlink(n);
-                        matched = true;
-                        return true;
-                    }
+            for (Node<E> n = head; n != null; n = n.next) {
+                boolean match;
+                RewindScheduler.HbOverlayToken overlay = n.pushOverlay();
+                try {
+                    match = o.equals(n.item);
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
                 }
-                return false;
-            } finally {
-                if (!matched) {
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
+                if (match) {
+                    unlink(n);
+                    n.acquire();
+                    return true;
                 }
             }
+            return false;
         }
 
         @Override public boolean removeLastOccurrence(Object o) {
             if (o == null || tail == null) {
                 return false;
             }
-            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
-            boolean matched = false;
-            try {
-                for (Node<E> n = tail; n != null; n = n.prev) {
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
-                    n.acquire();
-                    if (o.equals(n.item)) {
-                        unlink(n);
-                        matched = true;
-                        return true;
-                    }
+            for (Node<E> n = tail; n != null; n = n.prev) {
+                boolean match;
+                RewindScheduler.HbOverlayToken overlay = n.pushOverlay();
+                try {
+                    match = o.equals(n.item);
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
                 }
-                return false;
-            } finally {
-                if (!matched) {
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
+                if (match) {
+                    unlink(n);
+                    n.acquire();
+                    return true;
                 }
             }
+            return false;
         }
 
         @Override public boolean add(E e) {
@@ -637,19 +651,17 @@ final class ElementHb {
             if (o == null || head == null) {
                 return false;
             }
-            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
-            try {
-                for (Node<E> n = head; n != null; n = n.next) {
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
-                    n.acquire();
+            for (Node<E> n = head; n != null; n = n.next) {
+                RewindScheduler.HbOverlayToken overlay = n.pushOverlay();
+                try {
                     if (o.equals(n.item)) {
                         return true;
                     }
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
                 }
-                return false;
-            } finally {
-                RewindScheduler.restoreHbClockReadOnly(savedClock);
             }
+            return false;
         }
 
         @Override public int size() {
@@ -812,16 +824,14 @@ final class ElementHb {
                 @Override
                 @SuppressWarnings("unchecked")
                 public int compare(Node<E> a, Node<E> b) {
-                    RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
+                    RewindScheduler.HbOverlayToken overlay = Node.pushOverlay(a, b);
                     try {
-                        a.acquire();
-                        b.acquire();
                         if (comparator != null) {
                             return comparator.compare(a.item, b.item);
                         }
                         return ((Comparable<? super E>) a.item).compareTo(b.item);
                     } finally {
-                        RewindScheduler.restoreHbClockReadOnly(savedClock);
+                        RewindScheduler.popHbOverlay(overlay);
                     }
                 }
             });
@@ -847,6 +857,10 @@ final class ElementHb {
         @Override public E peek() {
             Node<E> n = pq.peek();
             return n != null ? n.item : null;
+        }
+
+        Node<E> peekNode() {
+            return pq.peek();
         }
 
         E peekAndSee() {
@@ -911,46 +925,40 @@ final class ElementHb {
             if (o == null || pq.isEmpty()) {
                 return false;
             }
-            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
-            try {
-                for (Node<E> n : pq) {
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
-                    n.acquire();
+            for (Node<E> n : pq) {
+                RewindScheduler.HbOverlayToken overlay = n.pushOverlay();
+                try {
                     if (o.equals(n.item)) {
                         return true;
                     }
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
                 }
-                return false;
-            } finally {
-                RewindScheduler.restoreHbClockReadOnly(savedClock);
             }
+            return false;
         }
 
         @Override public boolean remove(Object o) {
             if (o == null || pq.isEmpty()) {
                 return false;
             }
-            RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
-            Node<E> matchedNode = null;
-            try {
-                for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
-                    Node<E> n = it.next();
-                    RewindScheduler.restoreHbClockReadOnly(savedClock);
-                    n.acquire();
-                    if (o.equals(n.item)) {
-                        matchedNode = n;
-                        it.remove();
-                        n.linked = false;
-                        return true;
-                    }
+            for (Iterator<Node<E>> it = pq.iterator(); it.hasNext(); ) {
+                Node<E> n = it.next();
+                boolean match;
+                RewindScheduler.HbOverlayToken overlay = n.pushOverlay();
+                try {
+                    match = o.equals(n.item);
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
                 }
-                return false;
-            } finally {
-                RewindScheduler.restoreHbClockReadOnly(savedClock);
-                if (matchedNode != null) {
-                    matchedNode.acquire();
+                if (match) {
+                    it.remove();
+                    n.linked = false;
+                    n.acquire();
+                    return true;
                 }
             }
+            return false;
         }
 
         @Override public void clear() {

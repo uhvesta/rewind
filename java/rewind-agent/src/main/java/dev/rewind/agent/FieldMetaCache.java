@@ -570,6 +570,29 @@ public final class FieldMetaCache {
             String methodName,
             String descriptor
     ) {
+        return resolvesToThreadMethod(loader, ownerInternalName, methodName, descriptor);
+    }
+
+    /**
+     * Returns true when {@code INVOKEVIRTUAL ownerInternalName.methodName(descriptor)} resolves to
+     * {@code java/lang/Thread} (or {@code dev/rewind/rt/RewindThread}) rather than a subclass-defined
+     * method, and false if a subclass declares that signature or the hierarchy cannot be resolved.
+     */
+    public boolean resolvesToThreadVirtualMethod(
+            ClassLoader loader,
+            String ownerInternalName,
+            String methodName,
+            String descriptor
+    ) {
+        return resolvesToThreadMethod(loader, ownerInternalName, methodName, descriptor);
+    }
+
+    private boolean resolvesToThreadMethod(
+            ClassLoader loader,
+            String ownerInternalName,
+            String methodName,
+            String descriptor
+    ) {
         if (ownerInternalName == null || methodName == null || descriptor == null
                 || ownerInternalName.startsWith("[")) {
             return false;

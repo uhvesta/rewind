@@ -100,7 +100,8 @@ pub struct ClassAbiFingerprint {
     pub interfaces: Vec<String>,
     pub signature: Option<String>,
     pub permitted_subclasses: Vec<String>,
-    pub record_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_components: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosing_method: Option<(String, Option<(String, String)>)>,
     pub has_kotlin_metadata: bool,
@@ -743,7 +744,7 @@ struct CanonicalModuleAttr {
 struct ClassAttributes {
     signature: Option<String>,
     permitted_subclasses: Vec<String>,
-    record_components: Vec<String>,
+    record_components: Option<Vec<String>>,
     enclosing_method: Option<(String, Option<(String, String)>)>,
     hash_enclosing_method: Option<(String, Option<(String, String)>)>,
     nest_host: Option<String>,
@@ -1785,7 +1786,10 @@ fn parse_class_attributes(
                 attrs.permitted_subclasses.sort();
             }
             "Record" => {
-                attrs.record_components = parse_record_attribute(payload, cp)?;
+                if attrs.record_components.is_some() {
+                    bail!("duplicate Record attribute");
+                }
+                attrs.record_components = Some(parse_record_attribute(payload, cp)?);
             }
             "EnclosingMethod" => {
                 if payload.len() != 4 {
@@ -2515,7 +2519,13 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     feed_str_slice(&mut abi_hasher, &hash_interfaces);
     feed_opt_str(&mut abi_hasher, class_attrs.signature.as_deref());
     feed_str_slice(&mut abi_hasher, &class_attrs.permitted_subclasses);
-    feed_str_slice(&mut abi_hasher, &class_attrs.record_components);
+    match &class_attrs.record_components {
+        None => abi_hasher.update([0]),
+        Some(components) => {
+            abi_hasher.update([1]);
+            feed_str_slice(&mut abi_hasher, components);
+        }
+    }
     match &class_attrs.hash_enclosing_method {
         None => abi_hasher.update([0]),
         Some((cls, method)) => {
@@ -3343,6 +3353,7 @@ struct EffectiveClassDirs {
     uninspectable_target_projects: Vec<String>,
     uninspectable_compiler_tasks: Vec<String>,
     discovery_errors: Vec<String>,
+    layout_divergence_errors: Vec<String>,
 }
 
 fn escape_groovy_single_quoted(s: &str) -> String {
@@ -3520,17 +3531,17 @@ fn normalize_rel_dir_parts(raw: &str) -> Option<Vec<String>> {
 }
 
 fn parse_runtime_project_dirs_files(
-    clean_root: &Path,
+    build_root: &Path,
     root_file: &Path,
     nested_file: &Path,
     task_dests_file: &Path,
 ) -> Option<GradleProjectLayout> {
     let content = fs::read_to_string(root_file).ok()?;
-    let canon_root = fs::canonicalize(clean_root).unwrap_or_else(|_| lexical_absolute(clean_root));
+    let canon_root = fs::canonicalize(build_root).unwrap_or_else(|_| lexical_absolute(build_root));
     let mut layout = GradleProjectLayout {
         from_runtime: true,
-        has_settings_file: clean_root.join("settings.gradle").is_file()
-            || clean_root.join("settings.gradle.kts").is_file(),
+        has_settings_file: build_root.join("settings.gradle").is_file()
+            || build_root.join("settings.gradle.kts").is_file(),
         ..Default::default()
     };
 
@@ -3547,8 +3558,7 @@ fn parse_runtime_project_dirs_files(
                 continue;
             };
             let abs_dir = Path::new(raw_dir);
-            let norm_dir =
-                fs::canonicalize(abs_dir).unwrap_or_else(|_| lexical_absolute(abs_dir));
+            let norm_dir = canonicalize_best_effort(abs_dir);
             let Ok(rel) = norm_dir.strip_prefix(&canon_root) else {
                 if !nested {
                     layout.unresolvable_projects.insert(
@@ -4482,7 +4492,7 @@ fn runtime_task_dest_matches_dir(
     layout: &GradleProjectLayout,
     task_spec: &str,
     dir_rel: &Path,
-    clean_root: &Path,
+    build_root: &Path,
 ) -> bool {
     let Some(norm_task) = normalize_gradle_task_path(task_spec) else {
         return false;
@@ -4492,10 +4502,237 @@ fn runtime_task_dest_matches_dir(
     };
     match &rt.dest {
         RuntimeTaskDestKind::InsideRoot { rel, canon } => {
-            dir_rel == rel || canonicalize_best_effort(&clean_root.join(dir_rel)) == *canon
+            dir_rel == rel || canonicalize_best_effort(&build_root.join(dir_rel)) == *canon
         }
         RuntimeTaskDestKind::OutsideOrInvalid(_) | RuntimeTaskDestKind::Missing => false,
     }
+}
+
+fn describe_project_dir_parts(parts: Option<&Vec<String>>) -> String {
+    match parts {
+        None => "<missing>".to_string(),
+        Some(p) if p.is_empty() => ".".to_string(),
+        Some(p) => p.join("/"),
+    }
+}
+
+fn describe_runtime_task_dest(dest: &RuntimeTaskDestKind) -> String {
+    match dest {
+        RuntimeTaskDestKind::InsideRoot { rel, .. } => format!("'{}'", to_posix_path(rel)),
+        RuntimeTaskDestKind::OutsideOrInvalid(reason) => format!("<invalid: {reason}>"),
+        RuntimeTaskDestKind::Missing => "<missing>".to_string(),
+    }
+}
+
+fn reconcile_runtime_layouts(
+    inc_rt: &GradleProjectLayout,
+    clean_rt: &GradleProjectLayout,
+) -> (Vec<String>, Vec<(String, PathBuf)>) {
+    let mut errors = Vec::new();
+    let mut agreed_compiler_dests = Vec::new();
+
+    let all_projs: BTreeSet<&Vec<String>> = inc_rt
+        .project_to_dir
+        .keys()
+        .chain(clean_rt.project_to_dir.keys())
+        .collect();
+    for proj in all_projs {
+        let inc_dir = inc_rt.project_to_dir.get(proj);
+        let clean_dir = clean_rt.project_to_dir.get(proj);
+        if inc_dir != clean_dir {
+            errors.push(format!(
+                "Gradle project '{}' directory diverged between incremental ('{}') and clean ('{}')",
+                format_gradle_project_path(proj),
+                describe_project_dir_parts(inc_dir),
+                describe_project_dir_parts(clean_dir),
+            ));
+        }
+    }
+
+    let all_nested: BTreeSet<&Vec<String>> = inc_rt
+        .nested_project_to_dir
+        .keys()
+        .chain(clean_rt.nested_project_to_dir.keys())
+        .collect();
+    for proj in all_nested {
+        let inc_dir = inc_rt.nested_project_to_dir.get(proj);
+        let clean_dir = clean_rt.nested_project_to_dir.get(proj);
+        if inc_dir != clean_dir {
+            errors.push(format!(
+                "nested Gradle project '{}' directory diverged between incremental ('{}') and clean ('{}')",
+                format_gradle_project_path(proj),
+                describe_project_dir_parts(inc_dir),
+                describe_project_dir_parts(clean_dir),
+            ));
+        }
+    }
+
+    let inc_unres: BTreeSet<&Vec<String>> = inc_rt.unresolvable_projects.keys().collect();
+    let clean_unres: BTreeSet<&Vec<String>> = clean_rt.unresolvable_projects.keys().collect();
+    if inc_unres != clean_unres {
+        errors.push(format!(
+            "unresolvable Gradle project set diverged between incremental ([{}]) and clean ([{}])",
+            inc_unres
+                .iter()
+                .map(|p| format_gradle_project_path(p))
+                .collect::<Vec<_>>()
+                .join(", "),
+            clean_unres
+                .iter()
+                .map(|p| format_gradle_project_path(p))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+
+    let all_tasks: BTreeSet<&String> = inc_rt
+        .task_dests
+        .keys()
+        .chain(clean_rt.task_dests.keys())
+        .collect();
+    for task_path in all_tasks {
+        match (
+            inc_rt.task_dests.get(task_path),
+            clean_rt.task_dests.get(task_path),
+        ) {
+            (Some(inc_td), Some(clean_td)) => {
+                if inc_td.is_compiler != clean_td.is_compiler {
+                    errors.push(format!(
+                        "task '{task_path}' compiler classification diverged between incremental ({}) and clean ({})",
+                        inc_td.is_compiler, clean_td.is_compiler
+                    ));
+                    continue;
+                }
+                if !inc_td.is_compiler {
+                    continue;
+                }
+                match (&inc_td.dest, &clean_td.dest) {
+                    (
+                        RuntimeTaskDestKind::InsideRoot { rel: inc_rel, .. },
+                        RuntimeTaskDestKind::InsideRoot { rel: clean_rel, .. },
+                    ) => {
+                        if inc_rel != clean_rel {
+                            errors.push(format!(
+                                "compiler task '{task_path}' destination diverged between incremental ('{}') and clean ('{}')",
+                                to_posix_path(inc_rel),
+                                to_posix_path(clean_rel)
+                            ));
+                        } else {
+                            agreed_compiler_dests.push((task_path.clone(), clean_rel.clone()));
+                        }
+                    }
+                    (
+                        RuntimeTaskDestKind::OutsideOrInvalid(_),
+                        RuntimeTaskDestKind::OutsideOrInvalid(_),
+                    )
+                    | (RuntimeTaskDestKind::Missing, RuntimeTaskDestKind::Missing) => {}
+                    (inc_dest, clean_dest) => {
+                        errors.push(format!(
+                            "compiler task '{task_path}' destination diverged between incremental ({}) and clean ({})",
+                            describe_runtime_task_dest(inc_dest),
+                            describe_runtime_task_dest(clean_dest),
+                        ));
+                    }
+                }
+            }
+            (Some(td), None) => {
+                if td.is_compiler {
+                    errors.push(format!(
+                        "compiler task '{task_path}' runtime destination was captured for incremental build ({}) but missing in clean build",
+                        describe_runtime_task_dest(&td.dest)
+                    ));
+                }
+            }
+            (None, Some(td)) => {
+                if td.is_compiler {
+                    errors.push(format!(
+                        "compiler task '{task_path}' runtime destination was captured for clean build ({}) but missing in incremental build",
+                        describe_runtime_task_dest(&td.dest)
+                    ));
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    (errors, agreed_compiler_dests)
+}
+
+fn reconcile_task_outcomes(
+    inc_outcomes: &BTreeMap<String, String>,
+    clean_outcomes: &BTreeMap<String, String>,
+    inc_rt: Option<&GradleProjectLayout>,
+    clean_rt: Option<&GradleProjectLayout>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if inc_outcomes.is_empty() != clean_outcomes.is_empty() {
+        let missing_side = if inc_outcomes.is_empty() {
+            "incremental"
+        } else {
+            "clean"
+        };
+        errors.push(format!(
+            "{missing_side} build output omitted Gradle task outcome lines while the other invocation reported them"
+        ));
+        return errors;
+    }
+    if inc_outcomes.is_empty() {
+        return errors;
+    }
+
+    let all_tasks: BTreeSet<&String> = inc_outcomes.keys().chain(clean_outcomes.keys()).collect();
+    for task_path in all_tasks {
+        let parsed = parse_task_project_and_name(task_path);
+        let rt_compiler = [inc_rt, clean_rt].into_iter().flatten().any(|rt| {
+            normalize_gradle_task_path(task_path)
+                .and_then(|p| rt.task_dests.get(&p))
+                .is_some_and(|td| td.is_compiler)
+        });
+        let is_compiler = rt_compiler
+            || parsed
+                .as_ref()
+                .is_some_and(|(_, name)| is_direct_compiler_task_name(name));
+        let is_lifecycle = parsed
+            .as_ref()
+            .is_some_and(|(_, name)| is_class_producing_or_lifecycle_task_name(name));
+        if !is_compiler && !is_lifecycle {
+            continue;
+        }
+
+        match (inc_outcomes.get(task_path), clean_outcomes.get(task_path)) {
+            (Some(inc_o), Some(clean_o)) => {
+                let inc_skipped = matches!(inc_o.as_str(), "NO-SOURCE" | "SKIPPED");
+                let clean_skipped = matches!(clean_o.as_str(), "NO-SOURCE" | "SKIPPED");
+                if inc_skipped != clean_skipped {
+                    fn format_outcome(o: &str) -> &str {
+                        if o.is_empty() {
+                            "EXECUTED"
+                        } else {
+                            o
+                        }
+                    }
+                    errors.push(format!(
+                        "task '{task_path}' outcome diverged between incremental ({}) and clean ({})",
+                        format_outcome(inc_o),
+                        format_outcome(clean_o)
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                errors.push(format!(
+                    "task '{task_path}' ran in incremental build but was absent from clean build outcomes"
+                ));
+            }
+            (None, Some(_)) => {
+                errors.push(format!(
+                    "task '{task_path}' ran in clean build but was absent from incremental build outcomes"
+                ));
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    errors
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4580,28 +4817,89 @@ fn discover_effective_class_dirs_for_tasks(
     inc_root: &Path,
     clean_root: &Path,
     requested_tasks: &[String],
+    inc_out: &GradleInvocationOutput,
     clean_out: &GradleInvocationOutput,
-    runtime_layout: Option<&GradleProjectLayout>,
+    inc_runtime_layout: Option<&GradleProjectLayout>,
+    clean_runtime_layout: Option<&GradleProjectLayout>,
 ) -> EffectiveClassDirs {
-    let parsed_layout;
-    let layout: &GradleProjectLayout = match runtime_layout {
+    let static_clean_layout;
+    let clean_layout: &GradleProjectLayout = match clean_runtime_layout {
         Some(rt) => rt,
         None => {
-            let clean_layout = parse_gradle_settings_layout(clean_root);
-            parsed_layout = if clean_layout.has_settings_file {
-                clean_layout
+            let candidate = parse_gradle_settings_layout(clean_root);
+            static_clean_layout = if candidate.has_settings_file {
+                candidate
             } else {
                 parse_gradle_settings_layout(inc_root)
             };
-            &parsed_layout
+            &static_clean_layout
         }
+    };
+    let static_inc_layout;
+    let inc_layout: &GradleProjectLayout = match inc_runtime_layout {
+        Some(rt) => rt,
+        None => match clean_runtime_layout {
+            Some(rt) => rt,
+            None => {
+                static_inc_layout = parse_gradle_settings_layout(inc_root);
+                if static_inc_layout.has_settings_file {
+                    &static_inc_layout
+                } else {
+                    clean_layout
+                }
+            }
+        },
+    };
+
+    let inc_outcomes = parse_gradle_task_outcomes(&inc_out.stdout, &inc_out.stderr);
+    let clean_outcomes = parse_gradle_task_outcomes(&clean_out.stdout, &clean_out.stderr);
+    let mut layout_divergence_errors =
+        reconcile_task_outcomes(&inc_outcomes, &clean_outcomes, inc_runtime_layout, clean_runtime_layout);
+
+    let agreed_compiler_inside_root_dests = match (inc_runtime_layout, clean_runtime_layout) {
+        (Some(inc_rt), Some(clean_rt)) => {
+            let (errs, agreed) = reconcile_runtime_layouts(inc_rt, clean_rt);
+            layout_divergence_errors.extend(errs);
+            agreed
+        }
+        (Some(_), None) => {
+            layout_divergence_errors.push(
+                "incremental build produced runtime Gradle layout metadata while clean build did not"
+                    .to_string(),
+            );
+            Vec::new()
+        }
+        (None, None) => {
+            if inc_layout.has_settings_file
+                && clean_layout.has_settings_file
+                && (inc_layout.project_to_dir != clean_layout.project_to_dir
+                    || inc_layout.nested_project_to_dir != clean_layout.nested_project_to_dir)
+            {
+                layout_divergence_errors.push(
+                    "incremental and clean settings.gradle project layouts diverged".to_string(),
+                );
+            }
+            Vec::new()
+        }
+        (None, Some(_)) => Vec::new(),
     };
 
     let (clean_discovered, clean_discovery_errors) =
-        discover_compiled_class_dirs_with_layout(clean_root, Some(layout));
+        discover_compiled_class_dirs_with_layout(clean_root, Some(clean_layout));
     let clean_dirs: BTreeSet<PathBuf> = clean_discovered.into_iter().collect();
     let mut selected = clean_dirs.clone();
-    let clean_outcomes = parse_gradle_task_outcomes(&clean_out.stdout, &clean_out.stderr);
+    let mut agreed_dest_proj_map: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for (task_path, rel) in &agreed_compiler_inside_root_dests {
+        if dir_contains_class_files(clean_root, rel) || dir_contains_class_files(inc_root, rel) {
+            selected.insert(rel.clone());
+            if let Some((Some(tp_slice), _)) = parse_task_project_and_name(task_path) {
+                agreed_dest_proj_map.insert(
+                    rel.clone(),
+                    tp_slice.iter().map(|s| (*s).to_string()).collect(),
+                );
+            }
+        }
+    }
     let clean_task_paths: Vec<String> = clean_outcomes.keys().cloned().collect();
     let task_matchers: &[String] = if clean_task_paths.is_empty() {
         requested_tasks
@@ -4613,12 +4911,12 @@ fn discover_effective_class_dirs_for_tasks(
         matches!(
             parse_task_project_and_name(t),
             Some((Some(ref tp), _))
-                if !resolve_target_project_is_known(tp, layout, inc_root, clean_root, &clean_dirs)
+                if !resolve_target_project_is_known(tp, clean_layout, inc_root, clean_root, &clean_dirs)
         )
     });
 
     let (inc_discovered, inc_discovery_errors) =
-        discover_compiled_class_dirs_with_layout(inc_root, Some(layout));
+        discover_compiled_class_dirs_with_layout(inc_root, Some(inc_layout));
     let mut unattributed_inc_dirs = Vec::new();
     for inc_dir in inc_discovered {
         if selected.contains(&inc_dir) {
@@ -4630,19 +4928,19 @@ fn discover_effective_class_dirs_for_tasks(
 
         let attributed_proj: Option<Vec<String>> = if dir_parts.is_empty() {
             Some(Vec::new())
-        } else if let Some(proj) = layout.dir_to_project.get(&dir_parts) {
+        } else if let Some(proj) = inc_layout.dir_to_project.get(&dir_parts) {
             Some(proj.clone())
-        } else if let Some(nested_proj) = layout.nested_dir_to_project.get(&dir_parts) {
+        } else if let Some(nested_proj) = inc_layout.nested_dir_to_project.get(&dir_parts) {
             Some(nested_proj.clone())
-        } else if !layout.from_runtime
-            && layout.has_settings_file
+        } else if !inc_layout.from_runtime
+            && inc_layout.has_settings_file
             && dir_parts.as_slice() == ["buildSrc"]
             && has_gradle_build_script(inc_root, clean_root, &dir_parts)
             && !has_unmapped_target_project
         {
             Some(dir_parts.clone())
-        } else if !layout.from_runtime
-            && !layout.has_settings_file
+        } else if !inc_layout.from_runtime
+            && !inc_layout.has_settings_file
             && !has_unmapped_target_project
             && has_gradle_build_script(inc_root, clean_root, &dir_parts)
         {
@@ -4655,16 +4953,18 @@ fn discover_effective_class_dirs_for_tasks(
             Some(proj_parts) => {
                 if task_matchers.iter().any(|t| {
                     task_matches_gradle_class_dir(t, &proj_parts, &lang, &source_set)
-                        || runtime_task_dest_matches_dir(layout, t, &inc_dir, clean_root)
+                        || runtime_task_dest_matches_dir(inc_layout, t, &inc_dir, inc_root)
+                        || runtime_task_dest_matches_dir(clean_layout, t, &inc_dir, clean_root)
                 }) {
                     selected.insert(inc_dir);
                 }
             }
             None => {
                 if has_unqualified_matcher_for(task_matchers, &lang, &source_set)
-                    || task_matchers
-                        .iter()
-                        .any(|t| runtime_task_dest_matches_dir(layout, t, &inc_dir, clean_root))
+                    || task_matchers.iter().any(|t| {
+                        runtime_task_dest_matches_dir(inc_layout, t, &inc_dir, inc_root)
+                            || runtime_task_dest_matches_dir(clean_layout, t, &inc_dir, clean_root)
+                    })
                 {
                     selected.insert(inc_dir);
                 } else if dir_contains_class_files(inc_root, &inc_dir) {
@@ -4676,14 +4976,21 @@ fn discover_effective_class_dirs_for_tasks(
 
     let mut target_proj_has_inspected_dir = BTreeSet::new();
     for d in &selected {
+        if let Some(proj) = agreed_dest_proj_map.get(d) {
+            target_proj_has_inspected_dir.insert(proj.clone());
+        }
         let Some((dir_parts, _, _)) = parse_gradle_class_dir_components(d) else {
             continue;
         };
         let proj_opt = if dir_parts.is_empty() {
             Some(Vec::new())
-        } else if let Some(proj) = layout.dir_to_project.get(&dir_parts) {
+        } else if let Some(proj) = clean_layout.dir_to_project.get(&dir_parts) {
             Some(proj.clone())
-        } else if let Some(nested_proj) = layout.nested_dir_to_project.get(&dir_parts) {
+        } else if let Some(nested_proj) = clean_layout.nested_dir_to_project.get(&dir_parts) {
+            Some(nested_proj.clone())
+        } else if let Some(proj) = inc_layout.dir_to_project.get(&dir_parts) {
+            Some(proj.clone())
+        } else if let Some(nested_proj) = inc_layout.nested_dir_to_project.get(&dir_parts) {
             Some(nested_proj.clone())
         } else if has_gradle_build_script(inc_root, clean_root, &dir_parts) {
             Some(dir_parts.clone())
@@ -4704,7 +5011,7 @@ fn discover_effective_class_dirs_for_tasks(
         let skipped = matches!(outcome.as_str(), "NO-SOURCE" | "SKIPPED");
         let parsed = parse_task_project_and_name(task_path);
         let runtime_is_compiler = normalize_gradle_task_path(task_path)
-            .and_then(|p| layout.task_dests.get(&p))
+            .and_then(|p| clean_layout.task_dests.get(&p))
             .is_some_and(|rt| rt.is_compiler);
         let is_compiler = runtime_is_compiler
             || parsed
@@ -4725,7 +5032,7 @@ fn discover_effective_class_dirs_for_tasks(
                 if let Err(reason) = check_compiler_task_coverage(
                     task_path,
                     &selected,
-                    layout,
+                    clean_layout,
                     inc_root,
                     clean_root,
                     &clean_discovery_errors,
@@ -4754,7 +5061,7 @@ fn discover_effective_class_dirs_for_tasks(
                     if let Err(reason) = check_compiler_task_coverage(
                         t,
                         &selected,
-                        layout,
+                        clean_layout,
                         inc_root,
                         clean_root,
                         &clean_discovery_errors,
@@ -4765,11 +5072,11 @@ fn discover_effective_class_dirs_for_tasks(
                     }
                 }
             } else if let Some((None, task_name)) = parse_task_project_and_name(t) {
-                if is_direct_compiler_task_name(task_name) && layout.task_dests.is_empty() {
+                if is_direct_compiler_task_name(task_name) && clean_layout.task_dests.is_empty() {
                     if let Err(reason) = check_compiler_task_coverage(
                         t,
                         &selected,
-                        layout,
+                        clean_layout,
                         inc_root,
                         clean_root,
                         &clean_discovery_errors,
@@ -4781,7 +5088,7 @@ fn discover_effective_class_dirs_for_tasks(
                 }
             }
         }
-        for (task_path, rt) in &layout.task_dests {
+        for (task_path, rt) in &clean_layout.task_dests {
             if !rt.is_compiler {
                 continue;
             }
@@ -4789,7 +5096,7 @@ fn discover_effective_class_dirs_for_tasks(
             if let Err(reason) = check_compiler_task_coverage(
                 task_path,
                 &selected,
-                layout,
+                clean_layout,
                 inc_root,
                 clean_root,
                 &clean_discovery_errors,
@@ -4822,10 +5129,10 @@ fn discover_effective_class_dirs_for_tasks(
         }
     }
     if has_unqualified_compile_task {
-        for proj in layout.unresolvable_projects.keys() {
+        for proj in clean_layout.unresolvable_projects.keys() {
             targeted_projects.insert(proj.clone());
         }
-        for proj in layout.project_to_dir.keys() {
+        for proj in clean_layout.project_to_dir.keys() {
             if clean_outcomes.is_empty() {
                 targeted_projects.insert(proj.clone());
             }
@@ -4836,13 +5143,13 @@ fn discover_effective_class_dirs_for_tasks(
     let mut discovery_errors_set = BTreeSet::new();
     for tp in &targeted_projects {
         let tp_slices: Vec<&str> = tp.iter().map(String::as_str).collect();
-        if layout.unresolvable_projects.contains_key(tp)
-            || !resolve_target_project_is_known(&tp_slices, layout, inc_root, clean_root, &clean_dirs)
+        if clean_layout.unresolvable_projects.contains_key(tp)
+            || !resolve_target_project_is_known(&tp_slices, clean_layout, inc_root, clean_root, &clean_dirs)
         {
             uninspectable_set.insert(format_gradle_project_path(tp));
             continue;
         }
-        let dir_parts_opt = resolve_dir_parts_for_project(tp, layout, inc_root, clean_root);
+        let dir_parts_opt = resolve_dir_parts_for_project(tp, clean_layout, inc_root, clean_root);
         if let Some(ref dir_parts) = dir_parts_opt {
             for (err_parts, msg) in clean_discovery_errors
                 .iter()
@@ -4884,6 +5191,7 @@ fn discover_effective_class_dirs_for_tasks(
         uninspectable_target_projects: uninspectable_set.into_iter().collect(),
         uninspectable_compiler_tasks: uninspectable_tasks_set.into_iter().collect(),
         discovery_errors: discovery_errors_set.into_iter().collect(),
+        layout_divergence_errors,
     }
 }
 
@@ -5842,6 +6150,22 @@ fn build_ic_gradle_args(
     args
 }
 
+fn prepare_ic_runtime_meta(
+    prefix: &str,
+) -> Result<(TempDirGuard, (PathBuf, PathBuf, PathBuf), String)> {
+    let meta = TempDirGuard::new(prefix)?;
+    let root_map = meta.path().join("gradle-project-dirs.txt");
+    let nested_map = meta.path().join("gradle-nested-project-dirs.txt");
+    let task_dests_map = meta.path().join("gradle-task-dests.txt");
+    let init_script = meta.path().join("rewind-ic-project-dirs.init.gradle");
+    fs::write(
+        &init_script,
+        build_ic_project_dirs_init_script(&root_map, &nested_map, &task_dests_map),
+    )?;
+    let init_str = init_script.to_string_lossy().into_owned();
+    Ok((meta, (root_map, nested_map, task_dests_map), init_str))
+}
+
 /// Verify incremental compilation outputs against a clean `--rerun-tasks --no-build-cache` build
 /// using a custom/mock Gradle runner.
 pub fn verify_incremental_compilation_with<F>(
@@ -5933,18 +6257,29 @@ where
         });
     }
 
+    let explicit_mode = !explicit_class_dirs.is_empty();
+
     // Run 1 (Incremental): copy project into an isolated TempDirGuard preserving build/ & .gradle/
     // incremental state so cfg.project_dir is never mutated.
     let inc_guard = TempDirGuard::new("verify-ic-inc")?;
     copy_project_preserving_incremental_state(&cfg.project_dir, inc_guard.path())?;
-    let inc_args = build_ic_gradle_args(&cfg.tasks, &cfg.gradle_args, &[]);
+    let _inc_meta_guard: Option<TempDirGuard>;
+    let inc_runtime_layout_paths: Option<(PathBuf, PathBuf, PathBuf)>;
+    let inc_args = if !explicit_mode {
+        let (meta, paths, init_str) = prepare_ic_runtime_meta("verify-ic-inc-meta")?;
+        _inc_meta_guard = Some(meta);
+        inc_runtime_layout_paths = Some(paths);
+        build_ic_gradle_args(&cfg.tasks, &cfg.gradle_args, &["--init-script", &init_str])
+    } else {
+        _inc_meta_guard = None;
+        inc_runtime_layout_paths = None;
+        build_ic_gradle_args(&cfg.tasks, &cfg.gradle_args, &[])
+    };
     let inc_out = runner(&GradleInvocation {
         work_dir: inc_guard.path().to_path_buf(),
         args: inc_args,
     })
     .context("incremental Gradle build invocation failed")?;
-
-    let explicit_mode = !explicit_class_dirs.is_empty();
 
     // Run 2 (Clean): copy project into an isolated TempDirGuard and run with --rerun-tasks --no-build-cache.
     let clean_guard = TempDirGuard::new("verify-ic-clean")?;
@@ -5969,18 +6304,9 @@ where
     let _meta_guard: Option<TempDirGuard>;
     let runtime_layout_paths: Option<(PathBuf, PathBuf, PathBuf)>;
     let clean_args = if !explicit_mode {
-        let meta = TempDirGuard::new("verify-ic-meta")?;
-        let root_map = meta.path().join("gradle-project-dirs.txt");
-        let nested_map = meta.path().join("gradle-nested-project-dirs.txt");
-        let task_dests_map = meta.path().join("gradle-task-dests.txt");
-        let init_script = meta.path().join("rewind-ic-project-dirs.init.gradle");
-        fs::write(
-            &init_script,
-            build_ic_project_dirs_init_script(&root_map, &nested_map, &task_dests_map),
-        )?;
-        let init_str = init_script.to_string_lossy().into_owned();
+        let (meta, paths, init_str) = prepare_ic_runtime_meta("verify-ic-meta")?;
         _meta_guard = Some(meta);
-        runtime_layout_paths = Some((root_map, nested_map, task_dests_map));
+        runtime_layout_paths = Some(paths);
         build_ic_gradle_args(
             &cfg.tasks,
             &cfg.gradle_args,
@@ -6002,22 +6328,34 @@ where
     .context("clean Gradle build invocation failed")?;
 
     let effective = if !explicit_mode {
-        let runtime_layout = runtime_layout_paths
-            .as_ref()
-            .and_then(|(root_map, nested_map, task_dests_map)| {
+        let inc_runtime_layout = inc_runtime_layout_paths.as_ref().and_then(
+            |(root_map, nested_map, task_dests_map)| {
+                parse_runtime_project_dirs_files(
+                    inc_guard.path(),
+                    root_map,
+                    nested_map,
+                    task_dests_map,
+                )
+            },
+        );
+        let clean_runtime_layout = runtime_layout_paths.as_ref().and_then(
+            |(root_map, nested_map, task_dests_map)| {
                 parse_runtime_project_dirs_files(
                     clean_guard.path(),
                     root_map,
                     nested_map,
                     task_dests_map,
                 )
-            });
+            },
+        );
         discover_effective_class_dirs_for_tasks(
             inc_guard.path(),
             clean_guard.path(),
             &cfg.tasks,
+            &inc_out,
             &clean_out,
-            runtime_layout.as_ref(),
+            inc_runtime_layout.as_ref(),
+            clean_runtime_layout.as_ref(),
         )
     } else {
         let mut unique = BTreeSet::new();
@@ -6030,6 +6368,7 @@ where
             uninspectable_target_projects: Vec::new(),
             uninspectable_compiler_tasks: Vec::new(),
             discovery_errors: Vec::new(),
+            layout_divergence_errors: Vec::new(),
         }
     };
     let effective_dirs = effective.dirs;
@@ -6037,6 +6376,7 @@ where
     let uninspectable_target_projects = effective.uninspectable_target_projects;
     let uninspectable_compiler_tasks = effective.uninspectable_compiler_tasks;
     let discovery_errors = effective.discovery_errors;
+    let layout_divergence_errors = effective.layout_divergence_errors;
 
     let class_dirs_inspected: Vec<String> = effective_dirs
         .iter()
@@ -6080,6 +6420,33 @@ where
             truncated: false,
             remediations,
             summary,
+        });
+    }
+
+    if !layout_divergence_errors.is_empty() {
+        let verdict_reason = format!(
+            "incremental and clean build layouts/outcomes could not be reconciled: {}",
+            layout_divergence_errors.join("; ")
+        );
+        return Ok(VerifyIcReport {
+            clean_matches_incremental: false,
+            verdict: IcVerdict::Inconclusive,
+            verdict_reason: verdict_reason.clone(),
+            total_findings: 0,
+            scan_errors: layout_divergence_errors,
+            incremental_exit_code: inc_out.exit_code,
+            clean_exit_code: clean_out.exit_code,
+            class_dirs_inspected,
+            classes_compared: 0,
+            exact_raw_matches: 0,
+            cp_reordered_identical_count: 0,
+            findings: Vec::new(),
+            truncated: false,
+            remediations: vec![
+                "Ensure incremental and clean builds resolve identical Gradle project directories, compiler task destinations, and task execution graphs, or pass explicit `--class-dir` paths."
+                    .to_string(),
+            ],
+            summary: format!("Inconclusive: {verdict_reason}."),
         });
     }
 
@@ -11015,5 +11382,322 @@ mod tests {
         assert!(script.contains("AbstractCompile"));
         assert!(script.contains("KotlinCompile"));
         assert!(script.contains("/tmp/dests.txt"));
+    }
+
+    #[test]
+    fn ae_stat_04_empty_record_and_non_record_never_collide() {
+        let mut non_record = TestClassBuilder::new();
+        non_record.major_version = 61;
+        non_record.access_flags = 0x0031; // ACC_PUBLIC | ACC_FINAL | ACC_SUPER
+        let u_this = non_record.add_utf8("com/acme/EmptyLike");
+        let u_super = non_record.add_utf8("java/lang/Record");
+        non_record.this_class_idx = non_record.add_class(u_this);
+        non_record.super_class_idx = non_record.add_class(u_super);
+        let non_record_bytes = non_record.build();
+
+        let mut empty_record = TestClassBuilder::new();
+        empty_record.major_version = 61;
+        empty_record.access_flags = 0x0031;
+        let u_this_2 = empty_record.add_utf8("com/acme/EmptyLike");
+        let u_super_2 = empty_record.add_utf8("java/lang/Record");
+        let u_record = empty_record.add_utf8("Record");
+        empty_record.this_class_idx = empty_record.add_class(u_this_2);
+        empty_record.super_class_idx = empty_record.add_class(u_super_2);
+        empty_record
+            .class_attrs
+            .push((u_record, 0u16.to_be_bytes().to_vec()));
+        let empty_record_bytes = empty_record.build();
+
+        let non_record_fp = fingerprint_class_bytes(&non_record_bytes).unwrap();
+        let empty_record_fp = fingerprint_class_bytes(&empty_record_bytes).unwrap();
+
+        assert_eq!(non_record_fp.record_components, None);
+        assert_eq!(empty_record_fp.record_components, Some(Vec::new()));
+        assert_ne!(non_record_fp.abi_sha256, empty_record_fp.abi_sha256);
+
+        let diff = compare_class_fingerprints(
+            "EmptyLike.class",
+            "java",
+            &non_record_fp,
+            &empty_record_fp,
+        )
+        .expect("absent Record attribute vs zero-component Record attribute must diverge");
+        assert_eq!(diff.kind, IcDiscrepancyKind::AbiMismatch);
+        assert!(
+            diff.details
+                .iter()
+                .any(|d| d.contains("Record components differ")),
+            "{:?}",
+            diff.details
+        );
+
+        let inc_dir = tempdir().unwrap();
+        let clean_dir = tempdir().unwrap();
+        let rel = "build/classes/java/main/com/acme/EmptyLike.class";
+        fs::create_dir_all(inc_dir.path().join(rel).parent().unwrap()).unwrap();
+        fs::create_dir_all(clean_dir.path().join(rel).parent().unwrap()).unwrap();
+        fs::write(inc_dir.path().join(rel), &non_record_bytes).unwrap();
+        fs::write(clean_dir.path().join(rel), &empty_record_bytes).unwrap();
+        let tree_cmp =
+            compare_compiled_trees(inc_dir.path(), clean_dir.path(), &[], 16).unwrap();
+        assert_eq!(tree_cmp.total_findings, 1);
+        assert_eq!(tree_cmp.findings[0].kind, IcDiscrepancyKind::AbiMismatch);
+    }
+
+    #[test]
+    fn ae_stat_03_reconciles_runtime_task_dests_and_outcomes_across_both_invocations() {
+        let app_bytes = build_sample_class(false, 10, 42, "main", "()V", &[], None);
+        let stale_bytes = build_sample_class(false, 10, 99, "stale", "()V", &[], None);
+
+        let extract_init_targets = |inv: &GradleInvocation| -> Option<(PathBuf, PathBuf)> {
+            let pos = inv.args.iter().position(|a| a == "--init-script")?;
+            let script = fs::read_to_string(&inv.args[pos + 1]).unwrap();
+            let root_marker = "new File(isRoot ? '";
+            let r_start = script.find(root_marker).unwrap() + root_marker.len();
+            let r_end = script[r_start..].find('\'').unwrap() + r_start;
+            let dest_marker = "def destTarget = new File('";
+            let d_start = script.find(dest_marker).unwrap() + dest_marker.len();
+            let d_end = script[d_start..].find('\'').unwrap() + d_start;
+            Some((
+                PathBuf::from(&script[r_start..r_end]),
+                PathBuf::from(&script[d_start..d_end]),
+            ))
+        };
+        let write_class = |base: &Path, rel: &str, bytes: &[u8]| {
+            let p = base.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        };
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle"), "include ':app'\n").unwrap();
+        fs::create_dir_all(proj.path().join("app")).unwrap();
+        fs::write(proj.path().join("app/build.gradle"), "// app\n").unwrap();
+        let cfg = VerifyIcConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app:compileJava".to_string()],
+            ..Default::default()
+        };
+
+        // 1. Incremental invocation MUST receive `--init-script` without `--rerun-tasks`.
+        //    When both invocations agree on custom destination `app/custom-classes`, classes are
+        //    compared there (detecting drift and matching cleanly).
+        write_class(
+            proj.path(),
+            "app/custom-classes/com/acme/App.class",
+            &stale_bytes,
+        );
+        let rep_custom_diverged = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv)
+                .expect("both incremental and clean runs must receive --init-script");
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            fs::write(
+                root_out,
+                format!(
+                    ":\t{}\n:app\t{}\n",
+                    inv.work_dir.display(),
+                    inv.work_dir.join("app").display()
+                ),
+            )?;
+            fs::write(
+                dests_out,
+                format!(
+                    ":app:compileJava\t{}\t1\n",
+                    inv.work_dir.join("app/custom-classes").display()
+                ),
+            )?;
+            let clean_run = inv.args.iter().any(|a| a == "--rerun-tasks");
+            if clean_run {
+                write_class(
+                    &inv.work_dir,
+                    "app/custom-classes/com/acme/App.class",
+                    &app_bytes,
+                );
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: if clean_run {
+                    "> Task :app:compileJava\nBUILD SUCCESSFUL\n"
+                } else {
+                    "> Task :app:compileJava UP-TO-DATE\nBUILD SUCCESSFUL\n"
+                }
+                .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_custom_diverged.verdict, IcVerdict::Diverged);
+        assert_eq!(
+            rep_custom_diverged.findings[0].relative_class_path,
+            "app/custom-classes/com/acme/App.class"
+        );
+
+        write_class(
+            proj.path(),
+            "app/custom-classes/com/acme/App.class",
+            &app_bytes,
+        );
+        let rep_custom_match = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv).unwrap();
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            fs::write(
+                root_out,
+                format!(
+                    ":\t{}\n:app\t{}\n",
+                    inv.work_dir.display(),
+                    inv.work_dir.join("app").display()
+                ),
+            )?;
+            fs::write(
+                dests_out,
+                format!(
+                    ":app:compileJava\t{}\t1\n",
+                    inv.work_dir.join("app/custom-classes").display()
+                ),
+            )?;
+            let clean_run = inv.args.iter().any(|a| a == "--rerun-tasks");
+            if clean_run {
+                write_class(
+                    &inv.work_dir,
+                    "app/custom-classes/com/acme/App.class",
+                    &app_bytes,
+                );
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: if clean_run {
+                    "> Task :app:compileJava\nBUILD SUCCESSFUL\n"
+                } else {
+                    "> Task :app:compileJava UP-TO-DATE\nBUILD SUCCESSFUL\n"
+                }
+                .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_custom_match.verdict, IcVerdict::Match);
+        assert_eq!(rep_custom_match.classes_compared, 1);
+
+        // 2. Divergent runtime task destinations (`inc-classes` vs `clean-classes`) -> Inconclusive.
+        write_class(
+            proj.path(),
+            "app/inc-classes/com/acme/App.class",
+            &app_bytes,
+        );
+        let rep_dest_diverge = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv).unwrap();
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            fs::write(
+                root_out,
+                format!(
+                    ":\t{}\n:app\t{}\n",
+                    inv.work_dir.display(),
+                    inv.work_dir.join("app").display()
+                ),
+            )?;
+            let clean_run = inv.args.iter().any(|a| a == "--rerun-tasks");
+            let dest_rel = if clean_run {
+                write_class(
+                    &inv.work_dir,
+                    "app/clean-classes/com/acme/App.class",
+                    &app_bytes,
+                );
+                "app/clean-classes"
+            } else {
+                "app/inc-classes"
+            };
+            fs::write(
+                dests_out,
+                format!(":app:compileJava\t{}\t1\n", inv.work_dir.join(dest_rel).display()),
+            )?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_dest_diverge.verdict, IcVerdict::Inconclusive);
+        assert!(!rep_dest_diverge.clean_matches_incremental);
+        assert!(
+            rep_dest_diverge.verdict_reason.contains("app/inc-classes")
+                && rep_dest_diverge.verdict_reason.contains("app/clean-classes"),
+            "{}",
+            rep_dest_diverge.verdict_reason
+        );
+
+        // 3. Divergent runtime project layouts -> Inconclusive.
+        let rep_proj_diverge = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv).unwrap();
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            let clean_run = inv.args.iter().any(|a| a == "--rerun-tasks");
+            let app_dir = if clean_run { "app-clean" } else { "app" };
+            fs::create_dir_all(inv.work_dir.join(app_dir))?;
+            fs::write(
+                root_out,
+                format!(
+                    ":\t{}\n:app\t{}\n",
+                    inv.work_dir.display(),
+                    inv.work_dir.join(app_dir).display()
+                ),
+            )?;
+            fs::write(
+                dests_out,
+                format!(
+                    ":app:compileJava\t{}\t1\n",
+                    inv.work_dir.join("app/build/classes/java/main").display()
+                ),
+            )?;
+            if clean_run {
+                write_class(
+                    &inv.work_dir,
+                    "app/build/classes/java/main/com/acme/App.class",
+                    &app_bytes,
+                );
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :app:compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_proj_diverge.verdict, IcVerdict::Inconclusive);
+        assert!(
+            rep_proj_diverge.verdict_reason.contains(":app")
+                && rep_proj_diverge.verdict_reason.contains("app-clean"),
+            "{}",
+            rep_proj_diverge.verdict_reason
+        );
+
+        // 4. Divergent task outcomes (incremental executed / UP-TO-DATE while clean NO-SOURCE) -> Inconclusive.
+        write_class(
+            proj.path(),
+            "app/build/classes/java/main/com/acme/App.class",
+            &app_bytes,
+        );
+        let rep_outcome_diverge = verify_incremental_compilation_with(&cfg, |inv| {
+            let clean_run = inv.args.iter().any(|a| a == "--rerun-tasks");
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: if clean_run {
+                    "> Task :app:compileJava NO-SOURCE\nBUILD SUCCESSFUL\n"
+                } else {
+                    "> Task :app:compileJava\nBUILD SUCCESSFUL\n"
+                }
+                .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(rep_outcome_diverge.verdict, IcVerdict::Inconclusive);
+        assert!(
+            rep_outcome_diverge
+                .verdict_reason
+                .contains(":app:compileJava")
+                && rep_outcome_diverge.verdict_reason.contains("NO-SOURCE"),
+            "{}",
+            rep_outcome_diverge.verdict_reason
+        );
     }
 }

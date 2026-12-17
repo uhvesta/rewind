@@ -35,11 +35,23 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
 
     @Override
     public void purgeCancelledFutures() {
+        boolean headChanged = false;
         lock.lock();
         try {
+            ElementHb.Node<E> oldHead = q.peekNode();
             q.purgeCancelledFutures();
+            if (q.peekNode() != oldHead) {
+                leader = null;
+                if (q.peekNode() != null) {
+                    available.signal();
+                }
+                headChanged = true;
+            }
         } finally {
             unlockIfHeld();
+            if (headChanged) {
+                notifyHeadChangeListeners();
+            }
         }
     }
 
@@ -108,23 +120,30 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         }
     }
 
+    private long getDelayNanosWithOverlay(ElementHb.Node<E> node) {
+        RewindScheduler.HbOverlayToken overlay = node.pushOverlay();
+        try {
+            return node.item.getDelay(TimeUnit.NANOSECONDS);
+        } finally {
+            RewindScheduler.popHbOverlay(overlay);
+        }
+    }
+
     /**
      * Returns the remaining delay (clamped to {@code >= 0}) of the earliest entry,
      * or {@link Long#MIN_VALUE} when the queue is empty, without leaving an HB edge
      * on the peeking thread.
      */
     long peekDelayNanos() {
-        RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
         lock.lock();
         try {
-            E first = q.peekAndSee();
+            ElementHb.Node<E> first = q.peekNode();
             if (first == null) {
                 return Long.MIN_VALUE;
             }
-            return Math.max(0L, first.getDelay(TimeUnit.NANOSECONDS));
+            return Math.max(0L, getDelayNanosWithOverlay(first));
         } finally {
             unlockIfHeld();
-            RewindScheduler.restoreHbClockReadOnly(savedClock);
         }
     }
 
@@ -163,8 +182,8 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
     public E poll() {
         lock.lock();
         try {
-            E first = q.peekAndSee();
-            if (first == null || first.getDelay(TimeUnit.NANOSECONDS) > 0L) {
+            ElementHb.Node<E> first = q.peekNode();
+            if (first == null || getDelayNanosWithOverlay(first) > 0L) {
                 return null;
             }
             return q.poll();
@@ -178,11 +197,11 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         lock.lockInterruptibly();
         try {
             for (;;) {
-                E first = q.peekAndSee();
+                ElementHb.Node<E> first = q.peekNode();
                 if (first == null) {
                     available.await();
                 } else {
-                    long delay = first.getDelay(TimeUnit.NANOSECONDS);
+                    long delay = getDelayNanosWithOverlay(first);
                     if (delay <= 0L) {
                         return q.poll();
                     }
@@ -216,7 +235,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         lock.lockInterruptibly();
         try {
             for (;;) {
-                E first = q.peekAndSee();
+                ElementHb.Node<E> first = q.peekNode();
                 if (first == null) {
                     if (nanos <= 0L) {
                         return null;
@@ -226,7 +245,7 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
                     }
                     nanos = available.awaitNanos(nanos);
                 } else {
-                    long delay = first.getDelay(TimeUnit.NANOSECONDS);
+                    long delay = getDelayNanosWithOverlay(first);
                     if (delay <= 0L) {
                         return q.poll();
                     }
@@ -314,19 +333,24 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         if (o == null) {
             return false;
         }
+        boolean headChanged = false;
         lock.lock();
         try {
-            E oldHead = q.peek();
+            ElementHb.Node<E> oldHead = q.peekNode();
             boolean removed = q.remove(o);
-            if (removed && q.peek() != oldHead) {
+            if (removed && q.peekNode() != oldHead) {
                 leader = null;
-                if (q.peek() != null) {
+                if (q.peekNode() != null) {
                     available.signal();
                 }
+                headChanged = true;
             }
             return removed;
         } finally {
             unlockIfHeld();
+            if (headChanged) {
+                notifyHeadChangeListeners();
+            }
         }
     }
 
@@ -343,17 +367,22 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         if (node == null) {
             return;
         }
+        boolean headChanged = false;
         lock.lock();
         try {
-            E oldHead = q.peek();
-            if (q.removeNode(node) && q.peek() != oldHead) {
+            ElementHb.Node<E> oldHead = q.peekNode();
+            if (q.removeNode(node) && q.peekNode() != oldHead) {
                 leader = null;
-                if (q.peek() != null) {
+                if (q.peekNode() != null) {
                     available.signal();
                 }
+                headChanged = true;
             }
         } finally {
             unlockIfHeld();
+            if (headChanged) {
+                notifyHeadChangeListeners();
+            }
         }
     }
 
@@ -371,32 +400,52 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> implement
         if (maxElements <= 0) {
             return 0;
         }
+        boolean headChanged = false;
         lock.lock();
         try {
+            ElementHb.Node<E> oldHead = q.peekNode();
             int n = 0;
             while (n < maxElements) {
-                E first = q.peekAndSee();
-                if (first == null || first.getDelay(TimeUnit.NANOSECONDS) > 0L) {
+                ElementHb.Node<E> first = q.peekNode();
+                if (first == null || getDelayNanosWithOverlay(first) > 0L) {
                     break;
                 }
-                c.add(first);
-                q.poll();
+                E polled = q.poll();
+                if (polled == null) {
+                    break;
+                }
+                c.add(polled);
                 n++;
+            }
+            if (n > 0 && q.peekNode() != oldHead) {
+                leader = null;
+                if (q.peekNode() != null) {
+                    available.signal();
+                }
+                headChanged = true;
             }
             return n;
         } finally {
             unlockIfHeld();
+            if (headChanged) {
+                notifyHeadChangeListeners();
+            }
         }
     }
 
     @Override
     public void clear() {
+        boolean headChanged = false;
         lock.lock();
         try {
+            headChanged = !q.isEmpty();
             leader = null;
             q.clear();
         } finally {
             unlockIfHeld();
+            if (headChanged) {
+                notifyHeadChangeListeners();
+            }
         }
     }
 

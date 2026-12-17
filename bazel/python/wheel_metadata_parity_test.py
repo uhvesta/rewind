@@ -2,13 +2,21 @@
 
 import base64
 import configparser
+import csv
 import email.parser
 import hashlib
+import io
 import os
 import sys
+import tempfile
 import tomllib
 import unittest
 import zipfile
+
+try:
+    from bazel.python import wheel_builder
+except ImportError:
+    import wheel_builder
 
 
 def _record_hash(data: bytes) -> str:
@@ -17,9 +25,42 @@ def _record_hash(data: bytes) -> str:
     return f"sha256={encoded}"
 
 
+def _parse_record_csv(record_raw: str) -> dict[str, tuple[str, str]]:
+    recorded_entries: dict[str, tuple[str, str]] = {}
+    reader = csv.reader(io.StringIO(record_raw, newline=""))
+    for row in reader:
+        if not row:
+            continue
+        arcname, digest, size_str = row
+        recorded_entries[arcname] = (digest, size_str)
+    return recorded_entries
+
+
 class WheelMetadataParityTest(unittest.TestCase):
     WHEEL_PATH: str = ""
     PYPROJECT_PATH: str = ""
+
+    def _assert_wheel_record_roundtrip(self, wheel_path: str, dist_info: str) -> str:
+        with zipfile.ZipFile(wheel_path, "r") as zf:
+            names = zf.namelist()
+            record_path = f"{dist_info}/RECORD"
+            self.assertIn(record_path, names)
+            record_raw = zf.read(record_path).decode("utf-8")
+            self.assertNotIn("\r\n", record_raw, "RECORD must use LF line endings")
+            recorded_entries = _parse_record_csv(record_raw)
+
+            self.assertEqual(set(recorded_entries.keys()), set(names))
+            self.assertEqual(recorded_entries[record_path], ("", ""))
+            for arcname in names:
+                if arcname == record_path:
+                    continue
+                data = zf.read(arcname)
+                self.assertEqual(
+                    recorded_entries[arcname],
+                    (_record_hash(data), str(len(data))),
+                    f"RECORD mismatch for {arcname}",
+                )
+            return record_raw
 
     def test_wheel_metadata_matches_pyproject_toml(self) -> None:
         self.assertTrue(os.path.isfile(self.WHEEL_PATH), f"Missing wheel: {self.WHEEL_PATH}")
@@ -94,26 +135,28 @@ class WheelMetadataParityTest(unittest.TestCase):
             self.assertIn("Root-Is-Purelib: true\n", wheel_raw)
             self.assertIn("Tag: py3-none-any\n", wheel_raw)
 
-            record_path = f"{dist_info}/RECORD"
-            record_lines = [
-                line for line in zf.read(record_path).decode("utf-8").splitlines() if line.strip()
-            ]
-            recorded_entries: dict[str, tuple[str, str]] = {}
-            for line in record_lines:
-                arcname, digest, size_str = line.split(",", 2)
-                recorded_entries[arcname] = (digest, size_str)
+        self._assert_wheel_record_roundtrip(self.WHEEL_PATH, dist_info)
 
-            self.assertEqual(set(recorded_entries.keys()), set(names))
-            self.assertEqual(recorded_entries[record_path], ("", ""))
-            for arcname in names:
-                if arcname == record_path:
-                    continue
-                data = zf.read(arcname)
-                self.assertEqual(
-                    recorded_entries[arcname],
-                    (_record_hash(data), str(len(data))),
-                    f"RECORD mismatch for {arcname}",
-                )
+    def test_wheel_record_csv_quotes_comma_filenames_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wheel_path = os.path.join(tmpdir, "sample_pkg-0.1.0-py3-none-any.whl")
+            wheel_builder.build_wheel(
+                output=wheel_path,
+                name="sample_pkg",
+                version="0.1.0",
+                summary="Comma filename roundtrip test",
+                requires_python=">=3.10",
+                src_entries={
+                    "sample_pkg/__init__.py": b"__version__ = '0.1.0'\n",
+                    "sample_pkg/data,v1.txt": b"alpha,beta\n",
+                    "sample_pkg/sub,dir/file,2.bin": b"\x00\x01\x02\x03",
+                },
+            )
+            record_raw = self._assert_wheel_record_roundtrip(
+                wheel_path, "sample_pkg-0.1.0.dist-info"
+            )
+            self.assertIn('"sample_pkg/data,v1.txt",sha256=', record_raw)
+            self.assertIn('"sample_pkg/sub,dir/file,2.bin",sha256=', record_raw)
 
 
 if __name__ == "__main__":

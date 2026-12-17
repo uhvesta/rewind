@@ -1967,6 +1967,9 @@ static void rewind_trace_emit_fd_resolved(uint8_t opcode,
             follow_last = false;
         }
 #endif
+        if ((oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+            follow_last = false;
+        }
         resolved = rewind_resolve_for_emit(effective_req, follow_last, target_buf, sizeof(target_buf));
     }
     rewind_trace_emit_pair(opcode, effective_req, resolved);
@@ -2002,6 +2005,18 @@ static inline uint8_t rewind_fopen_opcode(const char *mode) {
         return (uint8_t)REWIND_TRACE_OP_OPEN_WRITE;
     }
     return (uint8_t)REWIND_TRACE_OP_FOPEN;
+}
+
+static inline int rewind_fopen_oflag(const char *mode) {
+    if (mode == NULL || mode[0] != 'w') {
+        return 0;
+    }
+    for (const char *p = mode + 1; *p != '\0' && *p != ','; p++) {
+        if (*p == 'x') {
+            return O_CREAT | O_EXCL;
+        }
+    }
+    return 0;
 }
 
 #if defined(__APPLE__)
@@ -2134,7 +2149,8 @@ static FILE *rewind_fopen(const char *path, const char *mode) {
         int saved_errno = errno;
         t_in_hook = 1;
         int fd = (fp != NULL) ? fileno(fp) : -1;
-        rewind_trace_emit_fd_resolved(rewind_fopen_opcode(mode), effective_req, fd, 0);
+        rewind_trace_emit_fd_resolved(
+            rewind_fopen_opcode(mode), effective_req, fd, rewind_fopen_oflag(mode));
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2156,7 +2172,8 @@ static FILE *rewind_fopen_plain(const char *path, const char *mode) {
         int saved_errno = errno;
         t_in_hook = 1;
         int fd = (fp != NULL) ? fileno(fp) : -1;
-        rewind_trace_emit_fd_resolved(rewind_fopen_opcode(mode), effective_req, fd, 0);
+        rewind_trace_emit_fd_resolved(
+            rewind_fopen_opcode(mode), effective_req, fd, rewind_fopen_oflag(mode));
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2354,7 +2371,8 @@ FILE *fopen(const char *path, const char *mode) {
         int saved_errno = errno;
         t_in_hook = 1;
         int fd = (fp != NULL) ? fileno(fp) : -1;
-        rewind_trace_emit_fd_resolved(rewind_fopen_opcode(mode), effective_req, fd, 0);
+        rewind_trace_emit_fd_resolved(
+            rewind_fopen_opcode(mode), effective_req, fd, rewind_fopen_oflag(mode));
         t_in_hook = 0;
         errno = saved_errno;
     }
@@ -2488,7 +2506,8 @@ FILE *fopen64(const char *path, const char *mode) {
         int saved_errno = errno;
         t_in_hook = 1;
         int fd = (fp != NULL) ? fileno(fp) : -1;
-        rewind_trace_emit_fd_resolved(rewind_fopen_opcode(mode), effective_req, fd, 0);
+        rewind_trace_emit_fd_resolved(
+            rewind_fopen_opcode(mode), effective_req, fd, rewind_fopen_oflag(mode));
         t_in_hook = 0;
         errno = saved_errno;
     }

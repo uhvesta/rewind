@@ -11,10 +11,12 @@ import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -1086,6 +1088,267 @@ class RewindHermeticityAndCleanupWave1Test {
                     RewindJson.asString(it["inputPath"]) == "ac01/keep.txt"
             },
             "RewindAuditService live traceTaskIo must allow matched ac01/keep.txt: $reportUndeclared"
+        )
+    }
+
+    abstract class AnnotatedOutputDirTask : DefaultTask() {
+        @get:OutputDirectory
+        abstract val outDir: DirectoryProperty
+    }
+
+    @Test fun `AE-GBN-01 pre-execution input snapshots survive symlink retargeting, deletion, and file-to-dir mutation`() {
+        val usedFile = write("ae01/used.txt")
+        val allowedTarget = write("ae01/allowed.txt")
+        val secretTarget = write("ae01-secret/secret.txt")
+        val deletedInput = write("ae01/will-delete.txt")
+        val fileToDirInput = write("ae01/file-to-dir")
+
+        val symInput = root.resolve("ae01/link.txt").apply { parentFile.mkdirs() }
+        Files.createSymbolicLink(symInput.toPath(), allowedTarget.toPath())
+
+        val task = project.tasks.register("ae01MutateTask").get().apply {
+            inputs.files(usedFile, symInput, deletedInput, fileToDirInput)
+            doLast {}
+        }
+
+        // Capture immutable pre-execution snapshot before execution mutates the filesystem.
+        val preSnapshot = auditor.collectEffectiveTaskInputs(task)
+
+        // Mutate inputs mid-execution:
+        // 1) Retarget declared symlink input from allowed.txt -> secret.txt
+        Files.delete(symInput.toPath())
+        Files.createSymbolicLink(symInput.toPath(), secretTarget.toPath())
+        // 2) Delete declared unused input file
+        assertTrue(deletedInput.delete())
+        // 3) Replace declared regular file with a directory containing an undeclared child
+        assertTrue(fileToDirInput.delete())
+        assertTrue(fileToDirInput.mkdirs())
+        val spawnedSecretChild = fileToDirInput.resolve("spawned.txt").apply { writeText("hidden-in-dir") }
+
+        val outcomes = mapOf(
+            task.path to RewindHermeticityAuditor.CacheTaskOutcome(task.path, "EXECUTED", false, emptyList())
+        )
+        val findingsList = auditor.analyzeUndeclaredInputs(
+            tasks = listOf(task),
+            rootDir = root,
+            tracedFiles = mapOf(
+                task.path to setOf(
+                    usedFile.toPath(),
+                    symInput.toPath(),
+                    spawnedSecretChild.toPath()
+                )
+            ),
+            tracedEnv = emptyMap(),
+            tracedSysProps = emptyMap(),
+            taskOutcomes = outcomes,
+            precomputedEffectiveInputs = mapOf(task.path to preSnapshot)
+        )
+
+        val undeclared = findingsList.filter { it.kind == "undeclared_file_input" }.mapNotNull { it.inputPath }.toSet()
+        val unused = findingsList.filter { it.kind == "unused_declared_input" }.mapNotNull { it.inputPath }.toSet()
+
+        assertTrue("ae01-secret/secret.txt" in undeclared, "Expected retargeted symlink secret in $undeclared")
+        assertTrue("ae01/file-to-dir/spawned.txt" in undeclared, "Expected file-to-dir child in $undeclared")
+        assertFalse("ae01/used.txt" in undeclared, "Used declared input must not be flagged: $undeclared")
+        assertTrue("ae01/allowed.txt" in unused, "Original symlink target must be unused in $unused")
+        assertTrue("ae01/will-delete.txt" in unused, "Deleted declared input must still be reported unused in $unused")
+        assertTrue("ae01/file-to-dir" in unused, "File replaced by dir must still be reported unused in $unused")
+
+        // Also verify end-to-end RewindAuditService captures pre-execution snapshots in beforeExecute.
+        val used2 = write("ae01-svc/used.txt")
+        val allowed2 = write("ae01-svc/allowed.txt")
+        val secret2 = write("ae01-svc-secret/secret.txt")
+        val fileToDir2 = write("ae01-svc/file-to-dir")
+        val sym2 = root.resolve("ae01-svc/link.txt").apply { parentFile.mkdirs() }
+        Files.createSymbolicLink(sym2.toPath(), allowed2.toPath())
+
+        val svcReport = temp.resolve("ae01-service-report.json")
+        val svcTask = project.tasks.register("ae01ServiceMutateTask").get().apply {
+            inputs.files(used2, sym2, fileToDir2)
+            doLast {
+                RewindTaskIoObserver.recordRead(used2.toPath())
+                Files.delete(sym2.toPath())
+                Files.createSymbolicLink(sym2.toPath(), secret2.toPath())
+                RewindTaskIoObserver.recordRead(sym2.toPath())
+                assertTrue(fileToDir2.delete())
+                assertTrue(fileToDir2.mkdirs())
+                val child2 = fileToDir2.resolve("child.txt").apply { writeText("secret") }
+                RewindTaskIoObserver.recordRead(child2.toPath())
+            }
+        }
+        val service = project.gradle.sharedServices.registerIfAbsent("auditAe01", RewindAuditService::class.java) {
+            parameters.rootDir.set(root)
+            parameters.reportFile.set(svcReport)
+            parameters.passiveMode.set(true)
+            parameters.traceTaskIo.set(true)
+            parameters.maxWorkerCount.set(1)
+        }.get()
+        val listeners = attachServiceToMockGraph(service, listOf(svcTask))
+        listeners.forEach { it.beforeExecute(svcTask) }
+        svcTask.actions.forEach { it.execute(svcTask) }
+        listeners.forEach { it.afterExecute(svcTask, svcTask.state) }
+        service.close()
+
+        val reportObj = RewindJson.asObject(RewindJson.parse(svcReport.readText()))
+        val reportUndeclared = RewindJson.asArray(reportObj["undeclaredInputs"]).map { RewindJson.asObject(it) }
+        val svcUndeclaredPaths = reportUndeclared
+            .filter {
+                RewindJson.asString(it["taskPath"]) == svcTask.path &&
+                    RewindJson.asString(it["kind"]) == "undeclared_file_input"
+            }
+            .mapNotNull { RewindJson.asString(it["inputPath"]) }
+            .toSet()
+        assertTrue("ae01-svc-secret/secret.txt" in svcUndeclaredPaths, "$svcUndeclaredPaths")
+        assertTrue("ae01-svc/file-to-dir/child.txt" in svcUndeclaredPaths, "$svcUndeclaredPaths")
+        assertFalse("ae01-svc/used.txt" in svcUndeclaredPaths, "$svcUndeclaredPaths")
+    }
+
+    @Test fun `AE-GBN-02 backslash filenames containing dot-gradle or dot-rewind are not suppressed on Unix`() {
+        assumeTrue(File.separatorChar == '/', "Literal backslash path components are Unix-specific")
+
+        val used = write("src/used.txt")
+        val backslashGradleSecret = write("src/.gradle\\secret.txt")
+        val backslashRewindSecret = write("src/.rewind\\secret.txt")
+        val backslashBuildTmpSecret = write("src/build\\tmp.txt")
+
+        // Real excluded Gradle / Rewind / build temp directories must remain excluded.
+        val realGradleCache = write(".gradle/caches/entry.bin")
+        val realRewindRun = write(".rewind-rt/runs/run.json")
+        val realBuildTmp = write("build/tmp/compile/tmp.txt")
+        val realBuildKotlin = write("sub/build/kotlin/k.bin")
+        val realBuildReports = write("build/reports/rewind/report.json")
+        val realBuildRewind = write("build/rewind/meta.json")
+
+        val task = project.tasks.register("ae02BackslashTask").get().apply {
+            inputs.files(used)
+            doLast {}
+        }
+
+        val traced = setOf(
+            used.toPath(),
+            backslashGradleSecret.toPath(),
+            backslashRewindSecret.toPath(),
+            backslashBuildTmpSecret.toPath(),
+            realGradleCache.toPath(),
+            realRewindRun.toPath(),
+            realBuildTmp.toPath(),
+            realBuildKotlin.toPath(),
+            realBuildReports.toPath(),
+            realBuildRewind.toPath()
+        )
+        val undeclared = findings(task, traced)
+            .filter { it.kind == "undeclared_file_input" }
+            .mapNotNull { it.inputPath }
+            .toSet()
+
+        assertTrue("src/.gradle\\secret.txt" in undeclared, "Expected src/.gradle\\secret.txt flagged: $undeclared")
+        assertTrue("src/.rewind\\secret.txt" in undeclared, "Expected src/.rewind\\secret.txt flagged: $undeclared")
+        assertTrue("src/build\\tmp.txt" in undeclared, "Expected src/build\\tmp.txt flagged: $undeclared")
+        assertFalse(".gradle/caches/entry.bin" in undeclared, "$undeclared")
+        assertFalse(".rewind-rt/runs/run.json" in undeclared, "$undeclared")
+        assertFalse("build/tmp/compile/tmp.txt" in undeclared, "$undeclared")
+        assertFalse("sub/build/kotlin/k.bin" in undeclared, "$undeclared")
+        assertFalse("build/reports/rewind/report.json" in undeclared, "$undeclared")
+        assertFalse("build/rewind/meta.json" in undeclared, "$undeclared")
+    }
+
+    @Test fun `AE-GBN-04 non-existent output directories classify from metadata and reconcile outputFiles vs outputDirs`() {
+        val annotatedDir = root.resolve("build/ae04-annotated-dir")
+        val outputsDir = root.resolve("build/ae04-outputs-dir")
+        val declaredOutFile = root.resolve("build/ae04-declared-file.txt")
+        assertFalse(annotatedDir.exists())
+        assertFalse(outputsDir.exists())
+        assertFalse(declaredOutFile.exists())
+
+        val dirTask = project.tasks.register("ae04AnnotatedDirTask", AnnotatedOutputDirTask::class.java).get().apply {
+            outDir.set(annotatedDir)
+            doLast {}
+        }
+        val apiTask = project.tasks.register("ae04OutputsApiTask").get().apply {
+            outputs.dir(outputsDir)
+            outputs.file(declaredOutFile)
+            doLast {}
+        }
+
+        // Pre-execution: directories do not yet exist on disk, so classification must use Gradle metadata.
+        val preAnnotated = RewindCacheExplainSupport.captureTaskFingerprint(dirTask, root, root)
+        assertEquals(listOf("build/ae04-annotated-dir"), preAnnotated.outputDirs)
+        assertTrue(preAnnotated.outputFiles.isEmpty(), "Expected no outputFiles pre-exec: ${preAnnotated.outputFiles}")
+
+        val preApi = RewindCacheExplainSupport.captureTaskFingerprint(apiTask, root, root)
+        assertEquals(listOf("build/ae04-outputs-dir"), preApi.outputDirs)
+        assertEquals(listOf("build/ae04-declared-file.txt"), preApi.outputFiles)
+
+        // Post-execution: newly created output dirs must not duplicate into outputFiles when merged/serialized.
+        annotatedDir.mkdirs()
+        annotatedDir.resolve("generated.txt").writeText("a")
+        outputsDir.mkdirs()
+        outputsDir.resolve("item.txt").writeText("b")
+        declaredOutFile.parentFile.mkdirs()
+        declaredOutFile.writeText("c")
+
+        val postAnnotated = RewindCacheExplainSupport.mergePostExecutionOutputsAndDeps(preAnnotated, dirTask, root)
+        assertEquals(listOf("build/ae04-annotated-dir"), postAnnotated.outputDirs)
+        assertEquals(listOf("build/ae04-annotated-dir/generated.txt"), postAnnotated.outputFiles)
+
+        val postApi = RewindCacheExplainSupport.mergePostExecutionOutputsAndDeps(preApi, apiTask, root)
+        assertEquals(listOf("build/ae04-outputs-dir"), postApi.outputDirs)
+        assertEquals(
+            listOf("build/ae04-declared-file.txt", "build/ae04-outputs-dir/item.txt"),
+            postApi.outputFiles
+        )
+
+        // Even if an earlier snapshot misclassified a dir in outputFiles, reconciliation strips it on merge/serialize.
+        val stalePre = preApi.copy(
+            outputFiles = listOf("build/ae04-outputs-dir", "build/ae04-outputs-dir/", "build/ae04-declared-file.txt"),
+            outputDirs = emptyList()
+        )
+        val mergedFromOutcomes = RewindCacheExplainSupport.mergeOutcomes(
+            captured = mapOf(apiTask.path to stalePre),
+            outcomes = listOf(RewindHermeticityAuditor.CacheTaskOutcome(apiTask.path, "EXECUTED", false, emptyList())),
+            precomputedOutputsAndDeps = mapOf(
+                apiTask.path to RewindCacheExplainSupport.TaskOutputsAndDeps(
+                    outputFiles = postApi.outputFiles,
+                    outputDirs = listOf("build/ae04-outputs-dir"),
+                    dependsOn = emptyList()
+                )
+            )
+        ).single()
+        assertEquals(listOf("build/ae04-outputs-dir"), mergedFromOutcomes.outputDirs)
+        assertEquals(
+            listOf("build/ae04-declared-file.txt", "build/ae04-outputs-dir/item.txt"),
+            mergedFromOutcomes.outputFiles
+        )
+
+        val serialized = RewindCacheExplainSupport.serializeFingerprintsJson(
+            rootDir = root,
+            requestedTasks = listOf(dirTask.path, apiTask.path),
+            tasks = listOf(
+                postAnnotated,
+                postApi.copy(outputFiles = postApi.outputFiles + "build/ae04-outputs-dir")
+            )
+        )
+        val fpFile = root.resolve("build/reports/rewind/ae04-fingerprints.json").apply {
+            parentFile.mkdirs()
+            writeText(serialized)
+        }
+        val parsed = RewindCacheExplainSupport.readFingerprintsFile(fpFile).associateBy { it.taskPath }
+        for (fp in parsed.values) {
+            assertTrue(
+                fp.outputFiles.intersect(fp.outputDirs.toSet()).isEmpty(),
+                "outputFiles and outputDirs must be disjoint for ${fp.taskPath}: files=${fp.outputFiles}, dirs=${fp.outputDirs}"
+            )
+        }
+        assertEquals(listOf("build/ae04-outputs-dir"), parsed.getValue(apiTask.path).outputDirs)
+        assertEquals(
+            listOf("build/ae04-declared-file.txt", "build/ae04-outputs-dir/item.txt"),
+            parsed.getValue(apiTask.path).outputFiles
+        )
+
+        val manifestEntry = auditor.collectTaskManifestEntry(apiTask, apiTask.state, root, includeTestReports = false)
+        assertTrue(
+            manifestEntry.outputFiles.keys.intersect(manifestEntry.outputDirs.toSet()).isEmpty(),
+            "Manifest outputFiles and outputDirs must be disjoint: ${manifestEntry.outputFiles.keys} vs ${manifestEntry.outputDirs}"
         )
     }
 }

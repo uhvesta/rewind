@@ -7314,6 +7314,15 @@ where
     F: FnMut(&[PathBuf]) -> Result<ClasspathScanResult>,
 {
     let scan = scan_fn(entries)?;
+    if scan.incomplete || !scan.invalid_classes.is_empty() {
+        let first_detail = scan
+            .invalid_classes
+            .first()
+            .map(|bad| format!("{}: {}", bad.origin, bad.reason))
+            .or_else(|| scan.scan_notes.first().cloned())
+            .unwrap_or_else(|| "classpath scan was incomplete".to_string());
+        bail!("incomplete classpath scan cannot produce complete CHA summary ({first_detail})");
+    }
     let fingerprint = scan.classpath_sha256;
     if cache_path.is_file() {
         if let Ok(cached) = read_summary_file(cache_path) {
@@ -7327,6 +7336,15 @@ where
     for lc in &scan.classes {
         let cv = parse_class(&lc.bytes)
             .with_context(|| format!("failed to parse class {}", lc.internal_name))?;
+        if let Some(expected) = lc.expected_internal_name.as_deref() {
+            if cv.this_class.as_ref() != expected {
+                bail!(
+                    "class file {} this_class '{}' does not match classpath resource name '{expected}'",
+                    lc.source_origin,
+                    cv.this_class
+                );
+            }
+        }
         class_views.push(cv);
     }
 
@@ -13612,5 +13630,67 @@ mod tests {
             !ef_set.contains(&("pkg/ConcatNonFinalNoToString".into(), "k".into())),
             "non-final class concatenating `this` in <init> may dispatch to subclass toString()"
         );
+    }
+
+    #[test]
+    fn ae_stat_10_summary_cache_rejects_mismatched_this_class_and_incomplete_scan() {
+        let dir = tempdir().unwrap();
+        let classes_dir = dir.path().join("classes");
+        let pkg_dir = classes_dir.join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let good = build_test_class(
+            ACC_PUBLIC,
+            "pkg/Good",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[],
+            MiniCp::new(),
+        );
+        let mismatched = build_test_class(
+            ACC_PUBLIC,
+            "pkg/Impostor",
+            Some("java/lang/Object"),
+            &[],
+            &[],
+            &[],
+            MiniCp::new(),
+        );
+        fs::write(pkg_dir.join("Good.class"), &good).unwrap();
+        fs::write(pkg_dir.join("Spoofed.class"), &mismatched).unwrap();
+
+        let cache_path = dir.path().join(".rewind/class-summary-v1.bin");
+        let err = load_or_compute_summary_cache(&[classes_dir], &cache_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplete classpath scan"), "{err}");
+        assert!(err.contains("pkg/Impostor"), "{err}");
+        assert!(!cache_path.exists());
+
+        // Defense-in-depth inside load_or_compute_summary_cache_with even if a custom scanner
+        // failed to validate expected_internal_name.
+        let spoof_bytes = mismatched;
+        let err2 = load_or_compute_summary_cache_with(&[], &cache_path, |_| {
+            Ok(ClasspathScanResult {
+                classes: vec![super::super::zip_scan::LoadedClass {
+                    internal_name: "pkg/Spoofed".to_string(),
+                    expected_internal_name: Some("pkg/Spoofed".to_string()),
+                    source_origin: "Spoofed.class".to_string(),
+                    bytes: spoof_bytes.clone(),
+                }],
+                classpath_sha256: [1u8; 32],
+                jar_count: 0,
+                dir_count: 1,
+                skipped_multi_release: 0,
+                skipped_invalid: 0,
+                invalid_classes: Vec::new(),
+                incomplete: false,
+                scan_notes: Vec::new(),
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("does not match classpath resource name"), "{err2}");
     }
 }

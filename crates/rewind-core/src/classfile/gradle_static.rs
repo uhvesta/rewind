@@ -18,7 +18,9 @@ use super::parser::{
     parse_class, AnnotationInfo, ClassView, CodeView, MethodView, Operand, ACC_STATIC,
     ACC_SYNTHETIC,
 };
-use super::zip_scan::scan_classpath;
+use super::zip_scan::{
+    collect_directory_files_with_symlinks, dir_class_internal_name, scan_classpath,
+};
 
 const TASK_ACTION_DESC: &str = "Lorg/gradle/api/tasks/TaskAction;";
 const INTERNAL_DESC: &str = "Lorg/gradle/api/tasks/Internal;";
@@ -176,32 +178,27 @@ fn collect_jar_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
 }
 
 fn dir_contains_gradle_bytecode(classes_dir: &Path) -> bool {
-    for entry in WalkDir::new(classes_dir)
-        .max_depth(8)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
+    if !classes_dir.is_dir() {
+        return false;
+    }
+    let Ok((files, _)) = collect_directory_files_with_symlinks(classes_dir) else {
+        return false;
+    };
+    for (rel, path) in files {
+        if dir_class_internal_name(&rel).is_none() {
             continue;
         }
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("class"))
-        {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if stem.starts_with("Build_gradle") {
-                    return true;
-                }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if stem.starts_with("Build_gradle") {
+                return true;
             }
-            if let Ok(bytes) = fs::read(path) {
-                if GRADLE_TASK_MARKERS
-                    .iter()
-                    .any(|marker| bytes.windows(marker.len()).any(|w| w == *marker))
-                {
-                    return true;
-                }
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            if GRADLE_TASK_MARKERS
+                .iter()
+                .any(|marker| bytes.windows(marker.len()).any(|w| w == *marker))
+            {
+                return true;
             }
         }
     }
@@ -209,17 +206,15 @@ fn dir_contains_gradle_bytecode(classes_dir: &Path) -> bool {
 }
 
 fn dir_has_class_files(dir: &Path) -> bool {
-    WalkDir::new(dir)
-        .max_depth(8)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .any(|e| {
-            e.file_type().is_file()
-                && e.path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
-        })
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok((files, _)) = collect_directory_files_with_symlinks(dir) else {
+        return false;
+    };
+    files
+        .iter()
+        .any(|(rel, _)| dir_class_internal_name(rel).is_some())
 }
 
 fn is_gradle_language_dir(name: &str) -> bool {
@@ -5104,5 +5099,52 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].kind, GradleStaticFindingKind::UncapturedEnvVar);
         assert_eq!(report.findings[0].origin, "first");
+    }
+
+    #[test]
+    fn ae_stat_11_uppercase_class_and_descriptor_classes_never_suppress_jar_fallback() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let bs_classes = root.join("buildSrc/build/classes/java/main");
+        let bs_libs = root.join("buildSrc/build/libs");
+        fs::create_dir_all(bs_classes.join("com/acme")).unwrap();
+        fs::create_dir_all(&bs_libs).unwrap();
+
+        // Uppercase `.CLASS`, mixed `.Class`, and metadata-only descriptors must NOT satisfy
+        // `dir_has_class_files`, so plugin JAR fallback remains enabled.
+        fs::write(bs_classes.join("com/acme/Plugin.CLASS"), b"uppercase").unwrap();
+        fs::write(bs_classes.join("com/acme/Other.Class"), b"mixedcase").unwrap();
+        fs::write(bs_classes.join("module-info.class"), b"mod").unwrap();
+        fs::write(bs_classes.join("com/acme/package-info.class"), b"pkg").unwrap();
+        fs::write(bs_libs.join("buildSrc.jar"), b"jar").unwrap();
+
+        // Same for `build-logic/conventions`.
+        let bl_classes = root.join("build-logic/conventions/build/classes/kotlin/main");
+        let bl_libs = root.join("build-logic/conventions/build/libs");
+        fs::create_dir_all(bl_classes.join("com/acme")).unwrap();
+        fs::create_dir_all(&bl_libs).unwrap();
+        fs::write(bl_classes.join("com/acme/Conv.CLASS"), b"uppercase").unwrap();
+        fs::write(bl_libs.join("conventions.jar"), b"jar").unwrap();
+
+        assert!(!dir_has_class_files(&root.join("buildSrc/build/classes")));
+        assert!(!dir_has_class_files(&root.join("build-logic/conventions/build/classes")));
+
+        let discovered = discover_gradle_bytecode_roots(root);
+        assert!(discovered.contains(&bs_libs.join("buildSrc.jar")), "{discovered:?}");
+        assert!(discovered.contains(&bl_libs.join("conventions.jar")), "{discovered:?}");
+
+        // Once a real lowercase `.class` file exists alongside them, JAR fallback is suppressed.
+        fs::write(bs_classes.join("com/acme/RealPlugin.class"), b"real").unwrap();
+        assert!(dir_has_class_files(&root.join("buildSrc/build/classes")));
+        let discovered_with_lower = discover_gradle_bytecode_roots(root);
+        assert!(
+            !discovered_with_lower.contains(&bs_libs.join("buildSrc.jar")),
+            "{discovered_with_lower:?}"
+        );
+        assert!(
+            discovered_with_lower.contains(&bl_libs.join("conventions.jar")),
+            "{discovered_with_lower:?}"
+        );
     }
 }

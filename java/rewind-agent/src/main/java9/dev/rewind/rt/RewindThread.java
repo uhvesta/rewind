@@ -80,6 +80,10 @@ public class RewindThread extends Thread {
         return exiting;
     }
 
+    final Thread.State rewindRawThreadState() {
+        return super.getState();
+    }
+
     void enterBodyFrame() {
         bodyFrameDepth++;
     }

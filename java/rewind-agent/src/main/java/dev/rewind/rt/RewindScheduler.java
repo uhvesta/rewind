@@ -664,6 +664,7 @@ public final class RewindScheduler {
         final Set<String> heldResources = new LinkedHashSet<>();
         final List<String> heldLockStack = new ArrayList<>();
         long[] hbClock = new long[8];
+        final List<long[]> hbOverlayStack = new ArrayList<>(4);
         long[] exitHb = null;
         long[] unparkHb = null;
         long[] interruptHb = null;
@@ -2108,7 +2109,7 @@ public final class RewindScheduler {
         }
 
         boolean happensBefore(ThreadState reader) {
-            return writerTid == reader.id || vcGet(reader.hbClock, writerTid) >= writerEpoch;
+            return writerTid == reader.id || vcGetEffective(reader, writerTid) >= writerEpoch;
         }
 
         boolean happensBefore(WriteRecord other) {
@@ -3120,7 +3121,9 @@ public final class RewindScheduler {
             }
             long now = System.nanoTime();
             long heartbeat = heartbeatSeq;
-            Thread.State state = target.getState();
+            Thread.State state = (target instanceof RewindThread)
+                    ? ((RewindThread) target).rewindRawThreadState()
+                    : target.getState();
             if (state != Thread.State.TERMINATED && heartbeat != lastObservedHeartbeatSeq) {
                 lastObservedHeartbeatSeq = heartbeat;
                 lastStepWallNs = now;
@@ -4658,6 +4661,27 @@ public final class RewindScheduler {
         return vc[tid];
     }
 
+    private static long vcGetEffective(ThreadState me, int tid) {
+        long best = vcGet(me.hbClock, tid);
+        List<long[]> overlays = me.hbOverlayStack;
+        for (int i = overlays.size() - 1; i >= 0; i--) {
+            long v = vcGet(overlays.get(i), tid);
+            if (v > best) {
+                best = v;
+            }
+        }
+        return best;
+    }
+
+    private static long[] vcCloneEffective(ThreadState me) {
+        long[] out = vcClone(me.hbClock);
+        List<long[]> overlays = me.hbOverlayStack;
+        for (int i = 0; i < overlays.size(); i++) {
+            out = vcMerge(out, overlays.get(i));
+        }
+        return out;
+    }
+
     public static long[] mergeClockArrays(long[] a, long[] b) {
         if (a == null) return b == null ? null : vcClone(b);
         return b == null ? a : vcMerge(a, b);
@@ -4780,24 +4804,80 @@ public final class RewindScheduler {
         return (scoped != null && scoped.sessionEpoch == currentSessionEpoch()) ? scoped.clock : null;
     }
 
-    static ScopedHb snapshotHbClockReadOnly() {
-        return withManagedSession(null, (sched, me) ->
-                new ScopedHb(sched.sessionEpoch, vcClone(me.hbClock)));
+    static final class HbOverlayToken {
+        final long sessionEpoch;
+        final int previousDepth;
+
+        HbOverlayToken(long sessionEpoch, int previousDepth) {
+            this.sessionEpoch = sessionEpoch;
+            this.previousDepth = previousDepth;
+        }
     }
 
-    static void restoreHbClockReadOnly(ScopedHb saved) {
-        if (saved != null && saved.clock != null) {
+    static void mergeClock(long sessionEpoch, long[] clock) {
+        if (sessionEpoch != 0L && clock != null) {
             withManagedSession(null, (sched, me) -> {
-                if (saved.sessionEpoch == sched.sessionEpoch) {
-                    long selfTick = (me.id >= 0 && me.id < me.hbClock.length) ? me.hbClock[me.id] : 0L;
-                    me.hbClock = vcClone(saved.clock);
-                    if (me.id >= 0 && me.id < me.hbClock.length && selfTick > me.hbClock[me.id]) {
-                        me.hbClock[me.id] = selfTick;
-                    }
+                if (sessionEpoch == sched.sessionEpoch) {
+                    me.hbClock = vcMerge(me.hbClock, clock);
                 }
                 return null;
             });
         }
+    }
+
+    static HbOverlayToken pushHbOverlay(ScopedHb scoped) {
+        return scoped == null ? null : pushHbOverlay(scoped.sessionEpoch, scoped.clock);
+    }
+
+    static HbOverlayToken pushHbOverlay(long sessionEpoch, long[] clock) {
+        if (sessionEpoch == 0L || clock == null) {
+            return null;
+        }
+        return withManagedSession(null, (sched, me) -> {
+            if (sessionEpoch != sched.sessionEpoch) {
+                return null;
+            }
+            int prevDepth = me.hbOverlayStack.size();
+            me.hbOverlayStack.add(clock);
+            return new HbOverlayToken(sched.sessionEpoch, prevDepth);
+        });
+    }
+
+    static HbOverlayToken pushHbOverlay(long epoch1, long[] clock1, long epoch2, long[] clock2) {
+        boolean has1 = epoch1 != 0L && clock1 != null;
+        boolean has2 = epoch2 != 0L && clock2 != null;
+        if (!has1 && !has2) {
+            return null;
+        }
+        return withManagedSession(null, (sched, me) -> {
+            boolean match1 = has1 && epoch1 == sched.sessionEpoch;
+            boolean match2 = has2 && epoch2 == sched.sessionEpoch;
+            if (!match1 && !match2) {
+                return null;
+            }
+            int prevDepth = me.hbOverlayStack.size();
+            if (match1) {
+                me.hbOverlayStack.add(clock1);
+            }
+            if (match2) {
+                me.hbOverlayStack.add(clock2);
+            }
+            return new HbOverlayToken(sched.sessionEpoch, prevDepth);
+        });
+    }
+
+    static void popHbOverlay(HbOverlayToken token) {
+        if (token == null) {
+            return;
+        }
+        withManagedSession(null, (sched, me) -> {
+            if (token.sessionEpoch == sched.sessionEpoch) {
+                while (me.hbOverlayStack.size() > token.previousDepth) {
+                    me.hbOverlayStack.remove(me.hbOverlayStack.size() - 1);
+                }
+            }
+            return null;
+        });
     }
 
     public static void mergeHbClock(long[] clock) {
@@ -5320,7 +5400,7 @@ public final class RewindScheduler {
             long myEpoch = beforeEpoch > 0L ? beforeEpoch : vcGet(me.hbClock, me.id);
             UnsafeMutationRecord prev = parallelUnsafeMutations.get(target);
             if (prev != null && prev.tid != me.id) {
-                boolean prevBeforeMe = vcGet(me.hbClock, prev.tid) >= prev.epoch;
+                boolean prevBeforeMe = vcGetEffective(me, prev.tid) >= prev.epoch;
                 boolean meBeforePrev = vcGet(prev.hbClock, me.id) >= myEpoch;
                 if (!prevBeforeMe && !meBeforePrev) {
                     if (!isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1) {
@@ -6326,9 +6406,9 @@ public final class RewindScheduler {
                 int rTid = entry.ftReadEpoch != 0L ? epochTid(entry.ftReadEpoch) : -1;
                 if ((wTid >= 0 && wTid != me.id) || (rTid >= 0 && rTid != me.id)) {
                     boolean wConc = (wTid >= 0 && wTid != me.id)
-                            && epochClock(entry.ftWriteEpoch) > vcGet(me.hbClock, wTid);
+                            && epochClock(entry.ftWriteEpoch) > vcGetEffective(me, wTid);
                     boolean rConc = (rTid >= 0 && rTid != me.id)
-                            && epochClock(entry.ftReadEpoch) > vcGet(me.hbClock, rTid);
+                            && epochClock(entry.ftReadEpoch) > vcGetEffective(me, rTid);
                     boolean diffLocks = (wTid >= 0 && wTid != me.id && !sameLockset(entry.ftWriteLocks, me.heldResources))
                             || (rTid >= 0 && rTid != me.id && !sameLockset(entry.ftReadLocks, me.heldResources));
                     boolean wouldOverwriteOther = (isWrite && wTid >= 0 && wTid != me.id)
@@ -6375,7 +6455,7 @@ public final class RewindScheduler {
             if (otherTid == me.id) {
                 continue;
             }
-            long knownHb = vcGet(me.hbClock, otherTid);
+            long knownHb = vcGetEffective(me, otherTid);
             ThreadFieldAccess other = e.getValue();
             boolean writeConcurrent = other.writeEpoch > knownHb;
             boolean readConcurrent = other.readEpoch > knownHb;
@@ -6598,7 +6678,7 @@ public final class RewindScheduler {
                     cs.locks = locksNow;
                     cs.lockReleaseEpoch = me.lockReleaseEpoch;
                     cs.joinedEpochs = vcClone(me.joinedThreadEpochs);
-                    cs.hbAtCheck = vcClone(me.hbClock);
+                    cs.hbAtCheck = vcCloneEffective(me);
                     entry.checks.put(me.id, cs);
                 }
             }
@@ -6665,7 +6745,7 @@ public final class RewindScheduler {
                 continue;
             }
             CtaCompletedState otherComp = e.getValue();
-            if (otherComp.actEpoch <= vcGet(me.hbClock, otherTid)) {
+            if (otherComp.actEpoch <= vcGetEffective(me, otherTid)) {
                 continue;
             }
             if (!otherComp.continuousLocks.isEmpty() && !Collections.disjoint(otherComp.continuousLocks, locksNow)) {
@@ -8839,7 +8919,7 @@ public final class RewindScheduler {
                 actualStart.run();
                 return;
             }
-            if (child.getState() != Thread.State.NEW || threadMap.containsKey(child)) {
+            if (child.rewindRawThreadState() != Thread.State.NEW || threadMap.containsKey(child)) {
                 throw new IllegalThreadStateException();
             }
 
@@ -10403,7 +10483,9 @@ public final class RewindScheduler {
         if (target == null) {
             throw new NullPointerException();
         }
-        if (!active) return target.getState();
+        if (!active || RewindHooks.overridesThreadGetState(target.getClass())) {
+            return target.getState();
+        }
         schedLock.lock();
         try {
             ThreadState st = threadMap.get(target);

@@ -60,7 +60,8 @@ public final class RewindExecutor extends AbstractExecutorService {
     private long nextSeq = 0L;
     private volatile boolean shutdown = false;
     private boolean shutdownNow = false;
-    private boolean terminatedInvoked = false;
+    private boolean tidying = false;
+    private volatile boolean terminated = false;
     private int activeWorkers = 0;
     private final java.util.concurrent.atomic.AtomicInteger executingTasks =
             new java.util.concurrent.atomic.AtomicInteger(0);
@@ -337,7 +338,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             sched.adjustPendingVirtualTimers(1);
         }
         QueueEntry entry = new QueueEntry(command, deadlineNs, nextSeq++, countTimer);
-        entry.submitHb = RewindScheduler.snapshotAndBumpHbClock();
+        entry.submitHb = RewindScheduler.snapshotScopedHb();
         queue.add(entry);
         if (workers.size() - joinBlockedWorkers < maxPoolSize) {
             spawnWorkerLocked();
@@ -371,7 +372,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             }
         }
         if (terminatedNow) {
-            owner.invokeTerminated();
+            invokeTerminatedAfterUnlock(true, null);
         }
     }
 
@@ -380,13 +381,37 @@ public final class RewindExecutor extends AbstractExecutorService {
             return;
         }
         if (primary == null) {
-            owner.invokeTerminated();
+            finishTermination();
             return;
         }
         try {
-            owner.invokeTerminated();
+            finishTermination();
         } catch (Throwable suppressed) {
             primary.addSuppressed(suppressed);
+        }
+    }
+
+    private void finishTermination() {
+        try {
+            owner.invokeTerminated();
+        } finally {
+            try {
+                lock.lock();
+                try {
+                    exitHb.recordJoin();
+                    tidying = false;
+                    terminated = true;
+                    terminatedCond.signalAll();
+                } finally {
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
+                }
+            } catch (RewindAbortError abortErr) {
+                tidying = false;
+                terminated = true;
+                throw abortErr;
+            }
         }
     }
 
@@ -505,7 +530,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                         }
                         QueueEntry due = queue.poll();
                         due.resolveTimer();
-                        RewindScheduler.mergeHbClock(due.submitHb);
+                        RewindScheduler.mergeScopedHb(due.submitHb);
                         task = due.task;
                         break;
                     }
@@ -633,12 +658,14 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     private boolean checkTerminatedLocked() {
-        if (shutdown && activeWorkers == 0 && queue.isEmpty()) {
-            terminatedCond.signalAll();
-            if (!terminatedInvoked && owner != null) {
-                terminatedInvoked = true;
-                return true;
+        if (shutdown && !tidying && !terminated && activeWorkers == 0 && queue.isEmpty()) {
+            if (owner == null) {
+                terminated = true;
+                terminatedCond.signalAll();
+                return false;
             }
+            tidying = true;
+            return true;
         }
         return false;
     }
@@ -659,9 +686,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             }
         }
         cancelAll(toCancel);
-        if (terminatedNow) {
-            owner.invokeTerminated();
-        }
+        invokeTerminatedAfterUnlock(terminatedNow, null);
     }
 
     @Override
@@ -688,9 +713,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                 lock.unlock();
             }
         }
-        if (terminatedNow) {
-            owner.invokeTerminated();
-        }
+        invokeTerminatedAfterUnlock(terminatedNow, null);
         return remaining;
     }
 
@@ -710,7 +733,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     public boolean isTerminated() {
         lock.lock();
         try {
-            return shutdown && activeWorkers == 0 && queue.isEmpty();
+            return terminated;
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -723,7 +746,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         long nanos = unit.toNanos(timeout);
         lock.lock();
         try {
-            while (!(shutdown && activeWorkers == 0 && queue.isEmpty())) {
+            while (!terminated) {
                 if (nanos <= 0L) {
                     return false;
                 }
@@ -787,19 +810,20 @@ public final class RewindExecutor extends AbstractExecutorService {
         if (target == null) {
             return false;
         }
-        RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
         lock.lock();
         try {
             for (QueueEntry entry : queue) {
-                RewindScheduler.restoreHbClockReadOnly(savedClock);
-                RewindScheduler.mergeHbClock(entry.submitHb);
-                if (matchesTask(entry.task, target)) {
-                    return true;
+                RewindScheduler.HbOverlayToken overlay = RewindScheduler.pushHbOverlay(entry.submitHb);
+                try {
+                    if (matchesTask(entry.task, target)) {
+                        return true;
+                    }
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
                 }
             }
             return false;
         } finally {
-            RewindScheduler.restoreHbClockReadOnly(savedClock);
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
@@ -810,20 +834,23 @@ public final class RewindExecutor extends AbstractExecutorService {
         if (target == null) {
             return false;
         }
-        RewindScheduler.ScopedHb savedClock = RewindScheduler.snapshotHbClockReadOnly();
-        boolean matched = false;
         boolean terminatedNow = false;
         lock.lock();
         try {
             Iterator<QueueEntry> it = queue.iterator();
             while (it.hasNext()) {
                 QueueEntry entry = it.next();
-                RewindScheduler.restoreHbClockReadOnly(savedClock);
-                RewindScheduler.mergeHbClock(entry.submitHb);
-                if (matchesTask(entry.task, target)) {
+                boolean match;
+                RewindScheduler.HbOverlayToken overlay = RewindScheduler.pushHbOverlay(entry.submitHb);
+                try {
+                    match = matchesTask(entry.task, target);
+                } finally {
+                    RewindScheduler.popHbOverlay(overlay);
+                }
+                if (match) {
                     entry.resolveTimer();
                     it.remove();
-                    matched = true;
+                    RewindScheduler.mergeScopedHb(entry.submitHb);
                     notEmpty.signalAll();
                     terminatedNow = checkTerminatedLocked();
                     return true;
@@ -831,9 +858,6 @@ public final class RewindExecutor extends AbstractExecutorService {
             }
             return false;
         } finally {
-            if (!matched) {
-                RewindScheduler.restoreHbClockReadOnly(savedClock);
-            }
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
@@ -852,6 +876,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         if (task == null) {
             return null;
         }
+        boolean terminatedNow = false;
         lock.lock();
         try {
             Iterator<QueueEntry> it = queue.iterator();
@@ -862,10 +887,8 @@ public final class RewindExecutor extends AbstractExecutorService {
                     entry.resolveTimer();
                     it.remove();
                     // fork -> run edge, as when a worker dequeues it (A2:JMM-11)
-                    RewindScheduler.mergeHbClock(entry.submitHb);
-                    if (shutdown && activeWorkers == 0 && queue.isEmpty()) {
-                        terminatedCond.signalAll();
-                    }
+                    RewindScheduler.mergeScopedHb(entry.submitHb);
+                    terminatedNow = checkTerminatedLocked();
                     return entry.task;
                 }
             }
@@ -874,6 +897,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
+            invokeTerminatedAfterUnlock(terminatedNow, null);
         }
     }
 
@@ -976,7 +1000,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             Collections.sort(sorted);
             List<Runnable> tasks = new ArrayList<>(sorted.size());
             for (QueueEntry entry : sorted) {
-                RewindScheduler.mergeHbClock(entry.submitHb);
+                RewindScheduler.mergeScopedHb(entry.submitHb);
                 tasks.add(entry.task);
             }
             return tasks;
@@ -1041,7 +1065,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             if (head == null) {
                 return null;
             }
-            RewindScheduler.mergeHbClock(head.submitHb);
+            RewindScheduler.mergeScopedHb(head.submitHb);
             return head.task;
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -1059,8 +1083,8 @@ public final class RewindExecutor extends AbstractExecutorService {
             if (head != null && remainingDelayNs(head.deadlineNs, RewindHooks.nanoTime()) <= 0L) {
                 queue.poll();
                 head.resolveTimer();
-                RewindScheduler.mergeHbClock(head.submitHb);
-                if (!queue.isEmpty()) {
+                RewindScheduler.mergeScopedHb(head.submitHb);
+                if (!queue.isEmpty() || shutdown) {
                     notEmpty.signalAll();
                 }
                 terminatedNow = checkTerminatedLocked();
@@ -1092,8 +1116,8 @@ public final class RewindExecutor extends AbstractExecutorService {
                     if (delayNs <= 0L) {
                         queue.poll();
                         head.resolveTimer();
-                        RewindScheduler.mergeHbClock(head.submitHb);
-                        if (!queue.isEmpty()) {
+                        RewindScheduler.mergeScopedHb(head.submitHb);
+                        if (!queue.isEmpty() || shutdown) {
                             notEmpty.signalAll();
                         }
                         terminatedNow = checkTerminatedLocked();
@@ -1137,8 +1161,8 @@ public final class RewindExecutor extends AbstractExecutorService {
                     if (delayNs <= 0L) {
                         queue.poll();
                         head.resolveTimer();
-                        RewindScheduler.mergeHbClock(head.submitHb);
-                        if (!queue.isEmpty()) {
+                        RewindScheduler.mergeScopedHb(head.submitHb);
+                        if (!queue.isEmpty() || shutdown) {
                             notEmpty.signalAll();
                         }
                         terminatedNow = checkTerminatedLocked();
@@ -1185,7 +1209,7 @@ public final class RewindExecutor extends AbstractExecutorService {
                 if (remainingDelayNs(head.deadlineNs, now) > 0L) {
                     break;
                 }
-                RewindScheduler.mergeHbClock(head.submitHb);
+                RewindScheduler.mergeScopedHb(head.submitHb);
                 c.add(head.task);
                 queue.poll();
                 head.resolveTimer();
@@ -1197,7 +1221,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             throw t;
         } finally {
             if (n > 0) {
-                if (!queue.isEmpty()) {
+                if (!queue.isEmpty() || shutdown) {
                     notEmpty.signalAll();
                 }
                 terminatedNow = checkTerminatedLocked();
@@ -1567,9 +1591,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             }
         }
         cancelAll(toCancel);
-        if (terminatedNow) {
-            owner.invokeTerminated();
-        }
+        invokeTerminatedAfterUnlock(terminatedNow, null);
     }
 
     /**
@@ -1667,7 +1689,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         final long seq;
         final boolean countedTimer;
         boolean timerResolved;
-        long[] submitHb;
+        RewindScheduler.ScopedHb submitHb;
 
         QueueEntry(Runnable task, long deadlineNs, long seq, boolean countedTimer) {
             this.task = task;

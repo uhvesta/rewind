@@ -18,6 +18,9 @@ const LFH_SIG: u32 = 0x0403_4b50;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedClass {
     pub internal_name: String,
+    /// Resource-derived internal name expected from directory or archive path, or `None` for a
+    /// standalone loose `.class` file whose identity comes solely from its own `this_class`.
+    pub expected_internal_name: Option<String>,
     pub source_origin: String,
     pub bytes: Vec<u8>,
 }
@@ -315,6 +318,7 @@ fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -
     let bytes = extract_zip_payload(jar_bytes, cand)?;
     Ok(LoadedClass {
         internal_name: cand.internal_name.clone(),
+        expected_internal_name: Some(cand.internal_name.clone()),
         source_origin: format!("{source_label}!/{}", cand.raw_name),
         bytes,
     })
@@ -657,6 +661,185 @@ fn is_valid_classfile_header(bytes: &[u8]) -> bool {
     bytes.len() >= 10 && bytes[0..4] == CLASSFILE_MAGIC_BYTES
 }
 
+fn decode_mutf8_lossless_or_lossy(raw: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b0 = raw[i];
+        if b0 < 0x80 {
+            out.push(b0 as char);
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 {
+            if i + 1 < raw.len() {
+                let b1 = raw[i + 1];
+                if (b1 & 0xC0) == 0x80 {
+                    let cp = ((u32::from(b0 & 0x1F)) << 6) | u32::from(b1 & 0x3F);
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push('\u{FFFD}');
+            i += 1;
+        } else if (b0 & 0xF0) == 0xE0 {
+            if i + 2 < raw.len() {
+                let b1 = raw[i + 1];
+                let b2 = raw[i + 2];
+                if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+                    let unit = ((u32::from(b0 & 0x0F)) << 12)
+                        | ((u32::from(b1 & 0x3F)) << 6)
+                        | u32::from(b2 & 0x3F);
+                    if (0xD800..=0xDBFF).contains(&unit) && i + 5 < raw.len() {
+                        let b3 = raw[i + 3];
+                        let b4 = raw[i + 4];
+                        let b5 = raw[i + 5];
+                        if (b3 & 0xF0) == 0xE0 && (b4 & 0xC0) == 0x80 && (b5 & 0xC0) == 0x80 {
+                            let low = ((u32::from(b3 & 0x0F)) << 12)
+                                | ((u32::from(b4 & 0x3F)) << 6)
+                                | u32::from(b5 & 0x3F);
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let cp = 0x1_0000 + (((unit - 0xD800) << 10) | (low - 0xDC00));
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(char::from_u32(unit).unwrap_or('\u{FFFD}'));
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push('\u{FFFD}');
+            i += 1;
+        } else {
+            out.push('\u{FFFD}');
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Extracts `this_class` internal name from raw classfile bytes by decoding only the header and
+/// constant pool (accepting any major version with valid JVMS constant-pool layout).
+fn read_class_this_name(bytes: &[u8]) -> Result<String> {
+    if !is_valid_classfile_header(bytes) {
+        bail!("{INVALID_HEADER_REASON}");
+    }
+    let read_u16 = |pos: usize| -> Result<u16> {
+        let b: [u8; 2] = bytes
+            .get(pos..pos + 2)
+            .ok_or_else(|| anyhow!("truncated class file at offset {pos}"))?
+            .try_into()?;
+        Ok(u16::from_be_bytes(b))
+    };
+
+    let cp_count = read_u16(8)? as usize;
+    if cp_count == 0 {
+        bail!("invalid constant_pool_count 0");
+    }
+    let mut utf8_slices: Vec<Option<(usize, usize)>> = vec![None; cp_count];
+    let mut class_name_idxs: Vec<Option<u16>> = vec![None; cp_count];
+
+    let mut pos = 10usize;
+    let mut idx = 1usize;
+    while idx < cp_count {
+        let tag = *bytes
+            .get(pos)
+            .ok_or_else(|| anyhow!("truncated constant pool at index {idx}"))?;
+        pos += 1;
+        match tag {
+            1 => {
+                let len = read_u16(pos)? as usize;
+                pos += 2;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| anyhow!("constant pool Utf8 length overflow"))?;
+                if end > bytes.len() {
+                    bail!("truncated constant pool Utf8 entry at index {idx}");
+                }
+                utf8_slices[idx] = Some((pos, len));
+                pos = end;
+                idx += 1;
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+                if pos.checked_add(4).is_none_or(|e| e > bytes.len()) {
+                    bail!("truncated constant pool entry at index {idx}");
+                }
+                pos += 4;
+                idx += 1;
+            }
+            5 | 6 => {
+                if pos.checked_add(8).is_none_or(|e| e > bytes.len()) {
+                    bail!("truncated constant pool Long/Double entry at index {idx}");
+                }
+                pos += 8;
+                idx += 1;
+                if idx >= cp_count {
+                    bail!(
+                        "Long/Double at constant pool index {} overflows constant_pool_count {cp_count}",
+                        idx - 1
+                    );
+                }
+                idx += 1;
+            }
+            7 => {
+                let name_idx = read_u16(pos)?;
+                pos += 2;
+                class_name_idxs[idx] = Some(name_idx);
+                idx += 1;
+            }
+            8 | 16 | 19 | 20 => {
+                if pos.checked_add(2).is_none_or(|e| e > bytes.len()) {
+                    bail!("truncated constant pool entry at index {idx}");
+                }
+                pos += 2;
+                idx += 1;
+            }
+            15 => {
+                if pos.checked_add(3).is_none_or(|e| e > bytes.len()) {
+                    bail!("truncated constant pool MethodHandle entry at index {idx}");
+                }
+                pos += 3;
+                idx += 1;
+            }
+            _ => bail!("unknown constant pool tag {tag} at index {idx}"),
+        }
+    }
+
+    // access_flags (2 bytes) + this_class (2 bytes)
+    let _access_flags = read_u16(pos)?;
+    let this_class_idx = read_u16(pos + 2)? as usize;
+    let name_idx = class_name_idxs
+        .get(this_class_idx)
+        .and_then(|v| *v)
+        .ok_or_else(|| anyhow!("invalid this_class constant pool index {this_class_idx}"))?
+        as usize;
+    let (u_off, u_len) = utf8_slices
+        .get(name_idx)
+        .and_then(|v| *v)
+        .ok_or_else(|| anyhow!("invalid class name Utf8 constant pool index {name_idx}"))?;
+    Ok(decode_mutf8_lossless_or_lossy(&bytes[u_off..u_off + u_len]).into_owned())
+}
+
+/// Shared directory `.class` eligibility predicate: requires exact lowercase `.class` suffix,
+/// excludes `module-info.class` and `package-info.class`, and returns the resource-derived
+/// internal class name.
+pub(crate) fn dir_class_internal_name(rel: &str) -> Option<&str> {
+    let internal_name = rel.strip_suffix(".class")?;
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    if file_name == "module-info.class" || file_name == "package-info.class" {
+        return None;
+    }
+    if internal_name.is_empty() || internal_name.ends_with('/') {
+        return None;
+    }
+    Some(internal_name)
+}
+
 /// Traverse `dir_path` following symlinked package directories while preventing cycles via
 /// canonical ancestor tracking.
 ///
@@ -810,19 +993,9 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
     let (all_files, scan_notes) = collect_directory_files_with_symlinks(dir_path)?;
     let mut class_files = Vec::new();
     for (rel, path) in all_files {
-        if !rel.ends_with(".class") {
-            continue;
-        }
-        let file_name = rel.rsplit('/').next().unwrap_or(&rel);
-        if file_name == "module-info.class" || file_name == "package-info.class" {
-            continue;
-        }
-        let Some(internal_name) = rel.strip_suffix(".class") else {
+        let Some(internal_name) = dir_class_internal_name(&rel) else {
             continue;
         };
-        if internal_name.is_empty() || internal_name.ends_with('/') {
-            continue;
-        }
         class_files.push((internal_name.to_string(), path));
     }
 
@@ -843,6 +1016,7 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
                 }
                 Ok(Ok(LoadedClass {
                     internal_name: internal_name.clone(),
+                    expected_internal_name: Some(internal_name.clone()),
                     source_origin,
                     bytes,
                 }))
@@ -864,8 +1038,8 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
         dir_count: 1,
         skipped_multi_release: 0,
         skipped_invalid: invalid_classes.len(),
+        incomplete: !scan_notes.is_empty() || !invalid_classes.is_empty(),
         invalid_classes,
-        incomplete: !scan_notes.is_empty(),
         scan_notes,
     })
 }
@@ -896,11 +1070,13 @@ fn scan_loose_class_file(path: &Path) -> Result<EntryScanOutput> {
     match parsed {
         Ok(internal_name) => out.classes.push(LoadedClass {
             internal_name,
+            expected_internal_name: None,
             source_origin,
             bytes,
         }),
         Err(reason) => {
             out.skipped_invalid = 1;
+            out.incomplete = true;
             out.invalid_classes.push(InvalidClassFile {
                 origin: source_origin,
                 reason,
@@ -993,8 +1169,8 @@ fn scan_single_classpath_entry(
         dir_count: 0,
         skipped_multi_release,
         skipped_invalid: invalid_classes.len(),
+        incomplete: !invalid_classes.is_empty(),
         invalid_classes,
-        incomplete: false,
         scan_notes: Vec::new(),
     })
 }
@@ -1032,10 +1208,35 @@ pub fn scan_classpath_with_release(
         scan_notes.extend(output.scan_notes);
         for cls in output.classes {
             if seen.insert(cls.internal_name.clone()) {
-                classes.push(cls);
+                if let Some(expected) = cls.expected_internal_name.as_deref() {
+                    match read_class_this_name(&cls.bytes) {
+                        Ok(actual) if actual == expected => classes.push(cls),
+                        Ok(actual) => {
+                            skipped_invalid += 1;
+                            invalid_classes.push(InvalidClassFile {
+                                origin: cls.source_origin,
+                                reason: format!(
+                                    "class file this_class '{actual}' does not match classpath resource name '{expected}'"
+                                ),
+                            });
+                            incomplete = true;
+                        }
+                        Err(err) => {
+                            skipped_invalid += 1;
+                            invalid_classes.push(InvalidClassFile {
+                                origin: cls.source_origin,
+                                reason: format!("{err:#}"),
+                            });
+                            incomplete = true;
+                        }
+                    }
+                } else {
+                    classes.push(cls);
+                }
             }
         }
     }
+    incomplete |= !invalid_classes.is_empty();
 
     classes.sort_by(|a, b| a.internal_name.cmp(&b.internal_name));
 
@@ -2150,16 +2351,27 @@ mod tests {
 
         let deep_bytes = make_class_bytes("com/acme/sub/Deep", 65);
         let shared_a_bytes = make_class_bytes("com/a/Shared", 65);
-        let shared_b_bytes = make_class_bytes("com/b/Shared", 65);
+        let extra_acme_bytes = make_class_bytes("com/acme/Extra", 65);
+        let shared_diamond_dir = dir.path().join("shared_diamond_res");
+        fs::create_dir_all(&shared_diamond_dir).unwrap();
+        fs::write(shared_diamond_dir.join("marker.txt"), b"diamond").unwrap();
 
         fs::write(ext_acme.join("FromPkgLink.class"), &bytes_v1).unwrap();
+        fs::write(ext_acme.join("Extra.class"), &extra_acme_bytes).unwrap();
         fs::write(ext_acme.join("sub/Deep.class"), &deep_bytes).unwrap();
         fs::write(shared_leaf.join("Shared.class"), &shared_a_bytes).unwrap();
 
-        // Symlinked package directory + diamond symlinks pointing to the same canonical target.
+        // Symlinked package directory + diamond non-class symlinks pointing to the same canonical target.
         symlink(&ext_acme, classes_dir.join("com/acme")).unwrap();
         symlink(&shared_leaf, classes_dir.join("com/a")).unwrap();
-        symlink(&shared_leaf, classes_dir.join("com/b")).unwrap();
+        symlink(&shared_diamond_dir, classes_dir.join("com/diamond_one")).unwrap();
+        symlink(&shared_diamond_dir, classes_dir.join("com/diamond_two")).unwrap();
+
+        let (raw_files, raw_notes) = collect_directory_files_with_symlinks(&classes_dir).unwrap();
+        assert!(raw_notes.is_empty(), "diamond symlinks must not trigger cycle notes: {raw_notes:?}");
+        let raw_rels: Vec<&str> = raw_files.iter().map(|(r, _)| r.as_str()).collect();
+        assert!(raw_rels.contains(&"com/diamond_one/marker.txt"));
+        assert!(raw_rels.contains(&"com/diamond_two/marker.txt"));
 
         let res1 = scan_classpath(std::slice::from_ref(&classes_dir)).unwrap();
         assert!(!res1.incomplete, "unexpected notes: {:?}", res1.scan_notes);
@@ -2171,12 +2383,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "com/a/Shared",
+                "com/acme/Extra",
                 "com/acme/FromPkgLink",
                 "com/acme/sub/Deep",
-                "com/b/Shared",
             ]
         );
-        let _ = shared_b_bytes;
 
         // Mutating class bytes behind symlinked package directory changes classpath_sha256.
         fs::write(ext_acme.join("FromPkgLink.class"), &bytes_v2).unwrap();
@@ -2417,5 +2628,69 @@ mod tests {
         assert_eq!(loose_res.classes.len(), 1);
         assert_eq!(loose_res.classes[0].internal_name, "com/example/LooseUpper");
         assert_eq!(loose_res.classes[0].bytes, loose_bytes);
+    }
+
+    #[test]
+    fn ae_stat_10_validates_this_class_on_winning_dir_and_jar_entries() {
+        let dir = TempDir::new().unwrap();
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("com/acme")).unwrap();
+
+        let real_foo = make_class_bytes("com/acme/Foo", 65);
+        let wrong_for_foo = make_class_bytes("com/evil/NotFoo", 65);
+
+        // 1. Directory entry with mismatched `this_class` is invalid and marks scan incomplete.
+        fs::write(classes_dir.join("com/acme/Foo.class"), &wrong_for_foo).unwrap();
+        let bad_dir_res = scan_classpath(std::slice::from_ref(&classes_dir)).unwrap();
+        assert!(bad_dir_res.classes.is_empty());
+        assert_eq!(bad_dir_res.skipped_invalid, 1);
+        assert!(bad_dir_res.incomplete);
+        assert_eq!(bad_dir_res.invalid_classes.len(), 1);
+        assert!(bad_dir_res.invalid_classes[0].reason.contains("com/evil/NotFoo"));
+        assert!(bad_dir_res.invalid_classes[0].reason.contains("com/acme/Foo"));
+
+        // 2. Winning mismatch in entry 1 blocks even a valid shadowed entry 2.
+        let good_dir = dir.path().join("good_classes");
+        fs::create_dir_all(good_dir.join("com/acme")).unwrap();
+        fs::write(good_dir.join("com/acme/Foo.class"), &real_foo).unwrap();
+        let first_bad_res = scan_classpath(&[classes_dir.clone(), good_dir.clone()]).unwrap();
+        assert!(first_bad_res.classes.is_empty());
+        assert_eq!(first_bad_res.skipped_invalid, 1);
+        assert!(first_bad_res.incomplete);
+
+        // 3. Valid winner in entry 1 shadows mismatched entry 2 without false failure.
+        let first_good_res = scan_classpath(&[good_dir, classes_dir]).unwrap();
+        assert_eq!(first_good_res.classes.len(), 1);
+        assert_eq!(first_good_res.skipped_invalid, 0);
+        assert!(!first_good_res.incomplete);
+
+        // 4. Archive entry with mismatched `this_class` is also flagged invalid & incomplete.
+        let bad_jar = dir.path().join("bad.jar");
+        fs::write(
+            &bad_jar,
+            build_synthetic_zip(
+                &[ZipEntrySpec {
+                    name: "com/acme/Bar.class".to_string(),
+                    data: make_class_bytes("com/evil/WrongBar", 65),
+                    deflate: false,
+                    use_zip64: false,
+                }],
+                false,
+            ),
+        )
+        .unwrap();
+        let bad_jar_res = scan_classpath(&[bad_jar]).unwrap();
+        assert!(bad_jar_res.classes.is_empty());
+        assert_eq!(bad_jar_res.skipped_invalid, 1);
+        assert!(bad_jar_res.incomplete);
+        assert!(bad_jar_res.invalid_classes[0].reason.contains("com/evil/WrongBar"));
+
+        // 5. Loose `.class` file anywhere on disk preserves its own `this_class`.
+        let loose = dir.path().join("arbitrary-name.class");
+        fs::write(&loose, make_class_bytes("com/acme/LooseClass", 65)).unwrap();
+        let loose_res = scan_classpath(&[loose]).unwrap();
+        assert_eq!(loose_res.classes.len(), 1);
+        assert_eq!(loose_res.classes[0].internal_name, "com/acme/LooseClass");
+        assert!(!loose_res.incomplete);
     }
 }

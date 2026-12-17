@@ -678,6 +678,10 @@ def _execute_forked(
                 server_cwd=eff_cwd,
                 default_project_root=cfg.project_root,
             )
+            eff_project_root = (
+                eff_cfg.project_root or default_project_root or eff_cwd
+            ).resolve()
+            os.environ["REWIND_PROJECT_ROOT"] = str(eff_project_root)
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
             child_wall_ms = resolve_wall_timeout_ms(default_ms=120_000)
@@ -1255,6 +1259,8 @@ def _execute_checkpoint_mid_exec(
                     else resolved_root
                 ),
             )
+            project_root = (eff_cfg.project_root or resolved_root).resolve()
+            os.environ["REWIND_PROJECT_ROOT"] = str(project_root)
             ckpt_base_dir = Path(tempfile.mkdtemp(prefix="rewind-ckpt-"))
             base_session_cfg = replace(eff_cfg, run_dir=ckpt_base_dir, probe_outcome_path=None)
             if hasattr(threading, "_active_limbo_lock"):
@@ -1275,7 +1281,6 @@ def _execute_checkpoint_mid_exec(
             _orig.orig_random_inst.seed(eff_cfg.seed)
 
             checkpoint_baseline_fds = list_open_fds()
-            project_root = (eff_cfg.project_root or resolved_root).resolve()
             with _temporary_chdir_root(project_root):
                 if str(project_root) not in sys.path:
                     sys.path.insert(0, str(project_root))
@@ -1402,6 +1407,8 @@ def _execute_checkpoint_mid_exec(
                             _redirect_child_fds(p_cfg.run_dir)
                             if STARTUP_PYTHONHASHSEED is not None:
                                 os.environ["PYTHONHASHSEED"] = STARTUP_PYTHONHASHSEED
+                            probe_root = (p_cfg.project_root or project_root).resolve()
+                            os.environ["REWIND_PROJECT_ROOT"] = str(probe_root)
 
                             from .protocol import open_raw_fd_file
 

@@ -1,4 +1,4 @@
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -7,6 +7,11 @@ exports_files([
     "pytest.bzl",
     "pytest_runner.py",
 ])
+
+py_library(
+    name = "wheel_builder_lib",
+    srcs = ["wheel_builder.py"],
+)
 
 py_binary(
     name = "wheel_builder",
@@ -25,5 +30,8 @@ py_test(
     data = [
         "//python:pyproject.toml",
         "//python:wheel",
+    ],
+    deps = [
+        ":wheel_builder_lib",
     ],
 )

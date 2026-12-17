@@ -17,6 +17,13 @@ from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_support
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+class _DefaultInt(int):
+    """Sentinel int subclass distinguishing implicit decorator defaults from explicit seeds."""
+
+
+_DEFAULT_CHECK_SEEDS = _DefaultInt(50)
+
+
 @overload
 def check(func: F) -> F: ...
 
@@ -72,7 +79,7 @@ def check(
 def check(
     func: F | None = None,
     *,
-    seeds: int = 50,
+    seeds: int = _DEFAULT_CHECK_SEEDS,
     seed: int = 0,
     strategy: str = "pct",
     depth: int = 3,
@@ -132,8 +139,9 @@ def check(
         raise ValueError("step_cost_ns must be >= 0")
     if sleep_jitter_pct is not None and int(sleep_jitter_pct) < 0:
         raise ValueError("sleep_jitter_pct must be >= 0")
+    explicit_seeds = seeds is not _DEFAULT_CHECK_SEEDS and seeds is not None
     cfg = {
-        "seeds": seeds,
+        "seeds": int(seeds),
         "seed": seed,
         "strategy": norm_strategy,
         "depth": depth,
@@ -179,6 +187,7 @@ def check(
 
     def decorator(fn: F) -> F:
         setattr(fn, "_rewind_config", dict(cfg))
+        setattr(fn, "_rewind_explicit_seeds", explicit_seeds)
         return fn
 
     if func is not None:

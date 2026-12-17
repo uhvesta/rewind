@@ -2586,6 +2586,11 @@ for _rand_name in _orig.orig_random_funcs:
 
 
 _rewind_random_inst = _RewindGlobalRandom()
+_REWIND_RANDOM_FUNCS: dict[str, Any] = {
+    _name: getattr(_rewind_random_inst, _name)
+    for _name in _orig.orig_random_funcs
+    if hasattr(_rewind_random_inst, _name)
+}
 
 
 def snapshot_tempfile_state() -> tuple[Any, Any]:
@@ -3630,14 +3635,81 @@ def _patched_Future_init(self: Any) -> None:
         self._rewind_id = seq
 
 
+def _acquire_futures_sort_key(fut: Any, sched: Any) -> tuple[int, tuple[int, int]]:
+    return (
+        1 if _is_native_condition_future(fut) else 0,
+        _cf_future_sort_key(fut, sched),
+    )
+
+
+def _partition_acquire_futures(futures: Iterable[Any]) -> tuple[list[Any], list[Any]]:
+    managed: list[Any] = []
+    native: list[Any] = []
+    for future in futures:
+        if _is_native_condition_future(future):
+            native.append(future)
+        else:
+            managed.append(future)
+    return managed, native
+
+
 def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
-        self.futures = _prepare_cf_futures(
+        prepared = _prepare_cf_futures(
             futures, sched, op="futures.acquire", deduplicate=False
         )
+        self.futures = sorted(
+            prepared, key=lambda f: _acquire_futures_sort_key(f, sched)
+        )
     else:
-        self.futures = sorted(futures, key=lambda f: _cf_future_sort_key(f, None))
+        self.futures = sorted(
+            futures, key=lambda f: _acquire_futures_sort_key(f, None)
+        )
+
+
+def _patched_AcquireFutures_enter(self: Any) -> None:
+    managed, native = _partition_acquire_futures(self.futures)
+    acquired_managed: list[Any] = []
+    acquired_native: list[Any] = []
+    try:
+        for future in managed:
+            future._condition.acquire()
+            acquired_managed.append(future)
+        for future in native:
+            future._condition.acquire()
+            acquired_native.append(future)
+    except BaseException:
+        for future in reversed(acquired_native):
+            try:
+                future._condition.release()
+            except Exception:
+                pass
+        for future in reversed(acquired_managed):
+            try:
+                future._condition.release()
+            except Exception:
+                pass
+        raise
+
+
+def _patched_AcquireFutures_exit(self: Any, *args: Any) -> None:
+    managed, native = _partition_acquire_futures(self.futures)
+    first_exc: BaseException | None = None
+    for future in reversed(native):
+        try:
+            future._condition.release()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    for future in reversed(managed):
+        try:
+            future._condition.release()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
 
 
 def _patched_Future_invoke_callbacks(self: Any) -> None:
@@ -3718,14 +3790,46 @@ def _patched_yield_finished_futures(fs: list[Any], waiter: Any, ref_collect: Any
 
 class _ProcessWaitEvent(_orig.RawEvent):
     @_external_call
-    def wait(self, timeout: float | None = None) -> bool:
+    def wait(
+        self,
+        timeout: float | None = None,
+        *,
+        real_endtime: float | None = None,
+    ) -> bool:
         sched = get_active_scheduler()
         if sched is None or sched._should_bypass_sync():
+            if real_endtime is not None and math.isfinite(real_endtime):
+                rem = max(0.0, real_endtime - _orig.orig_monotonic())
+                eff_bypass = rem if timeout is None else min(float(timeout), rem)
+                return super().wait(eff_bypass)
             return super().wait(timeout)
-        deadline = None if timeout is None else _orig.orig_monotonic() + timeout
-        delay = .001
+        if timeout is not None:
+            if not isinstance(timeout, (int, float)):
+                return super().wait(timeout)
+            if math.isnan(timeout) or timeout <= 0:
+                return self.is_set()
+        if real_endtime is None:
+            real_endtime = (
+                _orig.orig_monotonic() + float(timeout)
+                if (timeout is not None and math.isfinite(timeout))
+                else None
+            )
+        elif not math.isfinite(real_endtime):
+            real_endtime = None
+        delay = 0.001
+        loc = _external_caller_loc(sched)
         while not self.is_set():
-            expired, delay = _real_wait_step(sched, deadline, delay, super().wait)
+            if real_endtime is not None and _orig.orig_monotonic() >= real_endtime:
+                return self.is_set()
+            if not sched.has_other_runnable_threads() and sched.has_sleeping_threads():
+                sched.touch_external_wait()
+                if sched._abort_requested:
+                    raise RewindAbortError()
+                sched.selector_yield(loc=loc, step_ns=1_000_000)
+                continue
+            expired, delay = _real_wait_step(
+                sched, real_endtime, delay, super().wait, loc=loc
+            )
             if expired:
                 return self.is_set()
         return True
@@ -3734,11 +3838,17 @@ class _ProcessWaitEvent(_orig.RawEvent):
 def _patched_create_and_install_waiters(fs: Any, return_when: Any) -> Any:
     waiter = _orig.orig_create_and_install_waiters(fs, return_when)
     # All future conditions are still held here, before any worker can signal.
-    if any(getattr(f, "_rewind_process_future", False) for f in fs):
+    cf_base = concurrent.futures._base
+    pending_fs = [
+        f
+        for f in fs
+        if f._state not in (cf_base.CANCELLED_AND_NOTIFIED, cf_base.FINISHED)
+    ]
+    if any(getattr(f, "_rewind_process_future", False) for f in pending_fs):
         waiter.event = _ProcessWaitEvent()
         if hasattr(waiter, "lock"):
             waiter.lock = _orig.orig_Lock()
-    elif any(_is_native_condition_future(f) for f in fs):
+    elif any(_is_native_condition_future(f) for f in pending_fs):
         waiter.event = _orig.orig_Event()
         if hasattr(waiter, "lock"):
             waiter.lock = _orig.orig_Lock()
@@ -3786,6 +3896,7 @@ def _patched_cf_wait(
             _DeterministicTaskSet(sorted_not_done),
         )
 
+    early_done = False
     with cf_base._AcquireFutures(fs_det):
         done_set = _orig.orig_builtins_set(
             f
@@ -3793,17 +3904,24 @@ def _patched_cf_wait(
             if f._state in (cf_base.CANCELLED_AND_NOTIFIED, cf_base.FINISHED)
         )
         if return_when == cf_base.FIRST_COMPLETED and done_set:
-            return _finish(done_set)
-        if return_when == cf_base.FIRST_EXCEPTION and done_set:
+            early_done = True
+        elif return_when == cf_base.FIRST_EXCEPTION and done_set:
             done_ordered = sorted(done_set, key=lambda f: _cf_future_sort_key(f, sched))
-            if any(
-                not f.cancelled() and f.exception() is not None
-                for f in done_ordered
-            ):
-                return _finish(done_set)
-        if len(done_set) == len(fs_det):
-            return _finish(done_set)
-        waiter = cf_base._create_and_install_waiters(fs_det, return_when)
+            for f in done_ordered:
+                if hasattr(f, "_exception"):
+                    if f._state != cf_base.CANCELLED_AND_NOTIFIED and f._exception is not None:
+                        early_done = True
+                        break
+                elif not f.cancelled() and f.exception() is not None:
+                    early_done = True
+                    break
+        if not early_done and len(done_set) == len(fs_det):
+            early_done = True
+        if not early_done:
+            waiter = cf_base._create_and_install_waiters(fs_det, return_when)
+
+    if early_done:
+        return _finish(done_set)
 
     try:
         if getattr(waiter, "_rewind_native_waiter", False):
@@ -3829,7 +3947,20 @@ def _iter_cf_as_completed(
     cf_base = concurrent.futures._base
     sched = get_active_scheduler()
     if timeout is not None:
-        end_time = timeout + time.monotonic()
+        if isinstance(timeout, (int, float)) and math.isinf(timeout) and timeout > 0:
+            eff_timeout: float | None = None
+        else:
+            eff_timeout = float(timeout)
+    else:
+        eff_timeout = None
+    if eff_timeout is not None:
+        virt_end_time = eff_timeout + time.monotonic()
+        real_end_time: float | None = (
+            eff_timeout + _orig.orig_monotonic() if math.isfinite(eff_timeout) else eff_timeout
+        )
+    else:
+        virt_end_time = 0.0
+        real_end_time = None
     total_futures = len(fs_det)
     with cf_base._AcquireFutures(fs_det):
         finished_list = [
@@ -3840,36 +3971,69 @@ def _iter_cf_as_completed(
         finished_raw = _orig.orig_builtins_set(finished_list)
         pending = _DeterministicTaskSet(f for f in fs_det if f not in finished_raw)
         waiter = cf_base._create_and_install_waiters(fs_det, cf_base._AS_COMPLETED)
+    is_process_waiter = isinstance(waiter.event, _ProcessWaitEvent)
+    is_native_waiter = bool(getattr(waiter, "_rewind_native_waiter", False))
+    uses_real_deadline = is_process_waiter or is_native_waiter
     try:
         yield from cf_base._yield_finished_futures(
             finished_list, waiter, ref_collect=(fs_det,)
         )
         while pending:
-            if timeout is None:
-                wait_timeout = None
+            wait_real_endtime: float | None = None
+            if eff_timeout is None:
+                wait_timeout: float | None = None
+            elif math.isnan(eff_timeout):
+                raise TimeoutError(
+                    f"{len(pending)} (of {total_futures}) futures unfinished"
+                )
+            elif uses_real_deadline:
+                assert real_end_time is not None
+                real_rem = real_end_time - _orig.orig_monotonic()
+                if is_process_waiter:
+                    wait_timeout = real_rem
+                else:
+                    virt_rem = virt_end_time - time.monotonic()
+                    wait_timeout = min(real_rem, virt_rem)
+                if wait_timeout < 0:
+                    raise TimeoutError(
+                        f"{len(pending)} (of {total_futures}) futures unfinished"
+                    )
+                wait_real_endtime = (
+                    real_end_time if math.isfinite(real_end_time) else None
+                )
             else:
-                wait_timeout = end_time - time.monotonic()
+                wait_timeout = virt_end_time - time.monotonic()
                 if wait_timeout < 0:
                     raise TimeoutError(
                         f"{len(pending)} (of {total_futures}) futures unfinished"
                     )
             if (
-                getattr(waiter, "_rewind_native_waiter", False)
+                is_native_waiter
                 and sched is not None
                 and not sched._should_bypass_sync()
             ):
-                sched.wait_native_cf_futures(
+                wait_ok = sched.wait_native_cf_futures(
                     list(pending),
                     waiter.event,
                     timeout=wait_timeout,
                     loc=_external_caller_loc(sched),
+                    real_endtime=wait_real_endtime,
+                )
+            elif is_process_waiter:
+                wait_ok = waiter.event.wait(
+                    wait_timeout,
+                    real_endtime=wait_real_endtime,
                 )
             else:
-                waiter.event.wait(wait_timeout)
+                wait_ok = waiter.event.wait(wait_timeout)
             with waiter.lock:
                 finished_list = waiter.finished_futures
                 waiter.finished_futures = []
                 waiter.event.clear()
+            if eff_timeout is not None and not wait_ok and not finished_list:
+                raise TimeoutError(
+                    f"{len(pending)} (of {total_futures}) futures unfinished"
+                )
             finished_list.reverse()
             yield from cf_base._yield_finished_futures(
                 finished_list, waiter, ref_collect=(fs_det, pending)
@@ -7913,6 +8077,8 @@ def _patched_asyncio_cancel_all_tasks(loop: Any) -> Any:
 
 _PATCHED_ALL_TASKS_REFS: list[tuple[Any, Any]] = []
 _PATCHED_MODULE_REFS: list[tuple[dict[str, Any], str, Any, Any]] = []
+_PREEXISTING_PATCHED_MODULE_REFS: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+_ACTIVE_STDLIB_REVERSE_BY_ID: dict[int, tuple[Any, Any]] = {}
 _STDLIB_REBIND_BY_ID: dict[int, tuple[Any, Any]] | None = None
 _REBIND_SKIP_TOP_PACKAGES = frozenset(
     {
@@ -8053,8 +8219,9 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
     if _ORIG_SECRETS_RANDBITS is not None:
         pairs.append((_ORIG_SECRETS_RANDBITS, _rewind_secrets_randbits))
     for name, orig_rfn in _orig.orig_random_funcs.items():
-        if hasattr(_rewind_random_inst, name):
-            pairs.append((orig_rfn, getattr(_rewind_random_inst, name)))
+        patched_rfn = _REWIND_RANDOM_FUNCS.get(name)
+        if patched_rfn is not None:
+            pairs.append((orig_rfn, patched_rfn))
     by_id: dict[int, tuple[Any, Any]] = {}
     for orig_obj, patched_obj in pairs:
         if orig_obj is not None and id(orig_obj) not in by_id:
@@ -8062,23 +8229,37 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
     return by_id
 
 
-def _rebind_imported_stdlib_refs() -> None:
-    """Rebind already-imported module-level stdlib references to active Rewind wrappers."""
+def _active_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
     global _STDLIB_REBIND_BY_ID
-    _PATCHED_MODULE_REFS.clear()
     rebind_by_id = _STDLIB_REBIND_BY_ID
     if rebind_by_id is None:
         rebind_by_id = _build_stdlib_rebind_map()
         _STDLIB_REBIND_BY_ID = rebind_by_id
-    rebind_by_id = dict(rebind_by_id)
+    active = dict(rebind_by_id)
     if _PATCHED_DATETIME:
-        rebind_by_id[id(_orig.orig_datetime)] = (_orig.orig_datetime, datetime.datetime)
+        active[id(_orig.orig_datetime)] = (_orig.orig_datetime, datetime.datetime)
     else:
-        rebind_by_id.pop(id(_orig.orig_datetime), None)
+        active.pop(id(_orig.orig_datetime), None)
     if _PATCHED_DATE:
-        rebind_by_id[id(_orig.orig_date)] = (_orig.orig_date, datetime.date)
+        active[id(_orig.orig_date)] = (_orig.orig_date, datetime.date)
     else:
-        rebind_by_id.pop(id(_orig.orig_date), None)
+        active.pop(id(_orig.orig_date), None)
+    return active
+
+
+def _active_stdlib_reverse_map(
+    rebind_by_id: dict[int, tuple[Any, Any]] | None = None,
+) -> dict[int, tuple[Any, Any]]:
+    if rebind_by_id is None:
+        rebind_by_id = _active_stdlib_rebind_map()
+    reverse_by_id: dict[int, tuple[Any, Any]] = {}
+    for orig_obj, patched_obj in rebind_by_id.values():
+        reverse_by_id.setdefault(id(patched_obj), (patched_obj, orig_obj))
+    reverse_by_id.setdefault(id(_patched_io_open), (_patched_io_open, _orig.orig_io_open))
+    return reverse_by_id
+
+
+def _iter_rebindable_module_dicts() -> Iterator[dict[str, Any]]:
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
     for mod_name, mod in list(sys.modules.items()):
         if mod is None:
@@ -8093,10 +8274,21 @@ def _rebind_imported_stdlib_refs() -> None:
             if "rewindpy" in mod_file or "_pytest" in mod_file:
                 continue
         mod_dict = getattr(mod, "__dict__", None)
-        if not isinstance(mod_dict, dict):
-            continue
+        if isinstance(mod_dict, dict):
+            yield mod_dict
+
+
+def _rebind_imported_stdlib_refs() -> None:
+    """Rebind already-imported module-level stdlib references to active Rewind wrappers."""
+    _PATCHED_MODULE_REFS.clear()
+    _PREEXISTING_PATCHED_MODULE_REFS.clear()
+    rebind_by_id = _active_stdlib_rebind_map()
+    reverse_by_id = _active_stdlib_reverse_map(rebind_by_id)
+    _ACTIVE_STDLIB_REVERSE_BY_ID.clear()
+    _ACTIVE_STDLIB_REVERSE_BY_ID.update(reverse_by_id)
+    for mod_dict in _iter_rebindable_module_dicts():
         pending: list[tuple[str, Any, Any]] | None = None
-        for attr_name, cur_val in mod_dict.items():
+        for attr_name, cur_val in list(mod_dict.items()):
             if attr_name.startswith(("orig_", "_orig_", "real_", "_real_")):
                 continue
             entry = rebind_by_id.get(id(cur_val))
@@ -8104,6 +8296,17 @@ def _rebind_imported_stdlib_refs() -> None:
                 if pending is None:
                     pending = []
                 pending.append((attr_name, entry[0], entry[1]))
+            else:
+                rev_entry = reverse_by_id.get(id(cur_val))
+                if rev_entry is not None and cur_val is rev_entry[0]:
+                    pre_entry = _PREEXISTING_PATCHED_MODULE_REFS.get(id(mod_dict))
+                    if pre_entry is None:
+                        _PREEXISTING_PATCHED_MODULE_REFS[id(mod_dict)] = (
+                            mod_dict,
+                            {attr_name: cur_val},
+                        )
+                    else:
+                        pre_entry[1][attr_name] = cur_val
         if pending is not None:
             for attr_name, orig_obj, patched_obj in pending:
                 try:
@@ -8114,7 +8317,7 @@ def _rebind_imported_stdlib_refs() -> None:
 
 
 def _restore_imported_stdlib_refs() -> None:
-    """Restore module-level stdlib references rebound by ``_rebind_imported_stdlib_refs``."""
+    """Restore module-level stdlib references rebound or imported during patching."""
     for mod_dict, attr_name, orig_obj, patched_obj in _PATCHED_MODULE_REFS:
         try:
             if mod_dict.get(attr_name) is patched_obj:
@@ -8122,6 +8325,35 @@ def _restore_imported_stdlib_refs() -> None:
         except Exception:
             pass
     _PATCHED_MODULE_REFS.clear()
+    reverse_by_id = dict(_ACTIVE_STDLIB_REVERSE_BY_ID)
+    if not reverse_by_id:
+        reverse_by_id = _active_stdlib_reverse_map()
+    preexisting = dict(_PREEXISTING_PATCHED_MODULE_REFS)
+    _PREEXISTING_PATCHED_MODULE_REFS.clear()
+    _ACTIVE_STDLIB_REVERSE_BY_ID.clear()
+    if not reverse_by_id:
+        return
+    for mod_dict in _iter_rebindable_module_dicts():
+        pre_entry = preexisting.get(id(mod_dict))
+        pre_attrs = pre_entry[1] if pre_entry is not None and pre_entry[0] is mod_dict else None
+        pending: list[tuple[str, Any, Any]] | None = None
+        for attr_name, cur_val in list(mod_dict.items()):
+            if attr_name.startswith(("orig_", "_orig_", "real_", "_real_")):
+                continue
+            if pre_attrs is not None and attr_name in pre_attrs and cur_val is pre_attrs[attr_name]:
+                continue
+            rev_entry = reverse_by_id.get(id(cur_val))
+            if rev_entry is not None and cur_val is rev_entry[0]:
+                if pending is None:
+                    pending = []
+                pending.append((attr_name, rev_entry[0], rev_entry[1]))
+        if pending is not None:
+            for attr_name, patched_obj, orig_obj in pending:
+                try:
+                    if mod_dict.get(attr_name) is patched_obj:
+                        mod_dict[attr_name] = orig_obj
+                except Exception:
+                    pass
 
 
 class _DeterministicTaskSet(_orig.orig_builtins_set):  # type: ignore[misc]
@@ -9805,6 +10037,8 @@ def install_patches(
     concurrent.futures._base.Future.__init__ = _patched_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _patched_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _patched_AcquireFutures_init  # type: ignore[method-assign]
+    concurrent.futures._base._AcquireFutures.__enter__ = _patched_AcquireFutures_enter  # type: ignore[method-assign]
+    concurrent.futures._base._AcquireFutures.__exit__ = _patched_AcquireFutures_exit  # type: ignore[method-assign]
     if _orig.orig_cf_yield_finished_futures is not None:
         concurrent.futures._base._yield_finished_futures = _patched_yield_finished_futures  # type: ignore[attr-defined]
     concurrent.futures._base._create_and_install_waiters = _patched_create_and_install_waiters
@@ -9852,9 +10086,8 @@ def install_patches(
     if _ORIG_RANDOM_URANDOM is not None:
         random._urandom = _rewind_os_urandom  # type: ignore[attr-defined]
     random._inst = _rewind_random_inst  # type: ignore[attr-defined]
-    for name in _orig.orig_random_funcs:
-        if hasattr(_rewind_random_inst, name):
-            setattr(random, name, getattr(_rewind_random_inst, name))
+    for name, patched_rfn in _REWIND_RANDOM_FUNCS.items():
+        setattr(random, name, patched_rfn)
 
     # uuid, secrets, & os.urandom
     _SAVED_UUID_LAST_TIMESTAMP = getattr(uuid, "_last_timestamp", _SENTINEL)
@@ -10129,6 +10362,8 @@ def uninstall_patches() -> None:
     concurrent.futures._base.Future.__init__ = _orig.orig_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _orig.orig_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _orig.orig_AcquireFutures_init  # type: ignore[method-assign]
+    concurrent.futures._base._AcquireFutures.__enter__ = _orig.orig_AcquireFutures_enter  # type: ignore[method-assign]
+    concurrent.futures._base._AcquireFutures.__exit__ = _orig.orig_AcquireFutures_exit  # type: ignore[method-assign]
     if _orig.orig_cf_yield_finished_futures is not None:
         concurrent.futures._base._yield_finished_futures = _orig.orig_cf_yield_finished_futures  # type: ignore[attr-defined]
     concurrent.futures._base._create_and_install_waiters = _orig.orig_create_and_install_waiters

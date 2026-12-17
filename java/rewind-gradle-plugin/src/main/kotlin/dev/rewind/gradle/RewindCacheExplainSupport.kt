@@ -2,9 +2,15 @@ package dev.rewind.gradle
 
 import org.gradle.api.Task
 import org.gradle.api.artifacts.Configuration
+import org.gradle.api.internal.TaskOutputsInternal
+import org.gradle.api.internal.tasks.DefaultTaskOutputs
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.compile.AbstractCompile
 import org.gradle.api.tasks.testing.Test
+import org.gradle.internal.file.TreeType
+import org.gradle.internal.properties.OutputFilePropertyType
+import org.gradle.internal.properties.PropertyValue
+import org.gradle.internal.properties.PropertyVisitor
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -160,6 +166,26 @@ internal object RewindCacheExplainSupport {
         return deps.toList()
     }
 
+    internal fun reconcileOutputFilesAndDirs(
+        outputFiles: Collection<String>,
+        outputDirs: Collection<String>
+    ): Pair<List<String>, List<String>> {
+        val dirs = TreeSet<String>()
+        for (d in outputDirs) {
+            if (d.isNotEmpty()) {
+                dirs.add(d)
+            }
+        }
+        val normalizedDirKeys = dirs.mapTo(HashSet()) { it.trimEnd('/') }
+        val files = TreeSet<String>()
+        for (f in outputFiles) {
+            if (f !in dirs && f.trimEnd('/') !in normalizedDirKeys) {
+                files.add(f)
+            }
+        }
+        return files.toList() to dirs.toList()
+    }
+
     internal fun collectTaskOutputsAndDependencies(
         task: Task,
         rootDir: File,
@@ -185,27 +211,79 @@ internal object RewindCacheExplainSupport {
             }
         }
 
-        runCatching {
-            for (outFile in task.outputs.files.files) {
-                val p = resolveSafe(outFile.toPath())
-                if (tempDirPath != null && (p == tempDirPath || p.startsWith(tempDirPath))) continue
-                val formatted = formatPath(outFile)
+        val declaredOutputs = LinkedHashMap<File, Boolean>()
+        var unpackedFromMetadata = false
+        val defaultOutputs = task.outputs as? DefaultTaskOutputs
+        if (defaultOutputs != null) {
+            runCatching {
+                for (spec in defaultOutputs.fileProperties) {
+                    val isDirByType = spec.outputType == TreeType.DIRECTORY
+                    val files = runCatching { spec.propertyFiles.files }.getOrElse {
+                        runCatching { listOf(spec.outputFile) }.getOrDefault(emptyList())
+                    }
+                    for (outFile in files) {
+                        val isDir = isDirByType || outFile.isDirectory
+                        declaredOutputs[outFile] = (declaredOutputs[outFile] == true) || isDir
+                    }
+                }
+                unpackedFromMetadata = true
+            }
+        }
+        if (!unpackedFromMetadata) {
+            val outputsInternal = task.outputs as? TaskOutputsInternal
+            if (outputsInternal != null) {
+                runCatching {
+                    outputsInternal.visitRegisteredProperties(object : PropertyVisitor {
+                        override fun visitOutputFileProperty(
+                            propertyName: String,
+                            optional: Boolean,
+                            value: PropertyValue,
+                            filePropertyType: OutputFilePropertyType
+                        ) {
+                            val isDirByType = filePropertyType == OutputFilePropertyType.DIRECTORY ||
+                                filePropertyType == OutputFilePropertyType.DIRECTORIES
+                            val files = RewindHermeticityAuditor.resolvePropertyFiles(runCatching { value.call() }.getOrNull())
+                            for (outFile in files) {
+                                val isDir = isDirByType || outFile.isDirectory
+                                declaredOutputs[outFile] = (declaredOutputs[outFile] == true) || isDir
+                            }
+                        }
+                    })
+                    unpackedFromMetadata = true
+                }
+            }
+        }
+        if (!unpackedFromMetadata) {
+            declaredOutputs.clear()
+            runCatching {
+                for (outFile in task.outputs.files.files) {
+                    declaredOutputs[outFile] = (declaredOutputs[outFile] == true) || outFile.isDirectory
+                }
+            }
+        }
+
+        for ((outFile, isDir) in declaredOutputs) {
+            val p = resolveSafe(outFile.toPath())
+            if (tempDirPath != null && (p == tempDirPath || p.startsWith(tempDirPath))) continue
+            val formatted = formatPath(outFile)
+            if (isDir) {
+                outputDirs.add(formatted)
                 if (outFile.isDirectory) {
-                    outputDirs.add(formatted)
                     for (child in RewindHermeticityAuditor.expandRegularFiles(setOf(outFile))) {
                         val cp = resolveSafe(child.toPath())
                         if (tempDirPath != null && (cp == tempDirPath || cp.startsWith(tempDirPath))) continue
                         outputFiles.add(formatPath(child))
                     }
-                } else {
-                    outputFiles.add(formatted)
                 }
+            } else {
+                outputFiles.add(formatted)
             }
         }
 
+        val (reconciledFiles, reconciledDirs) = reconcileOutputFilesAndDirs(outputFiles, outputDirs)
         return TaskOutputsAndDeps(
-            outputFiles = outputFiles.toList(),
-            outputDirs = outputDirs.toList(),
+            outputFiles = reconciledFiles,
+            outputDirs = reconciledDirs,
             dependsOn = collectTaskDependencies(task, precomputedDependsOn)
         )
     }
@@ -281,8 +359,10 @@ internal object RewindCacheExplainSupport {
         precomputedDependsOn: Collection<String> = emptyList()
     ): TaskFingerprint {
         val fresh = collectTaskOutputsAndDependencies(task, rootDir, precomputedDependsOn)
-        val mergedFiles = (existing.outputFiles + fresh.outputFiles).toSortedSet().toList()
-        val mergedDirs = (existing.outputDirs + fresh.outputDirs).toSortedSet().toList()
+        val (mergedFiles, mergedDirs) = reconcileOutputFilesAndDirs(
+            existing.outputFiles + fresh.outputFiles,
+            existing.outputDirs + fresh.outputDirs
+        )
         val mergedDeps = (existing.dependsOn + fresh.dependsOn).toSortedSet().toList()
         return existing.copy(
             outputFiles = mergedFiles,
@@ -353,8 +433,14 @@ internal object RewindCacheExplainSupport {
             val out = outcomeByPath[path]
             val pre = precomputedOutputsAndDeps[path]
             if (snap != null) {
-                val mergedOutFiles = if (pre != null) (snap.outputFiles + pre.outputFiles).toSortedSet().toList() else snap.outputFiles
-                val mergedOutDirs = if (pre != null) (snap.outputDirs + pre.outputDirs).toSortedSet().toList() else snap.outputDirs
+                val (mergedOutFiles, mergedOutDirs) = if (pre != null) {
+                    reconcileOutputFilesAndDirs(
+                        snap.outputFiles + pre.outputFiles,
+                        snap.outputDirs + pre.outputDirs
+                    )
+                } else {
+                    reconcileOutputFilesAndDirs(snap.outputFiles, snap.outputDirs)
+                }
                 val mergedDeps = if (pre != null) (snap.dependsOn + pre.dependsOn).toSortedSet().toList() else snap.dependsOn
                 merged.add(
                     snap.copy(
@@ -367,6 +453,10 @@ internal object RewindCacheExplainSupport {
                     )
                 )
             } else if (out != null) {
+                val (reconciledOutFiles, reconciledOutDirs) = reconcileOutputFilesAndDirs(
+                    pre?.outputFiles.orEmpty(),
+                    pre?.outputDirs.orEmpty()
+                )
                 merged.add(
                     TaskFingerprint(
                         taskPath = path,
@@ -378,8 +468,8 @@ internal object RewindCacheExplainSupport {
                         inputProperties = emptyMap(),
                         inputFiles = emptyList(),
                         absolutePathLeaks = emptyList(),
-                        outputFiles = pre?.outputFiles.orEmpty(),
-                        outputDirs = pre?.outputDirs.orEmpty(),
+                        outputFiles = reconciledOutFiles,
+                        outputDirs = reconciledOutDirs,
                         dependsOn = pre?.dependsOn.orEmpty()
                     )
                 )
@@ -746,6 +836,7 @@ internal object RewindCacheExplainSupport {
             "rootDir" to rootDir.canonicalFile.absolutePath.replace(File.separatorChar, '/'),
             "requestedTasks" to requestedTasks,
             "tasks" to tasks.map { t ->
+                val (reconciledOutFiles, reconciledOutDirs) = reconcileOutputFilesAndDirs(t.outputFiles, t.outputDirs)
                 linkedMapOf(
                     "taskPath" to t.taskPath,
                     "hasActions" to t.hasActions,
@@ -772,8 +863,8 @@ internal object RewindCacheExplainSupport {
                         )
                     },
                     "dependencyHashes" to t.dependencyHashes,
-                    "outputFiles" to t.outputFiles,
-                    "outputDirs" to t.outputDirs,
+                    "outputFiles" to reconciledOutFiles,
+                    "outputDirs" to reconciledOutDirs,
                     "dependsOn" to t.dependsOn
                 )
             }

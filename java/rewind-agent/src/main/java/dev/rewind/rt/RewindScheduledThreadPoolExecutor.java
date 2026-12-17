@@ -306,7 +306,7 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
                         throw new NoSuchElementException();
                     }
                     last = snapshot.get(idx++);
-                    RewindScheduler.mergeHbClock(last.submitHb);
+                    RewindScheduler.mergeScopedHb(last.submitHb);
                     return last.task;
                 }
 

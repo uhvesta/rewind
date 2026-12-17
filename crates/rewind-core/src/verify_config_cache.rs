@@ -711,30 +711,46 @@ where
 
     // Run 2: Warm run (verify configuration cache reuse).
     let mut rerun_changed_cache_key = false;
-    let (warm_run, warm_findings) = if cold_run.exit_code == 0 || cold_run.cache_stored {
-        let (first_warm, first_findings) = run_warm("warm")?;
-        // If `--rerun-tasks` is part of the cache key, the warm run stores a fresh entry
-        // (no invalidation reason). Prove reuse with one more run without it.
-        if cfg.rerun_tasks
-            && first_warm.exit_code == 0
-            && first_warm.cache_stored
-            && !first_warm.cache_reused
-            && first_warm.cache_miss_reason.is_none()
-            && first_findings.is_empty()
-            && first_warm.reported_problem_count == 0
+    let cold_unambiguous_failed_store = cold_run.cache_stored
+        && !cold_run.cache_reused
+        && !cold_run.cache_discarded;
+    let (warm_run, warm_findings) =
+        if (cold_run.exit_code == 0 && !cold_run.cache_discarded)
+            || cold_unambiguous_failed_store
         {
-            rerun_changed_cache_key = true;
-            let (mut second_warm, mut second_findings) = run_warm("warm-after-rerun-store")?;
-            second_warm.reported_problem_count = second_warm
-                .reported_problem_count
-                .saturating_add(first_warm.reported_problem_count);
-            let mut all = first_findings;
-            all.append(&mut second_findings);
-            (second_warm, all)
+            let (first_warm, first_findings) = run_warm("warm")?;
+            // If `--rerun-tasks` is part of the cache key, the warm run stores a fresh entry
+            // (no invalidation reason). Prove reuse with one more run without it, but ONLY after
+            // an unambiguous successful store.
+            if cfg.rerun_tasks
+                && first_warm.exit_code == 0
+                && first_warm.cache_stored
+                && !first_warm.cache_reused
+                && !first_warm.cache_discarded
+                && first_warm.cache_miss_reason.is_none()
+                && first_findings.is_empty()
+                && first_warm.reported_problem_count == 0
+            {
+                rerun_changed_cache_key = true;
+                let (mut second_warm, mut second_findings) = run_warm("warm-after-rerun-store")?;
+                second_warm.reported_problem_count = second_warm
+                    .reported_problem_count
+                    .saturating_add(first_warm.reported_problem_count);
+                second_warm.cache_discarded |= first_warm.cache_discarded;
+                if first_warm.cache_reused && first_warm.cache_stored {
+                    second_warm.cache_reused = true;
+                    second_warm.cache_stored = true;
+                }
+                if second_warm.cache_miss_reason.is_none() {
+                    second_warm.cache_miss_reason = first_warm.cache_miss_reason.clone();
+                }
+                let mut all = first_findings;
+                all.append(&mut second_findings);
+                (second_warm, all)
+            } else {
+                (first_warm, first_findings)
+            }
         } else {
-            (first_warm, first_findings)
-        }
-    } else {
         (
             ConfigCacheRunSummary {
                 label: "warm".to_string(),
@@ -849,46 +865,8 @@ where
     };
     let has_executed_tasks = cold_run.executed_tasks.is_some_and(|n| n > 0);
 
+    let cold_contradictory_status = cold_run.cache_reused && cold_run.cache_stored;
     let warm_contradictory_status = warm_run.cache_reused && warm_run.cache_stored;
-    let store_and_reuse_ok = cold_run.exit_code == 0
-        && (cold_run.cache_stored || cold_run.cache_reused)
-        && !cold_run.cache_discarded
-        && warm_run.exit_code == 0
-        && warm_run.cache_reused
-        && !warm_run.cache_stored
-        && !warm_run.cache_discarded
-        && cold_run.reported_problem_count == 0
-        && warm_run.reported_problem_count == 0
-        && findings.is_empty();
-    let passed = store_and_reuse_ok && has_executed_tasks;
-
-    if store_and_reuse_ok && !has_executed_tasks {
-        let msg = if execution_coverage == ExecutionCoverage::None {
-            "No tasks executed in the cold run (all tasks were UP-TO-DATE / FROM-CACHE / SKIPPED); rerun `rewind build verify config-cache --rerun-tasks` so execution-time configuration cache problems are checked."
-        } else {
-            "No task execution evidence was observed in the cold run output (executionCoverage=unknown); ensure console output is not suppressed (`--quiet`/`-q`) and rerun `rewind build verify config-cache --rerun-tasks`."
-        };
-        remediation_set.insert(msg.to_string());
-    }
-
-    let only_warm_contradictory = warm_contradictory_status
-        && cold_run.exit_code == 0
-        && (cold_run.cache_stored || cold_run.cache_reused)
-        && !cold_run.cache_discarded
-        && warm_run.exit_code == 0
-        && !warm_run.cache_discarded
-        && cold_run.reported_problem_count == 0
-        && warm_run.reported_problem_count == 0
-        && findings.is_empty();
-    if warm_contradictory_status {
-        remediation_set.insert(
-            "Warm run reported contradictory configuration cache status (both cache reuse and cache store were observed); verify that no nested build stored a new entry and inspect the warm-run console output.".to_string(),
-        );
-    }
-
-    let incompatible_tasks: Vec<String> = incompatible_task_set.into_iter().collect();
-    let undeclared_inputs: Vec<String> = undeclared_input_set.into_iter().collect();
-    let remediations: Vec<String> = remediation_set.into_iter().collect();
 
     let cold_unambiguous_store = cold_run.exit_code == 0
         && cold_run.cache_stored
@@ -918,8 +896,55 @@ where
         ConfigCacheProofMode::NotEstablished
     };
 
-    let mut summary = if only_warm_contradictory {
-        "Configuration cache proof INCONCLUSIVE: warm run reported contradictory configuration cache evidence (both cache_reused and cache_stored were observed); pure cache reuse could not be verified.".to_string()
+    // Derive `passed` directly from `proof_mode` so ambiguous or unestablished proofs
+    // can never be reported as passing.
+    let store_and_reuse_ok = proof_mode != ConfigCacheProofMode::NotEstablished;
+    let passed = store_and_reuse_ok && has_executed_tasks;
+
+    if store_and_reuse_ok && !has_executed_tasks {
+        let msg = if execution_coverage == ExecutionCoverage::None {
+            "No tasks executed in the cold run (all tasks were UP-TO-DATE / FROM-CACHE / SKIPPED); rerun `rewind build verify config-cache --rerun-tasks` so execution-time configuration cache problems are checked."
+        } else {
+            "No task execution evidence was observed in the cold run output (executionCoverage=unknown); ensure console output is not suppressed (`--quiet`/`-q`) and rerun `rewind build verify config-cache --rerun-tasks`."
+        };
+        remediation_set.insert(msg.to_string());
+    }
+
+    let cold_status_ok_or_contradictory = cold_run.exit_code == 0
+        && (cold_run.cache_stored || cold_run.cache_reused)
+        && !cold_run.cache_discarded
+        && cold_run.reported_problem_count == 0;
+    let warm_status_ok_or_contradictory = warm_run.exit_code == 0
+        && warm_run.cache_reused
+        && !warm_run.cache_discarded
+        && warm_run.cache_miss_reason.is_none()
+        && warm_run.reported_problem_count == 0;
+    let only_contradictory = (cold_contradictory_status || warm_contradictory_status)
+        && cold_status_ok_or_contradictory
+        && warm_status_ok_or_contradictory
+        && findings.is_empty();
+    if cold_contradictory_status {
+        remediation_set.insert(
+            "Cold run reported contradictory configuration cache status (both cache reuse and cache store were observed); verify that no nested build stored or reused a separate entry and inspect the cold-run console output.".to_string(),
+        );
+    }
+    if warm_contradictory_status {
+        remediation_set.insert(
+            "Warm run reported contradictory configuration cache status (both cache reuse and cache store were observed); verify that no nested build stored a new entry and inspect the warm-run console output.".to_string(),
+        );
+    }
+
+    let incompatible_tasks: Vec<String> = incompatible_task_set.into_iter().collect();
+    let undeclared_inputs: Vec<String> = undeclared_input_set.into_iter().collect();
+    let remediations: Vec<String> = remediation_set.into_iter().collect();
+
+    let mut summary = if only_contradictory {
+        match (cold_contradictory_status, warm_contradictory_status) {
+            (true, true) => "Configuration cache proof INCONCLUSIVE: both cold and warm runs reported contradictory configuration cache evidence (both cache_reused and cache_stored were observed); pure cache store/reuse could not be verified.".to_string(),
+            (true, false) => "Configuration cache proof INCONCLUSIVE: cold run reported contradictory configuration cache evidence (both cache_reused and cache_stored were observed); pure cache store/reuse could not be verified.".to_string(),
+            (false, true) => "Configuration cache proof INCONCLUSIVE: warm run reported contradictory configuration cache evidence (both cache_reused and cache_stored were observed); pure cache reuse could not be verified.".to_string(),
+            (false, false) => unreachable!(),
+        }
     } else if store_and_reuse_ok && !has_executed_tasks {
         if execution_coverage == ExecutionCoverage::None {
             let skipped = cold_run.skipped_tasks.unwrap_or(0);
@@ -1105,6 +1130,11 @@ fn build_summary(
         reasons.push(format!("cold run exited {}", cold_run.exit_code));
     } else if !cold_run.cache_stored && !cold_run.cache_reused {
         reasons.push("cold run did not store configuration cache".to_string());
+    } else if cold_run.cache_stored && cold_run.cache_reused {
+        reasons.push(
+            "cold run reported contradictory configuration cache status (both reused and stored)"
+                .to_string(),
+        );
     }
     if cold_run.reported_problem_count > 0 {
         reasons.push(format!(
@@ -1134,6 +1164,8 @@ fn build_summary(
             "warm run reported contradictory configuration cache status (both reused and stored)"
                 .to_string(),
         );
+    } else if let Some(miss) = &warm_run.cache_miss_reason {
+        reasons.push(format!("warm run reported a cache miss ({miss})"));
     }
     if warm_run.cache_discarded {
         reasons.push("warm run discarded configuration cache".to_string());
@@ -1146,6 +1178,9 @@ fn build_summary(
     }
     if !undeclared_inputs.is_empty() {
         reasons.push(format!("{} undeclared input(s)", undeclared_inputs.len()));
+    }
+    if reasons.is_empty() {
+        reasons.push("configuration cache proof could not be established".to_string());
     }
 
     format!("Configuration cache proof FAILED: {}.", reasons.join("; "))
@@ -3484,6 +3519,171 @@ mod tests {
         assert!(!warm_silent.passed);
         assert_eq!(
             warm_silent.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+    }
+
+    #[test]
+    fn ae_stat_01_cold_contradictory_status_and_warm_miss_never_pass_with_not_established() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        // 1. Cold run reports contradictory `cache_stored && cache_reused` while warm run reuses
+        // cleanly -> `proof_mode` is `NotEstablished` and `passed` MUST be `false`.
+        let cold_contradictory = two_run_report(
+            &cfg,
+            "Reusing configuration cache.\n> Task :compileJava\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\n> Task :compileJava UP-TO-DATE\nConfiguration cache entry reused.",
+        );
+        assert!(!cold_contradictory.passed, "{cold_contradictory:?}");
+        assert_eq!(
+            cold_contradictory.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+        assert!(cold_contradictory.cold_run.cache_stored);
+        assert!(cold_contradictory.cold_run.cache_reused);
+        assert!(
+            cold_contradictory.summary.contains("INCONCLUSIVE")
+                && cold_contradictory.summary.contains("cold run"),
+            "{}",
+            cold_contradictory.summary
+        );
+        assert!(!cold_contradictory.remediations.is_empty());
+
+        // 2. Cold contradictory alongside warm problem reports FAILED with explicit cold reason.
+        let cold_contradictory_with_problem = two_run_report(
+            &cfg,
+            "Reusing configuration cache.\n> Task :compileJava\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\nConfiguration cache entry reused with 1 problem.",
+        );
+        assert!(!cold_contradictory_with_problem.passed);
+        assert_eq!(
+            cold_contradictory_with_problem.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+        assert!(
+            cold_contradictory_with_problem.summary.contains("FAILED"),
+            "{}",
+            cold_contradictory_with_problem.summary
+        );
+        assert!(
+            cold_contradictory_with_problem
+                .summary
+                .contains("cold run reported contradictory"),
+            "{}",
+            cold_contradictory_with_problem.summary
+        );
+
+        // 3. Warm run reporting cache_reused alongside a benign-text miss reason without findings
+        // cannot pass while proof_mode == NotEstablished.
+        let warm_reused_with_miss = two_run_report(
+            &cfg,
+            "> Task :compileJava\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+            "Calculating task graph as configuration cache cannot be reused because an unknown reason changed.\nConfiguration cache entry reused.",
+        );
+        assert!(!warm_reused_with_miss.passed);
+        assert_eq!(
+            warm_reused_with_miss.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+        assert!(
+            warm_reused_with_miss
+                .summary
+                .contains("warm run reported a cache miss"),
+            "{}",
+            warm_reused_with_miss.summary
+        );
+    }
+
+    #[test]
+    fn ae_stat_02_rerun_tasks_retry_requires_unambiguous_store_and_preserves_discarded_and_contradictory() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            clear_cache_before_cold_run: false,
+            rerun_tasks: true,
+            ..Default::default()
+        };
+
+        // 1. Intermediate warm run stores AND discards (`cache_stored && cache_discarded`):
+        // must NOT retry a 3rd warm run, and must preserve `cache_discarded`.
+        let mut calls = 0usize;
+        let warm_discarded = verify_config_cache_with(&cfg, |_| {
+            calls += 1;
+            let stdout = match calls {
+                1 => "> Task :jar\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+                2 => "Calculating task graph as no cached configuration is available for tasks: jar\nConfiguration cache entry stored.\nConfiguration cache entry discarded.",
+                _ => "Reusing configuration cache.\nConfiguration cache entry reused.",
+            };
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed");
+        assert_eq!(
+            calls, 2,
+            "cache_discarded intermediate warm run must not trigger 3rd retry"
+        );
+        assert!(!warm_discarded.passed);
+        assert!(!warm_discarded.rerun_changed_cache_key);
+        assert!(warm_discarded.warm_run.cache_discarded);
+        assert_eq!(
+            warm_discarded.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+
+        // 2. Cold run exits non-zero while printing contradictory `stored` + `discarded`:
+        // must NOT run warm run and must preserve cold `cache_discarded`.
+        let mut cold_calls = 0usize;
+        let cold_ambiguous_fail = verify_config_cache_with(&cfg, |_| {
+            cold_calls += 1;
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "Configuration cache entry stored.\nConfiguration cache entry discarded."
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed");
+        assert_eq!(
+            cold_calls, 1,
+            "failed cold run with cache_discarded must not trigger warm run"
+        );
+        assert!(!cold_ambiguous_fail.passed);
+        assert!(cold_ambiguous_fail.cold_run.cache_discarded);
+        assert_eq!(
+            cold_ambiguous_fail.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+
+        // 3. Cold run exits non-zero while printing contradictory `stored` + `reused`:
+        // must NOT run warm run and must preserve contradictory cold flags.
+        let mut cold_contra_calls = 0usize;
+        let cold_contra_fail = verify_config_cache_with(&cfg, |_| {
+            cold_contra_calls += 1;
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "Reusing configuration cache.\nConfiguration cache entry stored."
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed");
+        assert_eq!(
+            cold_contra_calls, 1,
+            "failed cold run with contradictory store+reuse must not trigger warm run"
+        );
+        assert!(!cold_contra_fail.passed);
+        assert!(cold_contra_fail.cold_run.cache_stored);
+        assert!(cold_contra_fail.cold_run.cache_reused);
+        assert_eq!(
+            cold_contra_fail.proof_mode,
             ConfigCacheProofMode::NotEstablished
         );
     }

@@ -830,9 +830,21 @@ internal object RewindHermeticityAuditor {
         val emptyInputDirs: List<String> = emptyList()
     )
 
+    internal data class CapturedEffectiveFile(
+        val lexicalPath: Path,
+        val resolvedPath: Path,
+        val canonicalPath: Path,
+        val isRegularFile: Boolean
+    )
+
+    internal data class CapturedEmptyDir(
+        val lexicalPath: Path,
+        val canonicalPath: Path
+    )
+
     internal data class EffectiveTaskInputs(
-        val matchedFiles: List<File>,
-        val emptyInputDirs: Set<File>
+        val matchedFiles: List<CapturedEffectiveFile>,
+        val emptyInputDirs: Set<CapturedEmptyDir>
     )
 
     internal data class EffectiveInputFileSnapshot(
@@ -980,7 +992,7 @@ internal object RewindHermeticityAuditor {
         val nodes = tasks.sortedBy { it.path }.map { t ->
             val effectiveInputs = collectEffectiveTaskInputs(t)
             val declaredInputs = effectiveInputs.matchedFiles
-                .map { it.canonicalFile.toPath().normalize().toString() }
+                .map { it.canonicalPath.toString() }
                 .distinct()
                 .sorted()
             val emptyInputDirs = collectFormattedDirectoryPaths(
@@ -1172,11 +1184,11 @@ internal object RewindHermeticityAuditor {
     }
 
     internal fun displayPathPreservingSymlinks(
-        file: File,
+        lexicalPath: Path,
         rootDir: File,
         rootPath: Path
     ): Pair<String, Boolean> {
-        val lex = lexicalizePreservingSymlinks(file.toPath())
+        val lex = lexicalizePreservingSymlinks(lexicalPath)
         if (lex.startsWith(rootPath)) {
             return displayPath(lex, rootPath) to true
         }
@@ -1198,6 +1210,12 @@ internal object RewindHermeticityAuditor {
         }
         return lex.toString().replace(File.separatorChar, '/') to false
     }
+
+    internal fun displayPathPreservingSymlinks(
+        file: File,
+        rootDir: File,
+        rootPath: Path
+    ): Pair<String, Boolean> = displayPathPreservingSymlinks(file.toPath(), rootDir, rootPath)
 
     internal fun displayPath(path: Path, rootPath: Path): String {
         val normRoot = rootPath.normalize()
@@ -2185,21 +2203,48 @@ internal object RewindHermeticityAuditor {
         runs = emptyList()
     )
 
-    internal fun collectEffectiveTaskInputs(task: Task): EffectiveTaskInputs =
-        EffectiveTaskInputs(
-            matchedFiles = collectMatchedInputFiles(task),
-            emptyInputDirs = collectDeclaredEmptyInputDirs(task)
+    internal fun collectEffectiveTaskInputs(task: Task): EffectiveTaskInputs {
+        val matchedFiles = collectMatchedInputFiles(task).map { file ->
+            val rawPath = file.toPath()
+            val lexical = lexicalizePreservingSymlinks(rawPath)
+            val resolved = resolvePathPreservingSymlinks(rawPath)
+            val canonical = runCatching { file.canonicalFile.toPath().normalize() }
+                .getOrElse { resolved.normalize() }
+            val isRegular = Files.isRegularFile(resolved) ||
+                Files.isRegularFile(canonical) ||
+                Files.isRegularFile(rawPath)
+            CapturedEffectiveFile(
+                lexicalPath = lexical,
+                resolvedPath = resolved,
+                canonicalPath = canonical,
+                isRegularFile = isRegular
+            )
+        }
+        val emptyInputDirs = collectDeclaredEmptyInputDirs(task).mapTo(LinkedHashSet()) { dir ->
+            val rawPath = dir.toPath()
+            val lexical = lexicalizePreservingSymlinks(rawPath)
+            val canonical = runCatching { dir.canonicalFile.toPath().normalize() }
+                .getOrElse { resolvePathPreservingSymlinks(rawPath).normalize() }
+            CapturedEmptyDir(
+                lexicalPath = lexical,
+                canonicalPath = canonical
+            )
+        }
+        return EffectiveTaskInputs(
+            matchedFiles = matchedFiles,
+            emptyInputDirs = emptyInputDirs
         )
+    }
 
     internal fun snapshotMatchedInputFiles(
-        matchedFiles: Iterable<File>,
+        matchedFiles: Iterable<CapturedEffectiveFile>,
         rootDir: File,
         rootPath: Path
     ): Map<String, EffectiveInputFileSnapshot> {
         val byKey = java.util.TreeMap<String, EffectiveInputFileSnapshot>()
-        for (file in matchedFiles) {
-            val (rawKey, rawInside) = displayPathPreservingSymlinks(file, rootDir, rootPath)
-            val p = file.canonicalFile.toPath().normalize()
+        for (entry in matchedFiles) {
+            val (rawKey, rawInside) = displayPathPreservingSymlinks(entry.lexicalPath, rootDir, rootPath)
+            val p = entry.canonicalPath
             val canonInside = p.startsWith(rootPath)
             val canonKey = if (canonInside) {
                 displayPath(p, rootPath)
@@ -2210,7 +2255,7 @@ internal object RewindHermeticityAuditor {
                 byKey[rawKey] = EffectiveInputFileSnapshot(
                     key = rawKey,
                     insideRoot = rawInside,
-                    file = file,
+                    file = entry.lexicalPath.toFile(),
                     canonicalPath = p
                 )
             }
@@ -2316,6 +2361,7 @@ internal object RewindHermeticityAuditor {
         val filteredOutputDirs = outputsAndDeps.outputDirs.filterNot {
             RewindArtifactAuditor.isExcludedArtifactPath(it, includeTestReports)
         }
+        outputFiles.keys.removeAll(filteredOutputDirs.toSet())
         val mergedDependsOn = (preCaptured.dependsOn + outputsAndDeps.dependsOn).toSortedSet().toList()
 
         return TaskIoManifestEntry(
@@ -2414,17 +2460,17 @@ internal object RewindHermeticityAuditor {
     }
 
     internal fun collectFormattedDirectoryPaths(
-        dirs: Iterable<File>,
+        dirs: Iterable<CapturedEmptyDir>,
         rootDir: File,
         rootPath: Path
     ): Set<String> {
         val out = java.util.TreeSet<String>()
         for (dir in dirs) {
-            val (rawKey, _) = displayPathPreservingSymlinks(dir, rootDir, rootPath)
+            val (rawKey, _) = displayPathPreservingSymlinks(dir.lexicalPath, rootDir, rootPath)
             if (rawKey != "." && rawKey.isNotEmpty()) {
                 out.add(rawKey)
             }
-            val p = dir.canonicalFile.toPath().normalize()
+            val p = dir.canonicalPath
             val canonKey = if (p.startsWith(rootPath)) {
                 displayPath(p, rootPath)
             } else {
@@ -3173,7 +3219,7 @@ internal object RewindHermeticityAuditor {
         return raw
     }
 
-    private fun resolvePropertyFiles(raw: Any?): Set<File> {
+    internal fun resolvePropertyFiles(raw: Any?): Set<File> {
         val unwrapped = unwrapProviderValue(raw) ?: return emptySet()
         return when (unwrapped) {
             is FileCollection -> runCatching { unwrapped.files }.getOrDefault(emptySet())
@@ -4234,10 +4280,38 @@ internal object RewindHermeticityAuditor {
             val taskName = node.taskPath.substringAfterLast(':')
             if (!node.hasActions || taskName.startsWith("rewind")) continue
 
-            val declaredInputFileSet = node.declaredInputs.map { raw ->
-                File(raw).let { if (it.isAbsolute) it else File(rootDir, raw) }
-            }.toSet()
-            val declaredInputs = node.declaredInputs.map { resolveNormalizedPath(it, rootDir) }
+            val declaredInputExactPaths = LinkedHashSet<Path>()
+            val declaredInputDirPaths = LinkedHashSet<Path>()
+            val declaredRegularFileSnapshots = mutableListOf<CapturedEffectiveFile>()
+            for (raw in node.declaredInputs) {
+                val f = File(raw).let { if (it.isAbsolute) it else File(rootDir, raw) }
+                val lex = lexicalizePreservingSymlinks(f.toPath())
+                val resolved = resolvePathPreservingSymlinks(f.toPath())
+                val canon = runCatching { f.canonicalFile.toPath().normalize() }.getOrElse { resolved.normalize() }
+                if (Files.isDirectory(resolved)) {
+                    declaredInputDirPaths.add(lex)
+                    declaredInputDirPaths.add(resolved)
+                    declaredInputDirPaths.add(canon)
+                    for (child in expandRegularFiles(setOf(f))) {
+                        val cLex = lexicalizePreservingSymlinks(child.toPath())
+                        val cRes = resolvePathPreservingSymlinks(child.toPath())
+                        val cCan = runCatching { child.canonicalFile.toPath().normalize() }.getOrElse { cRes.normalize() }
+                        declaredInputExactPaths.add(cLex)
+                        declaredInputExactPaths.add(cRes)
+                        declaredInputExactPaths.add(cCan)
+                        if (Files.isRegularFile(cCan)) {
+                            declaredRegularFileSnapshots.add(CapturedEffectiveFile(cLex, cRes, cCan, true))
+                        }
+                    }
+                } else {
+                    declaredInputExactPaths.add(lex)
+                    declaredInputExactPaths.add(resolved)
+                    declaredInputExactPaths.add(canon)
+                    if (Files.isRegularFile(canon)) {
+                        declaredRegularFileSnapshots.add(CapturedEffectiveFile(lex, resolved, canon, true))
+                    }
+                }
+            }
             val declaredOutputs = node.declaredOutputs.map { resolveNormalizedPath(it, rootDir) }
             val classpathRoots = node.classpathRoots.map { resolveNormalizedPath(it, rootDir) }
             val tempDirPath = node.tempDirPath?.takeIf { it.isNotBlank() }?.let { resolveNormalizedPath(it, rootDir) }
@@ -4246,8 +4320,9 @@ internal object RewindHermeticityAuditor {
             collectCommonUndeclaredInputFindings(
                 taskPath = node.taskPath,
                 isExcludedBuiltin = node.isExcludedBuiltin,
-                declaredInputs = declaredInputs,
-                declaredInputFileSet = declaredInputFileSet,
+                declaredInputExactPaths = declaredInputExactPaths,
+                declaredInputDirPaths = declaredInputDirPaths,
+                declaredRegularFileSnapshots = declaredRegularFileSnapshots,
                 declaredOutputs = declaredOutputs,
                 classpathRoots = classpathRoots,
                 tempDirPath = tempDirPath,
@@ -4271,8 +4346,9 @@ internal object RewindHermeticityAuditor {
     private fun collectCommonUndeclaredInputFindings(
         taskPath: String,
         isExcludedBuiltin: Boolean,
-        declaredInputs: List<Path>,
-        declaredInputFileSet: Set<File>,
+        declaredInputExactPaths: Set<Path>,
+        declaredInputDirPaths: Collection<Path>,
+        declaredRegularFileSnapshots: List<CapturedEffectiveFile>,
         declaredOutputs: List<Path>,
         classpathRoots: List<Path>,
         tempDirPath: Path?,
@@ -4300,7 +4376,8 @@ internal object RewindHermeticityAuditor {
             if (userJavaPrefsPath != null && isPrefixUnder(readPath, userJavaPrefsPath)) continue
             if (tempDirPath != null && isPrefixUnder(readPath, tempDirPath)) continue
             if (isExcludedReadTracePath(readPath)) continue
-            if (isUnderAnyDir(readPath, declaredInputs)) continue
+            if (!unresolvedParent && readPath in declaredInputExactPaths) continue
+            if (isUnderAnyDir(readPath, declaredInputDirPaths)) continue
             if (isUnderAnyDir(readPath, classpathRoots)) continue
             if (isUnderAnyDir(readPath, declaredOutputs)) continue
 
@@ -4319,12 +4396,12 @@ internal object RewindHermeticityAuditor {
         // 2. unused_declared_input
         val hasFileTrace = observedForTask.isNotEmpty()
         if (hasFileTrace && !isExcludedBuiltin && outcome != null && outcome.outcome == "EXECUTED" && !outcome.isIncremental) {
-            val expandedDeclared = expandRegularFiles(declaredInputFileSet)
-            for (declFile in expandedDeclared) {
-                val declPath = declFile.canonicalFile.toPath().normalize()
-                if (!Files.isRegularFile(declPath)) continue
-                if (declPath !in observedForTask) {
-                    val disp = displayPath(declPath, rootPath)
+            for (decl in declaredRegularFileSnapshots) {
+                if (!decl.isRegularFile) continue
+                val used = decl.canonicalPath in observedForTask ||
+                    decl.resolvedPath in observedForTask
+                if (!used) {
+                    val disp = displayPath(decl.canonicalPath, rootPath)
                     emit(
                         UndeclaredInputFinding(
                             kind = "unused_declared_input",
@@ -4368,13 +4445,14 @@ internal object RewindHermeticityAuditor {
         }
     }
 
-    private fun buildMatchedInputPathList(matchedFiles: Iterable<File>): List<Path> {
+    private fun buildMatchedInputPathSet(matchedFiles: Iterable<CapturedEffectiveFile>): Set<Path> {
         val out = LinkedHashSet<Path>()
-        for (f in matchedFiles) {
-            out.add(resolvePathPreservingSymlinks(f.toPath()))
-            out.add(f.canonicalFile.toPath().normalize())
+        for (entry in matchedFiles) {
+            out.add(entry.lexicalPath)
+            out.add(entry.resolvedPath)
+            out.add(entry.canonicalPath)
         }
-        return out.toList()
+        return out
     }
 
     internal fun analyzeUndeclaredInputs(
@@ -4408,8 +4486,7 @@ internal object RewindHermeticityAuditor {
             if (task.actions.isEmpty() || task.name.startsWith("rewind")) continue
 
             val effectiveInputs = precomputedEffectiveInputs[task.path] ?: collectEffectiveTaskInputs(task)
-            val declaredInputFileSet = effectiveInputs.matchedFiles.toSet()
-            val declaredInputs = buildMatchedInputPathList(effectiveInputs.matchedFiles)
+            val declaredInputExactPaths = buildMatchedInputPathSet(effectiveInputs.matchedFiles)
             val declaredOutputs = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
                 .map { it.canonicalFile.toPath().normalize() }
             val classpathRoots = when (task) {
@@ -4424,8 +4501,9 @@ internal object RewindHermeticityAuditor {
             collectCommonUndeclaredInputFindings(
                 taskPath = task.path,
                 isExcludedBuiltin = isBuiltinExcludedTask(task),
-                declaredInputs = declaredInputs,
-                declaredInputFileSet = declaredInputFileSet,
+                declaredInputExactPaths = declaredInputExactPaths,
+                declaredInputDirPaths = emptyList(),
+                declaredRegularFileSnapshots = effectiveInputs.matchedFiles,
                 declaredOutputs = declaredOutputs,
                 classpathRoots = classpathRoots,
                 tempDirPath = tempDirPath,
@@ -4454,7 +4532,7 @@ internal object RewindHermeticityAuditor {
                     val resolvedPath = resolvedExe?.let { runCatching { it.canonicalFile.toPath().normalize() }.getOrNull() }
                     val insideRoot = resolvedPath != null && resolvedPath.startsWith(rootPath)
                     val insideJavaHome = resolvedPath != null && javaHomePath != null && resolvedPath.startsWith(javaHomePath)
-                    val inInputs = resolvedPath != null && isUnderAnyDir(resolvedPath, declaredInputs)
+                    val inInputs = resolvedPath != null && resolvedPath in declaredInputExactPaths
                     val executableName = File(exeRaw).nameWithoutExtension.lowercase()
                     val hasTrackedToolProp = inputPropKeys.any { key ->
                         if (key == "executable") return@any false
@@ -4481,17 +4559,43 @@ internal object RewindHermeticityAuditor {
         return findings
     }
 
+    private fun hasComponentSubsequence(
+        parts: List<String>,
+        sequence: List<String>,
+        requireTrailingChild: Boolean
+    ): Boolean {
+        if (sequence.isEmpty()) return false
+        val maxStart = if (requireTrailingChild) {
+            parts.size - sequence.size - 1
+        } else {
+            parts.size - sequence.size
+        }
+        if (maxStart < 0) return false
+        for (start in 0..maxStart) {
+            var matched = true
+            for (offset in sequence.indices) {
+                if (parts[start + offset] != sequence[offset]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return true
+        }
+        return false
+    }
+
     private fun isExcludedReadTracePath(path: Path): Boolean {
         if (hasParentSegment(path)) return false
-        val norm = path.toString().replace('\\', '/')
-        return norm.contains("/.gradle/") ||
-            norm.endsWith("/.gradle") ||
-            norm.contains("/.rewind/") ||
-            norm.contains("/.rewind-rt/") ||
-            norm.contains("/build/tmp/") ||
-            norm.contains("/build/kotlin/") ||
-            norm.contains("/build/reports/rewind/") ||
-            norm.contains("/build/rewind/")
+        val parts = (0 until path.nameCount).map { path.getName(it).toString() }
+        if (parts.isEmpty()) return false
+        if (".gradle" in parts) return true
+        if (hasComponentSubsequence(parts, listOf(".rewind"), requireTrailingChild = true)) return true
+        if (hasComponentSubsequence(parts, listOf(".rewind-rt"), requireTrailingChild = true)) return true
+        if (hasComponentSubsequence(parts, listOf("build", "tmp"), requireTrailingChild = true)) return true
+        if (hasComponentSubsequence(parts, listOf("build", "kotlin"), requireTrailingChild = true)) return true
+        if (hasComponentSubsequence(parts, listOf("build", "reports", "rewind"), requireTrailingChild = true)) return true
+        if (hasComponentSubsequence(parts, listOf("build", "rewind"), requireTrailingChild = true)) return true
+        return false
     }
 
     private fun resolveExecutableFile(exe: String, workingDir: File): File? {

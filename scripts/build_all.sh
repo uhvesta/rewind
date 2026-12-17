@@ -99,7 +99,11 @@ JAR_RESOLVE_DIR=""
 JAR_RESOLVE_INIT=""
 JAR_OUTPUTS_FILE=""
 CARGO_JSON_TMP=""
+EMBED_VERIFY_DIR=""
 cleanup_build_all() {
+  if [[ -n "$EMBED_VERIFY_DIR" && ! -L "$EMBED_VERIFY_DIR" && -d "$EMBED_VERIFY_DIR" ]]; then
+    rm -rf "$EMBED_VERIFY_DIR"
+  fi
   if [[ -n "$CARGO_JSON_TMP" && -f "$CARGO_JSON_TMP" ]]; then
     rm -f "$CARGO_JSON_TMP"
   fi
@@ -311,6 +315,7 @@ if [[ -z "$DIAGNOSE_PLUGIN_JAR" || ! -f "$DIAGNOSE_PLUGIN_JAR" || ! -s "$DIAGNOS
   exit 1
 fi
 
+unset REWIND_SKIP_JVM_EMBED
 export REWIND_EMBED_AGENT_JAR="$AGENT_JAR"
 export REWIND_EMBED_GRADLE_PLUGIN_JAR="$GRADLE_PLUGIN_JAR"
 export REWIND_EMBED_DIAGNOSE_PLUGIN_JAR="$DIAGNOSE_PLUGIN_JAR"
@@ -346,6 +351,56 @@ for bin_name in rewind rewindjvm rewindpy; do
     rewindpy) BUILT_REWINDPY="$BUILT_BIN" ;;
   esac
 done
+
+echo "==> Verifying embedded JVM/Gradle artifacts in built rewind binary..."
+EMBED_VERIFY_DIR="$(mktemp -d "$ABS_TMP_PREFIX/rewind-embed-verify.XXXXXX")"
+mkdir -p "$EMBED_VERIFY_DIR/bin" "$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/extract"
+cp "$BUILT_REWIND" "$EMBED_VERIFY_DIR/bin/rewind"
+chmod +x "$EMBED_VERIFY_DIR/bin/rewind"
+
+(
+  cd "$EMBED_VERIFY_DIR" && \
+  unset REWIND_AGENT_JAR REWIND_PLUGIN_JAR REWIND_DIAGNOSE_PLUGIN_JAR REWIND_GRADLE_INIT_SCRIPT REWIND_INIT_SCRIPT && \
+  REWIND_HOME="$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/bin/rewind" setup gradle --dir "$EMBED_VERIFY_DIR/extract" >/dev/null
+)
+for pair in "rewind-agent-all.jar:$AGENT_JAR" \
+            "rewind-gradle-plugin.jar:$GRADLE_PLUGIN_JAR" \
+            "rewind-diagnose-plugin.jar:$DIAGNOSE_PLUGIN_JAR"; do
+  name="${pair%%:*}"
+  built="${pair#*:}"
+  if [[ ! -s "$EMBED_VERIFY_DIR/extract/lib/$name" ]] || ! cmp -s "$EMBED_VERIFY_DIR/extract/lib/$name" "$built"; then
+    echo "Error: freshly built rewind binary embedded a missing or stale $name (expected match with $built)" >&2
+    exit 1
+  fi
+done
+for script in rewind-init.gradle.kts rewind-diagnose-init.gradle.kts rewind-profile-init.gradle.kts; do
+  if [[ ! -s "$EMBED_VERIFY_DIR/extract/gradle/$script" ]]; then
+    echo "Error: freshly built rewind binary failed to extract $script" >&2
+    exit 1
+  fi
+done
+EMBED_STATUS_JSON="$(
+  cd "$EMBED_VERIFY_DIR" && \
+  unset REWIND_AGENT_JAR REWIND_PLUGIN_JAR REWIND_DIAGNOSE_PLUGIN_JAR REWIND_GRADLE_INIT_SCRIPT REWIND_INIT_SCRIPT && \
+  REWIND_HOME="$EMBED_VERIFY_DIR/home" "$EMBED_VERIFY_DIR/bin/rewind" setup gradle --status --dir "$EMBED_VERIFY_DIR/extract" --json
+)"
+if command -v python3 >/dev/null 2>&1; then
+  if ! printf '%s' "$EMBED_STATUS_JSON" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+arts = data.get("artifacts") or []
+sys.exit(0 if data.get("artifactsCurrent") is True and len(arts) == 6 and all(a.get("state") == "current" for a in arts) else 1)
+'; then
+    echo "Error: freshly built rewind binary failed embedded artifact status validation" >&2
+    exit 1
+  fi
+elif ! printf '%s' "$EMBED_STATUS_JSON" | grep -q '"artifactsCurrent":true' || \
+     printf '%s' "$EMBED_STATUS_JSON" | grep -Eq '"state":"(unverified|stale|missing)"'; then
+  echo "Error: freshly built rewind binary failed embedded artifact status validation" >&2
+  exit 1
+fi
+rm -rf "$EMBED_VERIFY_DIR"
+EMBED_VERIFY_DIR=""
 
 echo "==> Build artifacts ready:"
 echo "  - $BUILT_REWIND"
