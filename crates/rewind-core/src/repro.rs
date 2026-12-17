@@ -1245,25 +1245,48 @@ fn uninstrumented_failure_fingerprint(f: &UninstrumentedTestFailure) -> String {
     }
 }
 
-fn victim_failure<'a>(
+fn victim_failures<'a>(
     run: &'a UninstrumentedRunResult,
     victim: &str,
-) -> Option<&'a UninstrumentedTestFailure> {
-    run.failed_tests
+) -> Vec<&'a UninstrumentedTestFailure> {
+    let attributed: Vec<&'a UninstrumentedTestFailure> = run
+        .failed_tests
         .iter()
-        .find(|f| test_id_matches_victim(&f.test_id, victim))
-        .or_else(|| {
-            // A single launched test whose failure the runner did not attribute to an id,
-            // unless that test explicitly recorded a passing outcome.
-            (run.order.len() <= 1
-                && run.failed_tests.len() == 1
-                && run.failed_tests[0].test_id.trim().is_empty()
-                && !run
-                    .passed_tests
-                    .iter()
-                    .any(|t| test_id_matches_victim(t, victim)))
-            .then(|| &run.failed_tests[0])
-        })
+        .filter(|f| test_id_matches_victim(&f.test_id, victim))
+        .collect();
+    if !attributed.is_empty() {
+        return attributed;
+    }
+    // A single launched test whose failure the runner did not attribute to an id,
+    // unless that test explicitly recorded a passing outcome.
+    if run.order.len() <= 1
+        && run.failed_tests.len() == 1
+        && run.failed_tests[0].test_id.trim().is_empty()
+        && !run
+            .passed_tests
+            .iter()
+            .any(|t| test_id_matches_victim(t, victim))
+    {
+        vec![&run.failed_tests[0]]
+    } else {
+        Vec::new()
+    }
+}
+
+fn select_victim_failure<'a>(
+    run: &'a UninstrumentedRunResult,
+    victim: &str,
+    sig: Option<&ExpectedSignature>,
+) -> Option<&'a UninstrumentedTestFailure> {
+    let candidates = victim_failures(run, victim);
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|f| failure_matches_expected_signature(f, run, sig))
+        .or_else(|| candidates.first().copied())
 }
 
 fn parse_exception_header_type(header: &str) -> Option<String> {
@@ -1414,6 +1437,30 @@ fn structured_exception_contradicts_signature(
         .any(|obs| exception_type_matches(expected_exc, obs))
 }
 
+fn can_fallback_to_process_output(
+    f: &UninstrumentedTestFailure,
+    run: &UninstrumentedRunResult,
+) -> bool {
+    if !f.stack_excerpt.trim().is_empty()
+        || run.failed_tests.len() != 1
+        || !run.passed_tests.is_empty()
+        || run.tests_executed.is_some_and(|n| n > 1)
+    {
+        return false;
+    }
+    if run.order.len() != 1 {
+        return false;
+    }
+    let only_test = &run.order[0];
+    if is_class_level_victim(only_test) && run.tests_executed != Some(1) {
+        return false;
+    }
+    let fid = f.test_id.trim();
+    fid.is_empty()
+        || test_id_matches_victim(fid, only_test)
+        || test_id_matches_victim(only_test, fid)
+}
+
 fn failure_matches_expected_signature(
     f: &UninstrumentedTestFailure,
     run: &UninstrumentedRunResult,
@@ -1427,7 +1474,7 @@ fn failure_matches_expected_signature(
     }
     let failure_text = uninstrumented_failure_text(f);
     let mut matched = matches_expected_signature_text(sig, &failure_text);
-    if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
+    if !matched && can_fallback_to_process_output(f, run) {
         let combined = format!("{failure_text}\n{}\n{}", run.stdout, run.stderr);
         matched = matches_expected_signature_text(sig, &combined);
     }
@@ -1521,7 +1568,7 @@ pub fn classify_victim_outcome(
     if run.runner_started.is_none() {
         return VictimOutcome::Unknown;
     }
-    if let Some(f) = victim_failure(run, victim) {
+    if let Some(f) = select_victim_failure(run, victim, sig) {
         return if failure_matches_expected_signature(f, run, sig) {
             VictimOutcome::FailedMatching
         } else {
@@ -3362,7 +3409,8 @@ pub fn execute_repro_with_local_env(
         .flat_map(|(r, o)| {
             r.failed_tests.iter().filter_map(move |f| {
                 let victim_match = test_id_matches_victim(&f.test_id, victim_str)
-                    && *o == VictimOutcome::FailedMatching;
+                    && *o == VictimOutcome::FailedMatching
+                    && failure_matches_expected_signature(f, r, sig);
                 (!victim_match).then(|| {
                     let id = if f.test_id.is_empty() {
                         "<unattributed>"
@@ -3454,7 +3502,15 @@ pub fn execute_repro_with_local_env(
     let mut prior_isolated: Vec<UninstrumentedRunResult> = Vec::new();
     let victim_fingerprints: BTreeSet<String> = uninstrumented_runs
         .iter()
-        .filter_map(|r| victim_failure(r, &victim))
+        .flat_map(|r| {
+            if sig.is_some() {
+                select_victim_failure(r, &victim, sig)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                victim_failures(r, &victim)
+            }
+        })
         .map(uninstrumented_failure_fingerprint)
         .collect();
     let mut victim_passed_alone = false;
@@ -7037,5 +7093,273 @@ mod tests {
                 && r.order == vec![A.to_string(), m1.to_string(), m2.to_string()]
                 && r.victim_outcome == VictimOutcome::Passed
         }));
+    }
+
+    #[test]
+    fn af_rust_01_process_output_fallback_blocked_in_multi_test_runs_and_allowed_when_isolated() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let sig = extract_expected_signature_from_capsule(&cap).expect("capsule signature");
+
+        // 1. Multi-test run `[A, VICTIM]` where `A` passed and logged the capsule failure text
+        //    to stdout/stderr, while `VICTIM` failed with matching `failure_class` but no message
+        //    or stack_excerpt: process-wide stdout/stderr must NOT supply missing assertion/frames.
+        let mut multi_run = victim_pass_run(&[A.to_string(), VICTIM.to_string()]);
+        multi_run.passed = false;
+        multi_run.exit_code = Some(1);
+        multi_run.passed_tests.retain(|t| t != VICTIM);
+        multi_run.failed_tests.push(UninstrumentedTestFailure {
+            test_id: VICTIM.to_string(),
+            failure_class: Some("java.lang.AssertionError".to_string()),
+            message: None,
+            stack_excerpt: String::new(),
+        });
+        multi_run.stdout = format!("INFO {A} caught and logged: {VICTIM_FAILURE}");
+        multi_run.stderr = format!("WARN {A} stderr: {VICTIM_FAILURE}");
+        assert_eq!(
+            classify_victim_outcome(&multi_run, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 2. Multi-test class-level run `[ExampleTest]` where one method passed and another failed
+        //    with empty stack_excerpt also blocks process-wide stdout/stderr fallback.
+        let cls = "com.example.RaceTest";
+        let mut class_multi = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            order: vec![cls.to_string()],
+            runner_started: Some(true),
+            tests_executed: Some(2),
+            passed_tests: vec!["com.example.RaceTest#unrelatedPass".to_string()],
+            failed_tests: vec![UninstrumentedTestFailure {
+                test_id: VICTIM.to_string(),
+                failure_class: Some("java.lang.AssertionError".to_string()),
+                message: None,
+                stack_excerpt: String::new(),
+            }],
+            stdout: VICTIM_FAILURE.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_victim_outcome(&class_multi, cls, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 3. Even when `passed_tests` is empty, a multi-test `order` (`[A, VICTIM]`) or empty
+        //    `order` (`[]`) does not have unambiguous single-test ownership.
+        let mut multi_no_pass = multi_run.clone();
+        multi_no_pass.passed_tests.clear();
+        multi_no_pass.tests_executed = Some(1);
+        assert_eq!(
+            classify_victim_outcome(&multi_no_pass, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+        class_multi.order.clear();
+        class_multi.passed_tests.clear();
+        class_multi.tests_executed = Some(1);
+        assert_eq!(
+            classify_victim_outcome(&class_multi, VICTIM, Some(&sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 4. Single-test isolated run `[VICTIM]` with empty stack_excerpt DOES allow stdout/stderr
+        //    fallback when ownership is unambiguously the victim's.
+        let mut iso_run = victim_pass_run(&[VICTIM.to_string()]);
+        iso_run.passed = false;
+        iso_run.exit_code = Some(1);
+        iso_run.passed_tests.clear();
+        iso_run.failed_tests.push(UninstrumentedTestFailure {
+            test_id: VICTIM.to_string(),
+            failure_class: Some("java.lang.AssertionError".to_string()),
+            message: None,
+            stack_excerpt: String::new(),
+        });
+        iso_run.stderr = VICTIM_FAILURE.to_string();
+        assert_eq!(
+            classify_victim_outcome(&iso_run, VICTIM, Some(&sig)),
+            VictimOutcome::FailedMatching
+        );
+
+        // 5. End-to-end Stage 2 with multi-test runs must report Inconclusive (not matching).
+        let cfg = repro_cfg(dir.path(), cap_path);
+        let exec = ScriptedExecutor::new(move |_| multi_run.clone());
+        let report =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        assert!(
+            matches!(report.verdict, ReproVerdict::Inconclusive { .. }),
+            "expected Inconclusive, got {:?}",
+            report.verdict
+        );
+        assert_eq!(report.signature_matched_runs, 0);
+        assert_eq!(report.unmatched_failures, 3);
+    }
+
+    #[test]
+    fn af_rust_02_class_level_victim_evaluates_all_attributed_failures_and_preserves_ambiguity() {
+        let dir = tempdir().unwrap();
+        let (mut cap, cap_path) = sample_capsule(dir.path());
+        let cls = "com.example.RaceTest";
+        let m_unrelated = "com.example.RaceTest#unrelatedFail";
+        let m_race = "com.example.RaceTest#testRace";
+        let m_race_two = "com.example.RaceTest#testRaceTwo";
+        let sig = extract_expected_signature_from_capsule(&cap).expect("capsule signature");
+
+        let unrelated_failure = UninstrumentedTestFailure {
+            test_id: m_unrelated.to_string(),
+            failure_class: Some("java.lang.NullPointerException".to_string()),
+            message: Some("unrelated npe".to_string()),
+            stack_excerpt:
+                "java.lang.NullPointerException: unrelated npe\n\tat com.example.RaceTest.unrelatedFail(RaceTest.java:12)"
+                    .to_string(),
+        };
+        let matching_failure = UninstrumentedTestFailure {
+            test_id: m_race.to_string(),
+            failure_class: Some("java.lang.AssertionError".to_string()),
+            message: Some("stale read".to_string()),
+            stack_excerpt: VICTIM_FAILURE.to_string(),
+        };
+
+        // 1. When an unrelated failing method appears BEFORE the matching method in `failed_tests`,
+        //    `classify_victim_outcome` evaluates all victim failures and returns `FailedMatching`.
+        let run_multi_methods = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            order: vec![A.to_string(), m_unrelated.to_string(), m_race.to_string()],
+            runner_started: Some(true),
+            tests_executed: Some(3),
+            passed_tests: vec![A.to_string()],
+            failed_tests: vec![unrelated_failure.clone(), matching_failure.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_victim_outcome(&run_multi_methods, cls, Some(&sig)),
+            VictimOutcome::FailedMatching
+        );
+
+        // 2. When NO attributed method matches the expected signature, still returns `FailedUnmatched`.
+        let other_sig = ExpectedSignature::from_exprs(&["IllegalStateException".to_string()]);
+        assert_eq!(
+            classify_victim_outcome(&run_multi_methods, cls, Some(&other_sig)),
+            VictimOutcome::FailedUnmatched
+        );
+
+        // 3. Isolation scope resolves to the single matching concrete method (`testRace`), NOT
+        //    `unrelatedFail`, while two matching methods remain `Ambiguous`.
+        let scope_single = resolve_victim_isolation(
+            cls,
+            &run_multi_methods.order,
+            std::slice::from_ref(&run_multi_methods),
+            Some(&sig),
+        );
+        assert_eq!(
+            scope_single,
+            VictimIsolationScope::Concrete {
+                oracle_victim: m_race.to_string(),
+                isolated_order: vec![m_race.to_string()],
+            }
+        );
+
+        let mut run_two_matching = run_multi_methods.clone();
+        run_two_matching.order.push(m_race_two.to_string());
+        run_two_matching.failed_tests.push(UninstrumentedTestFailure {
+            test_id: m_race_two.to_string(),
+            failure_class: Some("java.lang.AssertionError".to_string()),
+            message: Some("stale read".to_string()),
+            stack_excerpt: VICTIM_FAILURE.to_string(),
+        });
+        let scope_ambig = resolve_victim_isolation(
+            cls,
+            &run_two_matching.order,
+            std::slice::from_ref(&run_two_matching),
+            Some(&sig),
+        );
+        assert_eq!(
+            scope_ambig,
+            VictimIsolationScope::Ambiguous {
+                failing_ids: vec![m_race.to_string(), m_race_two.to_string()],
+            }
+        );
+
+        // 4. End-to-end order dependence proof isolates `testRace` despite `unrelatedFail` failing
+        //    first in `failed_tests` on the polluted order.
+        cap.test_runs = vec![
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.AlphaTest".to_string()),
+                method_name: "testOk".to_string(),
+                outcome: "PASSED".to_string(),
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 0,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some(cls.to_string()),
+                method_name: "unrelatedFail".to_string(),
+                outcome: "PASSED".to_string(),
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 1,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some(cls.to_string()),
+                method_name: "testRace".to_string(),
+                outcome: "FAILED".to_string(),
+                failure_message: Some("java.lang.AssertionError: stale read".to_string()),
+                exception_chain: vec![CapsuleExceptionEntry {
+                    r#type: Some("java.lang.AssertionError".to_string()),
+                    message: Some("stale read".to_string()),
+                }],
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 2,
+                ..Default::default()
+            },
+        ];
+        cap.failures = vec![CapsuleFailure {
+            task_path: ":test".to_string(),
+            kind: "test_failure".to_string(),
+            summary: Some("java.lang.AssertionError: stale read".to_string()),
+            class_name: Some(cls.to_string()),
+            method_name: None,
+            fork: Some("Gradle Test Executor 0".to_string()),
+            exception_chain: vec![CapsuleExceptionEntry {
+                r#type: Some("java.lang.AssertionError".to_string()),
+                message: Some("stale read".to_string()),
+            }],
+        }];
+        let plan = build_launch_plan(&cap, &cap_path).unwrap();
+        let exec = ScriptedExecutor::new(move |order| {
+            let a_pos = order.iter().position(|t| t == A);
+            let r_pos = order.iter().position(|t| t == m_race);
+            let mut r = victim_pass_run(order);
+            if order.iter().any(|t| t == m_unrelated) {
+                r.passed = false;
+                r.exit_code = Some(1);
+                r.passed_tests.retain(|t| t != m_unrelated);
+                r.failed_tests.push(unrelated_failure.clone());
+            }
+            if matches!((a_pos, r_pos), (Some(ap), Some(rp)) if ap < rp) {
+                r.passed = false;
+                r.exit_code = Some(1);
+                r.passed_tests.retain(|t| t != m_race);
+                r.failed_tests.push(matching_failure.clone());
+            }
+            r
+        });
+        let stage2 = vec![
+            exec.run_uninstrumented(&plan).unwrap(),
+            exec.run_uninstrumented(&plan).unwrap(),
+            exec.run_uninstrumented(&plan).unwrap(),
+        ];
+        let probe =
+            measure_order_dependence(&exec, &plan, Some(&sig), &stage2, &[], 3).unwrap();
+        assert!(probe.order_dependent, "expected order dependence: {probe:?}");
+        assert_eq!(probe.polluter.as_deref(), Some(A));
+        assert!(probe
+            .runs
+            .iter()
+            .filter(|r| r.purpose == "isolated")
+            .all(|r| r.order == vec![m_race.to_string()]));
     }
 }

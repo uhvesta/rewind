@@ -241,16 +241,16 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             int activePool = workers.size() - retiringWorkers;
             if (shutdown) {
                 rejected = true;
-            } else if (activePool < corePoolSize) {
-                spawnWorkerLocked(command);
+            } else if (activePool < corePoolSize && spawnWorkerLocked(command)) {
+                // Worker spawned with command as firstTask.
             } else if (workQueue instanceof SynchronousQueue) {
                 // Only hand off when at least one idle waiter has not already been claimed by handoffQueue (Z-JVM-02).
                 if (idleWorkers > handoffQueue.size()) {
                     handoffQueue.addLast(command);
                     taskHb.put(command);
                     taskAvailable.signal();
-                } else if (activePool < maximumPoolSize) {
-                    spawnWorkerLocked(command);
+                } else if (activePool < maximumPoolSize && spawnWorkerLocked(command)) {
+                    // Worker spawned with command as firstTask.
                 } else {
                     rejected = true;
                 }
@@ -259,12 +259,14 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     taskHb.put(command);
                 }
                 if (activePool == 0 && maximumPoolSize > 0) {
-                    spawnWorkerLocked(null);
+                    if (!spawnWorkerLocked(null)) {
+                        signalTaskAvailableLocked();
+                    }
                 } else {
                     signalTaskAvailableLocked();
                 }
-            } else if (activePool < maximumPoolSize) {
-                spawnWorkerLocked(command);
+            } else if (activePool < maximumPoolSize && spawnWorkerLocked(command)) {
+                // Worker spawned with command as firstTask.
             } else {
                 rejected = true;
             }
@@ -384,22 +386,33 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         }
     }
 
-    private void spawnWorkerLocked(Runnable firstTask) {
+    private boolean spawnWorkerLocked(Runnable firstTask) {
         final Runnable initial = firstTask;
-        final RewindScheduler.ScopedHb initialHb = firstTask != null ? RewindScheduler.snapshotScopedHb() : null;
-        Runnable loop = () -> workerLoop(initial, initialHb);
-        Thread t = threadFactory != null ? threadFactory.newThread(loop) : null;
-        if (t == null) {
-            t = new RewindThread(loop, "rewind-tpe-" + (workers.size() + 1));
-        } else if (!(t instanceof RewindThread)) {
-            RewindThread rt = new RewindThread(loop, t.getName());
-            rt.setDaemon(t.isDaemon());
-            if (t.getUncaughtExceptionHandler() != null) {
-                rt.setUncaughtExceptionHandler(t.getUncaughtExceptionHandler());
+        final RewindScheduler.ScopedHb[] initialHbHolder =
+                firstTask != null ? new RewindScheduler.ScopedHb[1] : null;
+        Runnable loop = () -> workerLoop(initial, initialHbHolder != null ? initialHbHolder[0] : null);
+        ThreadFactory factory = getThreadFactory();
+        Thread t;
+        if (factory != null) {
+            t = factory.newThread(loop);
+            if (t == null) {
+                return false;
             }
-            rt.setContextClassLoader(t.getContextClassLoader());
-            rt.setPriority(t.getPriority());
-            t = rt;
+            if (!(t instanceof RewindThread)) {
+                RewindThread rt = new RewindThread(loop, t.getName());
+                rt.setDaemon(t.isDaemon());
+                if (t.getUncaughtExceptionHandler() != null) {
+                    rt.setUncaughtExceptionHandler(t.getUncaughtExceptionHandler());
+                }
+                rt.setContextClassLoader(t.getContextClassLoader());
+                rt.setPriority(t.getPriority());
+                t = rt;
+            }
+        } else {
+            t = new RewindThread(loop, "rewind-tpe-" + (workers.size() + 1));
+        }
+        if (initialHbHolder != null) {
+            initialHbHolder[0] = RewindScheduler.snapshotScopedHb();
         }
         int addedIdx = workers.size();
         workers.add(t);
@@ -419,6 +432,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 }
             }
         }
+        return true;
     }
 
     private void workerLoop(Runnable firstTask, RewindScheduler.ScopedHb firstTaskHb) {
@@ -1006,7 +1020,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (corePoolSize > activePool && queued > 0) {
                     int target = Math.min(corePoolSize, activePool + queued);
                     while (workers.size() - retiringWorkers < target) {
-                        spawnWorkerLocked(null);
+                        if (!spawnWorkerLocked(null)) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1125,8 +1141,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         lock.lock();
         try {
             if (workers.size() - retiringWorkers < corePoolSize && !shutdown) {
-                spawnWorkerLocked(null);
-                return true;
+                return spawnWorkerLocked(null);
             }
             return false;
         } catch (Throwable t) {
@@ -1266,7 +1281,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             workQueue.put(e);
             lock.lock();
             try {
-                if (!workQueueSuppliesPerNodeHb() && taskHb.size() < handoffQueue.size() + workQueue.size()) {
+                if (!workQueueSuppliesPerNodeHb()
+                        && taskHb.count(e) < countIdentity(handoffQueue, e) + countIdentity(workQueue, e)) {
                     taskHb.putWithClock(e, epoch, snap);
                 }
                 signalTaskAvailableLocked();
@@ -1307,7 +1323,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             if (added) {
                 lock.lock();
                 try {
-                    if (!workQueueSuppliesPerNodeHb() && taskHb.size() < handoffQueue.size() + workQueue.size()) {
+                    if (!workQueueSuppliesPerNodeHb()
+                            && taskHb.count(e) < countIdentity(handoffQueue, e) + countIdentity(workQueue, e)) {
                         taskHb.putWithClock(e, epoch, snap);
                     }
                     signalTaskAvailableLocked();
@@ -1327,7 +1344,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 r = workQueue.poll();
                 if (r != null) {
                     if (!workQueueSuppliesPerNodeHb()) {
-                        taskHb.drop(r);
+                        taskHb.take(r);
                         reconcileTaskHbIfExcessLocked();
                     }
                     if ((shutdown && isQueuesEmptyLocked()) || workQueue instanceof DelayQueue<?>) {
@@ -1353,7 +1370,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 Runnable r = workQueue.poll();
                 if (r != null) {
                     if (!workQueueSuppliesPerNodeHb()) {
-                        taskHb.drop(r);
+                        taskHb.take(r);
                         reconcileTaskHbIfExcessLocked();
                     }
                     if ((shutdown && isQueuesEmptyLocked()) || workQueue instanceof DelayQueue<?>) {
@@ -1371,8 +1388,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             lock.lock();
             try {
                 if (r != null && !workQueueSuppliesPerNodeHb()) {
-                    if (taskHb.size() > handoffQueue.size() + workQueue.size()) {
-                        taskHb.drop(r);
+                    if (taskHb.count(r) > countIdentity(handoffQueue, r) + countIdentity(workQueue, r)) {
+                        taskHb.take(r);
                     }
                     reconcileTaskHbIfExcessLocked();
                 }
@@ -1399,7 +1416,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 Runnable r = workQueue.poll();
                 if (r != null) {
                     if (!workQueueSuppliesPerNodeHb()) {
-                        taskHb.drop(r);
+                        taskHb.take(r);
                         reconcileTaskHbIfExcessLocked();
                     }
                     if ((shutdown && isQueuesEmptyLocked()) || workQueue instanceof DelayQueue<?>) {
@@ -1421,8 +1438,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 lock.lock();
                 try {
                     if (!workQueueSuppliesPerNodeHb()) {
-                        if (taskHb.size() > handoffQueue.size() + workQueue.size()) {
-                            taskHb.drop(r);
+                        if (taskHb.count(r) > countIdentity(handoffQueue, r) + countIdentity(workQueue, r)) {
+                            taskHb.take(r);
                         }
                         reconcileTaskHbIfExcessLocked();
                     }
@@ -1516,7 +1533,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 workQueue.drainTo(drained, maxElements);
                 if (!workQueueSuppliesPerNodeHb()) {
                     for (Runnable r : drained) {
-                        taskHb.drop(r);
+                        taskHb.take(r);
                     }
                     reconcileTaskHbIfExcessLocked();
                 }

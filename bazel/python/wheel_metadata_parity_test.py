@@ -158,6 +158,55 @@ class WheelMetadataParityTest(unittest.TestCase):
             self.assertIn('"sample_pkg/data,v1.txt",sha256=', record_raw)
             self.assertIn('"sample_pkg/sub,dir/file,2.bin",sha256=', record_raw)
 
+    def test_cli_file_flag_preserves_equals_in_filenames(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_root = os.path.join(tmpdir, "src=tree")
+            os.makedirs(os.path.join(src_root, "sub=dir"), exist_ok=True)
+            init_src = os.path.join(src_root, "__init__.py")
+            eq_src = os.path.join(src_root, "key=val.txt")
+            multi_eq_src = os.path.join(src_root, "sub=dir", "a=b=c.ini")
+            with open(init_src, "wb") as fh:
+                fh.write(b"__version__ = '0.2.0'\n")
+            with open(eq_src, "wb") as fh:
+                fh.write(b"k=v\n")
+            with open(multi_eq_src, "wb") as fh:
+                fh.write(b"x=y=z\n")
+
+            wheel_path = os.path.join(tmpdir, "eq_pkg-0.2.0-py3-none-any.whl")
+            wheel_builder.main(
+                [
+                    "--output",
+                    wheel_path,
+                    "--name",
+                    "eq_pkg",
+                    "--version",
+                    "0.2.0",
+                    "--summary",
+                    "Equals filename CLI test",
+                    "--requires-python",
+                    ">=3.10",
+                    "--file",
+                    "eq_pkg/__init__.py",
+                    init_src,
+                    "--file",
+                    "eq_pkg/key=val.txt",
+                    eq_src,
+                    "--file",
+                    "eq_pkg/sub=dir/a=b=c.ini",
+                    multi_eq_src,
+                ]
+            )
+
+            with zipfile.ZipFile(wheel_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("eq_pkg/__init__.py", names)
+                self.assertIn("eq_pkg/key=val.txt", names)
+                self.assertIn("eq_pkg/sub=dir/a=b=c.ini", names)
+                self.assertEqual(zf.read("eq_pkg/key=val.txt"), b"k=v\n")
+                self.assertEqual(zf.read("eq_pkg/sub=dir/a=b=c.ini"), b"x=y=z\n")
+
+            self._assert_wheel_record_roundtrip(wheel_path, "eq_pkg-0.2.0.dist-info")
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:

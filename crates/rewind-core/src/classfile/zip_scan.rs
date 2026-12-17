@@ -1001,45 +1001,29 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
 
     class_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let loaded_results: Vec<Result<std::result::Result<LoadedClass, InvalidClassFile>>> =
-        class_files
-            .par_iter()
-            .map(|(internal_name, file_path)| {
-                let bytes = fs::read(file_path)
-                    .with_context(|| format!("reading class file '{}'", file_path.display()))?;
-                let source_origin = file_path.to_string_lossy().into_owned();
-                if !is_valid_classfile_header(&bytes) {
-                    return Ok(Err(InvalidClassFile {
-                        origin: source_origin,
-                        reason: INVALID_HEADER_REASON.to_string(),
-                    }));
-                }
-                Ok(Ok(LoadedClass {
-                    internal_name: internal_name.clone(),
-                    expected_internal_name: Some(internal_name.clone()),
-                    source_origin,
-                    bytes,
-                }))
+    let classes: Vec<LoadedClass> = class_files
+        .par_iter()
+        .map(|(internal_name, file_path)| {
+            let bytes = fs::read(file_path)
+                .with_context(|| format!("reading class file '{}'", file_path.display()))?;
+            let source_origin = file_path.to_string_lossy().into_owned();
+            Ok(LoadedClass {
+                internal_name: internal_name.clone(),
+                expected_internal_name: Some(internal_name.clone()),
+                source_origin,
+                bytes,
             })
-            .collect();
-
-    let mut classes = Vec::with_capacity(loaded_results.len());
-    let mut invalid_classes = Vec::new();
-    for res in loaded_results {
-        match res? {
-            Ok(cls) => classes.push(cls),
-            Err(bad) => invalid_classes.push(bad),
-        }
-    }
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(EntryScanOutput {
         classes,
         jar_count: 0,
         dir_count: 1,
         skipped_multi_release: 0,
-        skipped_invalid: invalid_classes.len(),
-        incomplete: !scan_notes.is_empty() || !invalid_classes.is_empty(),
-        invalid_classes,
+        skipped_invalid: 0,
+        incomplete: !scan_notes.is_empty(),
+        invalid_classes: Vec::new(),
         scan_notes,
     })
 }
@@ -1150,27 +1134,14 @@ fn scan_single_classpath_entry(
             }
         };
 
-    let mut classes = Vec::with_capacity(raw_classes.len());
-    let mut invalid_classes = Vec::new();
-    for cls in raw_classes {
-        if is_valid_classfile_header(&cls.bytes) {
-            classes.push(cls);
-        } else {
-            invalid_classes.push(InvalidClassFile {
-                origin: cls.source_origin,
-                reason: INVALID_HEADER_REASON.to_string(),
-            });
-        }
-    }
-
     Ok(EntryScanOutput {
-        classes,
+        classes: raw_classes,
         jar_count: 1,
         dir_count: 0,
         skipped_multi_release,
-        skipped_invalid: invalid_classes.len(),
-        incomplete: !invalid_classes.is_empty(),
-        invalid_classes,
+        skipped_invalid: 0,
+        incomplete: false,
+        invalid_classes: Vec::new(),
         scan_notes: Vec::new(),
     })
 }
@@ -1207,32 +1178,42 @@ pub fn scan_classpath_with_release(
         incomplete |= output.incomplete;
         scan_notes.extend(output.scan_notes);
         for cls in output.classes {
-            if seen.insert(cls.internal_name.clone()) {
-                if let Some(expected) = cls.expected_internal_name.as_deref() {
-                    match read_class_this_name(&cls.bytes) {
-                        Ok(actual) if actual == expected => classes.push(cls),
-                        Ok(actual) => {
-                            skipped_invalid += 1;
-                            invalid_classes.push(InvalidClassFile {
-                                origin: cls.source_origin,
-                                reason: format!(
-                                    "class file this_class '{actual}' does not match classpath resource name '{expected}'"
-                                ),
-                            });
-                            incomplete = true;
-                        }
-                        Err(err) => {
-                            skipped_invalid += 1;
-                            invalid_classes.push(InvalidClassFile {
-                                origin: cls.source_origin,
-                                reason: format!("{err:#}"),
-                            });
-                            incomplete = true;
-                        }
-                    }
-                } else {
-                    classes.push(cls);
+            if let Some(expected) = cls.expected_internal_name.as_deref() {
+                if !seen.insert(cls.internal_name.clone()) {
+                    continue;
                 }
+                if !is_valid_classfile_header(&cls.bytes) {
+                    skipped_invalid += 1;
+                    invalid_classes.push(InvalidClassFile {
+                        origin: cls.source_origin,
+                        reason: INVALID_HEADER_REASON.to_string(),
+                    });
+                    incomplete = true;
+                    continue;
+                }
+                match read_class_this_name(&cls.bytes) {
+                    Ok(actual) if actual == expected => classes.push(cls),
+                    Ok(actual) => {
+                        skipped_invalid += 1;
+                        invalid_classes.push(InvalidClassFile {
+                            origin: cls.source_origin,
+                            reason: format!(
+                                "class file this_class '{actual}' does not match classpath resource name '{expected}'"
+                            ),
+                        });
+                        incomplete = true;
+                    }
+                    Err(err) => {
+                        skipped_invalid += 1;
+                        invalid_classes.push(InvalidClassFile {
+                            origin: cls.source_origin,
+                            reason: format!("{err:#}"),
+                        });
+                        incomplete = true;
+                    }
+                }
+            } else if seen.insert(cls.internal_name.clone()) {
+                classes.push(cls);
             }
         }
     }
@@ -2692,5 +2673,102 @@ mod tests {
         assert_eq!(loose_res.classes.len(), 1);
         assert_eq!(loose_res.classes[0].internal_name, "com/acme/LooseClass");
         assert!(!loose_res.incomplete);
+    }
+
+    #[test]
+    fn af_stat_08_invalid_winning_class_reserves_resource_name_and_suppresses_shadowed() {
+        let dir = TempDir::new().unwrap();
+        let bad_dir = dir.path().join("bad_dir");
+        let good_dir = dir.path().join("good_dir");
+        fs::create_dir_all(bad_dir.join("p")).unwrap();
+        fs::create_dir_all(good_dir.join("p")).unwrap();
+
+        let valid_widget = make_class_bytes("p/Widget", 65);
+        let valid_other = make_class_bytes("p/Other", 65);
+
+        // 1. Truncated/bad-magic `p/Widget.class` in entry 1 reserves `p/Widget` and suppresses
+        //    valid `p/Widget.class` in entry 2 (directory -> directory).
+        fs::write(bad_dir.join("p/Widget.class"), b"\xCA\xFE\xBA").unwrap();
+        fs::write(good_dir.join("p/Widget.class"), &valid_widget).unwrap();
+        fs::write(good_dir.join("p/Other.class"), &valid_other).unwrap();
+
+        let dir_first = scan_classpath(&[bad_dir.clone(), good_dir.clone()]).unwrap();
+        assert_eq!(
+            dir_first
+                .classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p/Other"]
+        );
+        assert!(dir_first.incomplete);
+        assert_eq!(dir_first.skipped_invalid, 1);
+        assert_eq!(dir_first.invalid_classes.len(), 1);
+        assert!(dir_first.invalid_classes[0].origin.ends_with("Widget.class"));
+
+        // 2. Truncated `p/Widget.class` in an earlier JAR also suppresses shadowed `p/Widget.class`
+        //    in a later JAR or directory.
+        let bad_jar = dir.path().join("bad.jar");
+        let good_jar = dir.path().join("good.jar");
+        fs::write(
+            &bad_jar,
+            build_synthetic_zip(
+                &[ZipEntrySpec {
+                    name: "p/Widget.class".to_string(),
+                    data: b"not-a-class".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                }],
+                false,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &good_jar,
+            build_synthetic_zip(
+                &[
+                    ZipEntrySpec {
+                        name: "p/Widget.class".to_string(),
+                        data: valid_widget,
+                        deflate: false,
+                        use_zip64: false,
+                    },
+                    ZipEntrySpec {
+                        name: "p/Other.class".to_string(),
+                        data: valid_other,
+                        deflate: false,
+                        use_zip64: false,
+                    },
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+
+        let jar_first = scan_classpath(&[bad_jar, good_jar.clone()]).unwrap();
+        assert_eq!(
+            jar_first
+                .classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p/Other"]
+        );
+        assert!(jar_first.incomplete);
+        assert_eq!(jar_first.invalid_classes.len(), 1);
+
+        // 3. Valid winner in entry 1 shadows invalid entry 2 without spuriously marking incomplete.
+        let valid_first = scan_classpath(&[good_jar, bad_dir]).unwrap();
+        assert_eq!(
+            valid_first
+                .classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p/Other", "p/Widget"]
+        );
+        assert!(!valid_first.incomplete);
+        assert_eq!(valid_first.skipped_invalid, 0);
+        assert!(valid_first.invalid_classes.is_empty());
     }
 }

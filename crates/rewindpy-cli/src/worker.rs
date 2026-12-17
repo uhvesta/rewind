@@ -574,11 +574,17 @@ impl WorkerAdapter for PythonWorker {
             Some(&self.project_root),
             &pp_entries,
         );
+        let script_dir_deps = script_import_dir_digest_with_cap(
+            self,
+            req,
+            rewind_core::hash::MAX_PYTHON_PROJECT_DATA_FILES,
+            rewind_core::hash::MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
         let ambient: Vec<String> = rewind_core::runner::ambient_execution_override_entries(req)
             .into_iter()
             .map(|(k, v)| format!("ambient:{k}={v}"))
             .collect();
-        let mut extra: Vec<&str> = Vec::with_capacity(7 + ambient.len());
+        let mut extra: Vec<&str> = Vec::with_capacity(8 + ambient.len());
         extra.push("python");
         extra.push(if self.has_rewindpy { "has" } else { "no" });
         extra.push(if site_inputs.user_site_enabled {
@@ -594,6 +600,9 @@ impl WorkerAdapter for PythonWorker {
         extra.push(rewindpy.digest.as_str());
         extra.push(pythonpath_deps.digest.as_str());
         extra.push(venv_deps.digest.as_str());
+        if !script_dir_deps.digest.is_empty() {
+            extra.push(script_dir_deps.digest.as_str());
+        }
         for entry in &ambient {
             extra.push(entry.as_str());
         }
@@ -602,6 +611,7 @@ impl WorkerAdapter for PythonWorker {
             || pythonpath_deps.uncacheable
             || venv_deps.uncacheable
             || site_inputs.uncacheable
+            || script_dir_deps.uncacheable
         {
             format!("{}{fp}", rewind_core::hash::UNCACHEABLE_INPUTS_HASH_PREFIX)
         } else {
@@ -1464,6 +1474,64 @@ fn rewindpy_sources_digest_with_cap(
     PythonpathSourcesDigest {
         digest: out,
         uncacheable,
+    }
+}
+
+fn script_import_dir_digest_with_cap(
+    worker: &PythonWorker,
+    req: &RunRequest,
+    max_data_files: usize,
+    max_data_bytes: u64,
+) -> PythonpathSourcesDigest {
+    match crate::project::resolve_external_script_import_dir(
+        &worker.project_root,
+        &req.target,
+        &req.target_kind,
+    ) {
+        crate::project::ExternalScriptImportDir::None => PythonpathSourcesDigest {
+            digest: String::new(),
+            uncacheable: false,
+        },
+        crate::project::ExternalScriptImportDir::Uncacheable => PythonpathSourcesDigest {
+            digest: "scriptdir:uncacheable".to_string(),
+            uncacheable: true,
+        },
+        crate::project::ExternalScriptImportDir::Dir(script_dir) => {
+            let venv_canon = worker
+                .venv_dir
+                .as_deref()
+                .and_then(|v| fs::canonicalize(v).ok());
+            if venv_canon
+                .as_deref()
+                .is_some_and(|v| is_covered_by_venv_site_packages(v, &script_dir))
+            {
+                return PythonpathSourcesDigest {
+                    digest: String::new(),
+                    uncacheable: false,
+                };
+            }
+            let walked = rewind_core::hash::collect_pythonpath_tree_with_skip_top_rewindpy(
+                &script_dir,
+                false,
+                max_data_files,
+                max_data_bytes,
+            );
+            let mut manifest: Vec<u8> = Vec::new();
+            push_manifest_field(&mut manifest, b"script-dir");
+            push_manifest_field(
+                &mut manifest,
+                rewind_core::hash::encode_path_lossless(&script_dir).as_bytes(),
+            );
+            let mut uncacheable = false;
+            feed_walked_python_tree(&mut manifest, &walked, &mut uncacheable);
+            if uncacheable {
+                push_manifest_field(&mut manifest, b"uncacheable");
+            }
+            PythonpathSourcesDigest {
+                digest: format!("scriptdir:{}", rewind_core::hash::sha256_hex(&manifest)),
+                uncacheable,
+            }
+        }
     }
 }
 
@@ -3622,5 +3690,62 @@ pub(crate) mod tests {
             capped.uncacheable,
             "exceeding bounded resource file cap inside rewindpy must mark uncacheable"
         );
+    }
+
+    #[test]
+    fn af_rust_04_worker_launch_fingerprint_tracks_external_script_import_dir_and_caps() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("af_rust_04_script_dir");
+        let app = ws.path.join("app");
+        let ext_dir = ws.path.join("outside_scripts");
+        let ext_pkg = ext_dir.join("helpers");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&ext_pkg).unwrap();
+
+        let script = ext_dir.join("run_job.py");
+        let sibling_mod = ext_dir.join("sibling_mod.py");
+        let data_file = ext_pkg.join("cfg.json");
+        fs::write(&script, "import sibling_mod\n").unwrap();
+        fs::write(&sibling_mod, "V = 1\n").unwrap();
+        fs::write(&data_file, "{\"v\":1}\n").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone()]);
+        worker.project_root = app;
+        let mut req = sample_req();
+        req.target = script.to_string_lossy().into_owned();
+        req.target_kind = "script".to_string();
+
+        let fp0 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp0));
+
+        // 1. Mutating sibling helper module in `script.parent()` alters `launch_fingerprint`.
+        fs::write(&sibling_mod, "V = 2\n").unwrap();
+        let fp1 = worker.launch_fingerprint(&req);
+        assert_ne!(fp0, fp1);
+
+        // 2. Mutating package data in `script.parent()` alters `launch_fingerprint`.
+        fs::write(&data_file, "{\"v\":2}\n").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // 3. Exceeding data cap in `script.parent()` marks `uncacheable`.
+        fs::write(ext_pkg.join("extra.txt"), "x").unwrap();
+        let capped = script_import_dir_digest_with_cap(&worker, &req, 1, 1024 * 1024);
+        assert!(capped.uncacheable);
+
+        // 4. Unreadable file inside `script.parent()` marks `launch_fingerprint` uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sibling_mod, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&sibling_mod).is_err() {
+                let fp_locked = worker.launch_fingerprint(&req);
+                assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_locked));
+            }
+            fs::set_permissions(&sibling_mod, fs::Permissions::from_mode(0o644)).unwrap();
+        }
     }
 }

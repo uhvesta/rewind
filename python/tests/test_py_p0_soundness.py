@@ -155,7 +155,11 @@ def test_f_py_05_net_replay_no_live_io_and_short_recv_peek_eof(
 
     patch.install_patches()
     try:
-        with sota_context(net_replay=True, net_replay_frames=frames):
+        with sota_context(
+            net_replay=True,
+            net_replay_frames=frames,
+            net_replay_allow_unrecorded_outbound=True,
+        ):
             sock = socket.create_connection(("203.0.113.1", 9999))
             try:
                 sock.sendall(b"GET /")

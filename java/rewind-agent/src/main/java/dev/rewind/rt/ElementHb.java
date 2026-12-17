@@ -169,7 +169,7 @@ final class ElementHb {
         syncSession();
         Entry en = entries.get(e);
         if (en != null) {
-            RewindScheduler.mergeHbClock(en.popFront());
+            RewindScheduler.mergeClock(sessionEpoch, en.popFront());
             totalCount--;
             if (en.isEmpty()) entries.remove(e);
         }

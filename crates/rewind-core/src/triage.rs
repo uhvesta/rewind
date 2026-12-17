@@ -240,7 +240,10 @@ fn compare_suite_victim_brittle(
     iso_state: Option<VictimAssertionState>,
     suite_state: Option<VictimAssertionState>,
 ) -> SuiteVictimComparison {
-    if iso_state.is_some_and(|s| s.has_per_test_entries && !s.victim_present) {
+    if iso_state.is_some_and(|s| {
+        (s.has_per_test_entries && !s.victim_present)
+            || (s.victim_present && s.victim_failed == Some(false))
+    }) {
         return SuiteVictimComparison::Inconclusive;
     }
     match suite_state {
@@ -722,10 +725,19 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
                 false
             }
             SuiteVictimComparison::Inconclusive => {
-                diagnostics.push(format!(
-                    "inconclusive: suite run passed while the isolated run failed, but per-test assertion entries did not include '{}' (victim absent)",
-                    obs.target
-                ));
+                if iso_victim_state
+                    .is_some_and(|s| s.victim_present && s.victim_failed == Some(false))
+                {
+                    diagnostics.push(format!(
+                        "inconclusive: suite run passed while the isolated run failed, but per-test assertion entries recorded '{}' passing in the isolated run (ambiguous aggregate failure ownership)",
+                        obs.target
+                    ));
+                } else {
+                    diagnostics.push(format!(
+                        "inconclusive: suite run passed while the isolated run failed, but per-test assertion entries did not include '{}' (victim absent)",
+                        obs.target
+                    ));
+                }
                 false
             }
         }
@@ -3545,5 +3557,73 @@ fi
         let match_rep = classify_triage_observations(&match_obs);
         assert_eq!(match_rep.category, TriageCategory::OrderDependency);
         assert!(match_rep.order_dependent);
+    }
+
+    #[test]
+    fn af_rust_06_triage_rejects_brittle_when_isolated_per_test_records_victim_passing() {
+        let dir = tempdir().unwrap();
+        let target = "com.example.VictimTest#v";
+        let assertion = |res: &str, detail: &str| CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: res.to_string(),
+            detail: detail.to_string(),
+        };
+
+        // 1. Direct unit check of `compare_suite_victim_brittle`.
+        let iso_victim_passed = Some(VictimAssertionState {
+            has_per_test_entries: true,
+            victim_present: true,
+            victim_failed: Some(false),
+        });
+        let suite_victim_passed = Some(VictimAssertionState {
+            has_per_test_entries: true,
+            victim_present: true,
+            victim_failed: Some(false),
+        });
+        assert_eq!(
+            compare_suite_victim_brittle(iso_victim_passed, suite_victim_passed),
+            SuiteVictimComparison::Inconclusive
+        );
+        assert_eq!(
+            compare_suite_victim_brittle(iso_victim_passed, None),
+            SuiteVictimComparison::Inconclusive
+        );
+
+        // 2. End-to-end `classify_triage_observations`: isolated aggregate failed (e.g. teardown
+        //    hook crash) while `ASSERTION_ENTRY` explicitly recorded `target` passing, and suite
+        //    passed -> MUST NOT classify as `OrderDependency` (must record inconclusive diagnostic).
+        let mut obs =
+            single_run_obs(dummy_record("iso_f_pass_entry", target, RunStatus::Fail, 3), dir.path());
+        obs.isolated_run.as_mut().unwrap().events = vec![assertion(target, "")];
+        obs.suite_target = Some("com.example.Suite".to_string());
+        obs.runs_executed = 2;
+        obs.suite_run = Some(TriageRunObservation {
+            record: dummy_record("suite_p", "com.example.Suite", RunStatus::Pass, 3),
+            events: vec![assertion("com.example.OtherTest#o", ""), assertion(target, "")],
+            stdout: String::new(),
+            stderr: String::new(),
+            entropy_reads: 0,
+        });
+        let rep = classify_triage_observations(&obs);
+        assert_ne!(rep.category, TriageCategory::OrderDependency);
+        assert!(!rep.order_dependent);
+        assert!(rep
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("inconclusive") && d.contains("passing in the isolated run")));
+
+        // 3. When isolated per-test entry explicitly records `target` FAILING and suite passes ->
+        //    brittle `OrderDependency` IS confirmed.
+        let mut confirmed_obs = obs;
+        confirmed_obs.isolated_run.as_mut().unwrap().events =
+            vec![assertion(target, "java.lang.AssertionError")];
+        let confirmed_rep = classify_triage_observations(&confirmed_obs);
+        assert_eq!(confirmed_rep.category, TriageCategory::OrderDependency);
+        assert!(confirmed_rep.order_dependent);
     }
 }

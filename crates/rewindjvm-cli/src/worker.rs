@@ -678,6 +678,7 @@ impl JvmWorker {
         if jdk_major.is_some_and(|v| v >= 21) && !has_byte_buddy_agent_arg(&self.jvm_args) {
             if let Some(bb_jar) = find_byte_buddy_agent_jar(&effective_cp) {
                 args.push(format!("-javaagent:{}", bb_jar.display()));
+                args.push("-Drewind.autoByteBuddyAgent=true".to_string());
             }
         }
         if self.junit_mode {
@@ -2391,5 +2392,54 @@ mod tests {
         std::fs::write(&env_dep, build_stored_jar(&[("E.class", b"e-v2")])).unwrap();
         let fp4 = worker.launch_fingerprint(&req);
         assert_ne!(fp3, fp4);
+    }
+
+    #[test]
+    fn af_rust_05_auto_injected_byte_buddy_records_provenance_marker_while_user_agent_does_not() {
+        let jar_dir = crate::agent::tests::TestTempDir::new("af-rust-05-bb-provenance");
+        let bb_jar = jar_dir.path().join("byte-buddy-agent-1.14.17.jar");
+        let jar_bytes = build_stored_jar(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nPremain-Class: net.bytebuddy.agent.Installer\r\n",
+        )]);
+        std::fs::write(&bb_jar, jar_bytes).unwrap();
+        let cp = env::join_paths([
+            Path::new("/tmp/classes"),
+            bb_jar.as_path(),
+            Path::new("/opt/rewind-agent-all.jar"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+        let mut req21 = sample_req();
+        req21.runtime_version = "21.0.5".to_string();
+
+        // Auto-injected Byte Buddy emits `-Drewind.autoByteBuddyAgent=true` provenance marker.
+        let mut auto_worker = sample_worker(vec!["-Xmx256m"]);
+        auto_worker.classpath = cp.clone();
+        let auto_cmd = auto_worker
+            .build_command(&req21, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(auto_cmd.args[0], "-javaagent:/opt/rewind-agent-all.jar");
+        assert!(auto_cmd.args[1].contains("byte-buddy-agent"));
+        assert_eq!(auto_cmd.args[2], "-Drewind.autoByteBuddyAgent=true");
+
+        // Explicit user Byte Buddy agent in jvm_args does NOT emit auto provenance marker.
+        let mut user_worker = sample_worker(vec![
+            "-Drewind.classpathOrigin=cp",
+            "-javaagent:/custom/byte-buddy-agent-1.14.17.jar=opt=1",
+        ]);
+        user_worker.classpath = cp;
+        let user_cmd = user_worker
+            .build_command(&req21, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert!(!user_cmd
+            .args
+            .iter()
+            .any(|a| a == "-Drewind.autoByteBuddyAgent=true"));
+        assert!(user_cmd
+            .args
+            .contains(&"-javaagent:/custom/byte-buddy-agent-1.14.17.jar=opt=1".to_string()));
     }
 }

@@ -10,6 +10,8 @@ public class RewindThread extends Thread {
     private volatile boolean exiting = false;
     /** Thread-body frames active on this thread (outermost run() plus nested overrides); owner thread only. */
     private int bodyFrameDepth = 0;
+    /** Nesting depth inside scheduler-internal Condition.await() calls; owner thread only. */
+    private int schedulerInternalDepth = 0;
     private String callLoc = "";
 
     public RewindThread() {
@@ -84,6 +86,28 @@ public class RewindThread extends Thread {
         return super.getState();
     }
 
+    final long rewindRawThreadId() {
+        return super.getId();
+    }
+
+    final boolean rewindRawIsInterrupted() {
+        return super.isInterrupted();
+    }
+
+    void enterSchedulerInternal() {
+        schedulerInternalDepth++;
+    }
+
+    void exitSchedulerInternal() {
+        if (schedulerInternalDepth > 0) {
+            schedulerInternalDepth--;
+        }
+    }
+
+    boolean isInSchedulerInternal() {
+        return schedulerInternalDepth > 0;
+    }
+
     void enterBodyFrame() {
         bodyFrameDepth++;
     }
@@ -131,7 +155,11 @@ public class RewindThread extends Thread {
     @Override
     public void interrupt() {
         super.interrupt();
-        if (internalJvmBypass) {
+        if (internalJvmBypass || exiting) {
+            return;
+        }
+        Thread.State rawState = rewindRawThreadState();
+        if (rawState == Thread.State.NEW || rawState == Thread.State.TERMINATED) {
             return;
         }
         RewindScheduler sched = RewindScheduler.current();

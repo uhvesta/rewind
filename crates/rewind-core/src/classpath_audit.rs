@@ -1833,7 +1833,9 @@ fn match_member_in_class_filtered(
     member_name: &str,
     member_desc: Option<&str>,
     direct_on_queried: bool,
+    require_public_instance_methods: bool,
 ) -> Vec<String> {
+    const ACC_PUBLIC: u16 = 0x0001;
     const ACC_PRIVATE: u16 = 0x0002;
     const ACC_STATIC: u16 = 0x0008;
     const ACC_INTERFACE: u16 = 0x0200;
@@ -1862,6 +1864,11 @@ fn match_member_in_class_filtered(
                     continue;
                 }
                 if is_iface && (m.access_flags & ACC_STATIC) != 0 {
+                    continue;
+                }
+                if require_public_instance_methods
+                    && ((m.access_flags & ACC_PUBLIC) == 0 || (m.access_flags & ACC_STATIC) != 0)
+                {
                     continue;
                 }
             }
@@ -1938,11 +1945,14 @@ impl<'a> AncestorWalkState<'a> {
                 );
                 if check_methods {
                     const ACC_PUBLIC: u16 = 0x0001;
+                    const ACC_STATIC: u16 = 0x0008;
                     for &(name, desc, flags) in OBJECT_INHERITABLE_METHODS {
                         if name != self.member_name {
                             continue;
                         }
-                        if self.caller_is_interface && (flags & ACC_PUBLIC) == 0 {
+                        if self.caller_is_interface
+                            && ((flags & ACC_PUBLIC) == 0 || (flags & ACC_STATIC) != 0)
+                        {
                             continue;
                         }
                         if let Some(wanted) = self.member_desc {
@@ -1979,6 +1989,7 @@ impl<'a> AncestorWalkState<'a> {
             self.member_name,
             self.member_desc,
             false,
+            self.caller_is_interface && internal_name == "java/lang/Object",
         ));
 
         self.visiting.insert(internal_name.to_string());
@@ -2009,7 +2020,7 @@ fn inspect_member_with_inheritance(
     };
 
     let direct_matches =
-        match_member_in_class_filtered(&parsed, kind, member_name, member_desc, true);
+        match_member_in_class_filtered(&parsed, kind, member_name, member_desc, true, false);
     if !direct_matches.is_empty() {
         return (Some(true), direct_matches, Vec::new());
     }
@@ -2434,12 +2445,14 @@ fn is_build_logic_output_root(logic_root: &Path, dir: &Path) -> bool {
         || parent.join("src").is_dir()
 }
 
+/// Shared classpath archive predicate accepting both `.jar` and `.zip`.
+pub(crate) fn is_classpath_archive_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("zip"))
+}
+
 fn is_common_local_libs_jar(root: &Path, path: &Path) -> bool {
-    if !path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
-    {
+    if !is_classpath_archive_path(path) {
         return false;
     }
     let Ok(rel) = path.strip_prefix(root) else {
@@ -2509,6 +2522,8 @@ struct CachedProbeInputInventory {
     probe_written_nanos: i128,
     #[serde(default)]
     by_project: BTreeMap<String, Vec<BuildInputInventoryEntry>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dependency_dir_targets: BTreeMap<String, Vec<crate::gradle::DependencyDirTarget>>,
 }
 
 fn system_time_nanos(t: std::time::SystemTime) -> i128 {
@@ -2666,11 +2681,7 @@ fn collect_local_jar_parent_dirs(
     let mut dirs = BTreeSet::new();
     for rec in records {
         for p in &rec.classpath {
-            if !p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
-            {
+            if !is_classpath_archive_path(p) {
                 continue;
             }
             let Some(parent) = p.parent() else {
@@ -2688,12 +2699,51 @@ fn collect_local_jar_parent_dirs(
     dirs.into_iter().collect()
 }
 
+fn collect_dependency_dir_targets(
+    records: &[&GradleTaskProbeMetadata],
+) -> Vec<crate::gradle::DependencyDirTarget> {
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for rec in records {
+        if !rec.dependency_dir_targets.is_empty() {
+            for target in &rec.dependency_dir_targets {
+                let key = (target.path.clone(), target.resolved.clone());
+                if seen.insert(key) {
+                    targets.push(target.clone());
+                }
+            }
+        } else {
+            for dep_dir in &rec.dependency_dirs {
+                let resolved = resolve_dep_dir_target(dep_dir);
+                let key = (dep_dir.clone(), resolved.clone());
+                if seen.insert(key) {
+                    targets.push(crate::gradle::DependencyDirTarget {
+                        path: dep_dir.clone(),
+                        resolved,
+                    });
+                }
+            }
+        }
+    }
+    targets
+}
+
 fn collect_dependency_dirs(
     canon_root: &Path,
     records: &[&GradleTaskProbeMetadata],
 ) -> Vec<PathBuf> {
     let mut dirs = BTreeSet::new();
     for rec in records {
+        for target in &rec.dependency_dir_targets {
+            let cur_resolved = resolve_dep_dir_target(&target.path);
+            if !is_excluded_local_jar_dir(canon_root, &cur_resolved) {
+                dirs.insert(cur_resolved);
+            }
+            let orig_resolved = canonical_or_self(&target.resolved);
+            if !is_excluded_local_jar_dir(canon_root, &orig_resolved) {
+                dirs.insert(orig_resolved);
+            }
+        }
         for dep_dir in &rec.dependency_dirs {
             let canon_dir = canonical_or_self(dep_dir);
             if !is_excluded_local_jar_dir(canon_root, &canon_dir) {
@@ -2747,11 +2797,7 @@ fn collect_local_jar_dir_entries(
             }
             continue;
         }
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
-        {
+        if !is_classpath_archive_path(&path) {
             continue;
         }
         if !(ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file()))) {
@@ -2938,6 +2984,74 @@ fn canonical_or_self(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in tail.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Resolve a dependency directory path to its canonical target, following symlinks even if the
+/// final target does not exist (matching Java's `File.getCanonicalPath()`).
+pub(crate) fn resolve_dep_dir_target(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Ok(link) = fs::read_link(&cur) else {
+                    break;
+                };
+                cur = if link.is_absolute() {
+                    link
+                } else if let Some(parent) = cur.parent() {
+                    parent.join(link)
+                } else {
+                    link
+                };
+            }
+            _ => break,
+        }
+    }
+    canonicalize_best_effort(&cur)
+}
+
+fn detect_dependency_dir_target_staleness(
+    probe_file: &Path,
+    expected: &[crate::gradle::DependencyDirTarget],
+) -> Option<String> {
+    for entry in expected {
+        let cur_resolved = resolve_dep_dir_target(&entry.path);
+        let expected_resolved = canonicalize_best_effort(&entry.resolved);
+        if cur_resolved != expected_resolved {
+            return Some(format!(
+                "ignored cached Gradle probe {} because dependency directory {} resolved to {} instead of {}",
+                probe_file.display(),
+                entry.path.display(),
+                cur_resolved.display(),
+                expected_resolved.display()
+            ));
+        }
+    }
+    None
+}
+
 /// Persist a versioned build-input inventory (with content SHA-256 digests) as a `.inputs`
 /// sidecar next to `probe_file` at probe-production time.
 pub(crate) fn persist_cached_gradle_probe_inventory(
@@ -2957,6 +3071,7 @@ pub(crate) fn persist_cached_gradle_probe_inventory(
 
     let records = parse_cached_probe_records(probe_bytes);
     let mut by_project = BTreeMap::new();
+    let mut dependency_dir_targets_by_project = BTreeMap::new();
     let targets: Vec<&Path> = if project_dirs.is_empty() {
         vec![canon_root.as_path()]
     } else {
@@ -2971,6 +3086,7 @@ pub(crate) fn persist_cached_gradle_probe_inventory(
         let matching_records = probe_records_for_project(&records, &canon_root, &canon_proj);
         let local_jar_dirs = collect_local_jar_parent_dirs(&canon_root, &matching_records);
         let dep_dirs = collect_dependency_dirs(&canon_root, &matching_records);
+        let dep_dir_targets = collect_dependency_dir_targets(&matching_records);
         let inputs =
             collect_gradle_build_inputs(&canon_root, &canon_proj, &local_jar_dirs, &dep_dirs);
         for item in inputs.values() {
@@ -2981,7 +3097,10 @@ pub(crate) fn persist_cached_gradle_probe_inventory(
                 );
             }
         }
-        by_project.insert(project_key, inputs.into_values().collect());
+        by_project.insert(project_key.clone(), inputs.into_values().collect());
+        if !dep_dir_targets.is_empty() {
+            dependency_dir_targets_by_project.insert(project_key, dep_dir_targets);
+        }
     }
 
     let sidecar = CachedProbeInputInventory {
@@ -2989,6 +3108,7 @@ pub(crate) fn persist_cached_gradle_probe_inventory(
         probe_sha256,
         probe_written_nanos,
         by_project,
+        dependency_dir_targets: dependency_dir_targets_by_project,
     };
     let encoded = serde_json::to_vec(&sidecar)?;
     let sidecar_path = probe_inventory_sidecar_path(probe_file);
@@ -3050,6 +3170,21 @@ pub(crate) fn cached_gradle_probe_inventory_is_fresh(
             return false;
         };
         let matching_records = probe_records_for_project(&records, &canon_root, &canon_proj);
+        let record_dep_targets = collect_dependency_dir_targets(&matching_records);
+        if !record_dep_targets.is_empty() {
+            let Some(persisted_targets) = inv.dependency_dir_targets.get(&project_key) else {
+                return false;
+            };
+            if detect_dependency_dir_target_staleness(probe_file, persisted_targets).is_some()
+                || detect_dependency_dir_target_staleness(probe_file, &record_dep_targets).is_some()
+            {
+                return false;
+            }
+        } else if let Some(persisted_targets) = inv.dependency_dir_targets.get(&project_key) {
+            if detect_dependency_dir_target_staleness(probe_file, persisted_targets).is_some() {
+                return false;
+            }
+        }
         let local_jar_dirs = collect_local_jar_parent_dirs(&canon_root, &matching_records);
         let dep_dirs = collect_dependency_dirs(&canon_root, &matching_records);
         let current_inputs =
@@ -3081,6 +3216,8 @@ struct GradleTaskProbeMetadata {
     project_dir: Option<PathBuf>,
     #[serde(default)]
     dependency_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    dependency_dir_targets: Vec<crate::gradle::DependencyDirTarget>,
     #[serde(default)]
     build_inputs: Option<Vec<BuildInputInventoryEntry>>,
     #[serde(default)]
@@ -3148,11 +3285,12 @@ fn find_cached_gradle_probe(
             if matching.is_empty() {
                 continue;
             }
-            let (local_jar_dirs, dep_dirs) = {
+            let (local_jar_dirs, dep_dirs, record_dep_targets) = {
                 let refs: Vec<&GradleTaskProbeMetadata> = matching.iter().collect();
                 (
                     collect_local_jar_parent_dirs(root, &refs),
                     collect_dependency_dirs(root, &refs),
+                    collect_dependency_dir_targets(&refs),
                 )
             };
             let is_test = |r: &GradleTaskProbeMetadata| {
@@ -3182,6 +3320,12 @@ fn find_cached_gradle_probe(
                         "ignored cached Gradle probe {} because its embedded build-input inventory is empty without a schema version; re-run `rewind check` to refresh",
                         file.display()
                     ));
+                    continue;
+                }
+                if let Some(stale_note) =
+                    detect_dependency_dir_target_staleness(&file, &record_dep_targets)
+                {
+                    notes.push(stale_note);
                     continue;
                 }
                 if let Some(stale_note) = detect_gradle_build_input_staleness(
@@ -3238,6 +3382,35 @@ fn find_cached_gradle_probe(
                 ));
                 continue;
             };
+
+            if !record_dep_targets.is_empty() {
+                let Some(persisted_targets) = sidecar.dependency_dir_targets.get(&project_key) else {
+                    notes.push(format!(
+                        "ignored cached Gradle probe {} because its build-input inventory lacks dependency directory targets; re-run `rewind check` to refresh",
+                        file.display()
+                    ));
+                    continue;
+                };
+                if let Some(stale_note) =
+                    detect_dependency_dir_target_staleness(&file, persisted_targets)
+                {
+                    notes.push(stale_note);
+                    continue;
+                }
+                if let Some(stale_note) =
+                    detect_dependency_dir_target_staleness(&file, &record_dep_targets)
+                {
+                    notes.push(stale_note);
+                    continue;
+                }
+            } else if let Some(persisted_targets) = sidecar.dependency_dir_targets.get(&project_key) {
+                if let Some(stale_note) =
+                    detect_dependency_dir_target_staleness(&file, persisted_targets)
+                {
+                    notes.push(stale_note);
+                    continue;
+                }
+            }
 
             if let Some(stale_note) = detect_gradle_build_input_staleness(
                 root,
@@ -3444,7 +3617,11 @@ mod tests {
         }
 
         let this_cp = cp.add_class(this_class);
-        let super_cp = cp.add_class(super_class);
+        let super_cp = if super_class.is_empty() {
+            0
+        } else {
+            cp.add_class(super_class)
+        };
 
         let mut iface_cps = Vec::new();
         for iface in interfaces {
@@ -7024,5 +7201,217 @@ mod tests {
             "{:?}",
             src.notes
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_stat_06_symlinked_dependency_dir_retarget_invalidates_inventory_and_classpath_lookup() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let target_v1 = root.join("vendor-v1");
+        let target_v2 = root.join("vendor-v2");
+        fs::create_dir_all(&target_v1).unwrap();
+        fs::create_dir_all(&target_v2).unwrap();
+        let vendor_link = root.join("vendor");
+        symlink(&target_v1, &vendor_link).unwrap();
+
+        fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"af06\"\n").unwrap();
+        fs::write(root.join("build.gradle.kts"), "// deps\n").unwrap();
+
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test")],
+            "task_path": ":test",
+            "project_dir": root,
+            "dependency_dirs": [target_v1],
+            "dependency_dir_targets": [{
+                "path": vendor_link,
+                "resolved": target_v1,
+            }],
+        }]);
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
+        let probe_file = cache.join("probe.json");
+        fs::write(&probe_file, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &probe_file, &probe_bytes, &[&root]).unwrap();
+
+        assert!(cached_gradle_probe_inventory_is_fresh(
+            &root,
+            &probe_file,
+            &probe_bytes,
+            &[&root]
+        ));
+        assert_eq!(
+            resolve_project_classpath(&root).1.kind,
+            ClasspathSourceKind::CachedGradleProbe
+        );
+
+        // Retarget symlink `vendor` from empty `vendor-v1` to empty `vendor-v2`: must invalidate!
+        fs::remove_file(&vendor_link).unwrap();
+        symlink(&target_v2, &vendor_link).unwrap();
+        assert!(!cached_gradle_probe_inventory_is_fresh(
+            &root,
+            &probe_file,
+            &probe_bytes,
+            &[&root]
+        ));
+        let (_, src) = resolve_project_classpath(&root);
+        assert_eq!(src.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            src.notes
+                .iter()
+                .any(|n| n.contains("dependency directory") && n.contains("vendor-v2")),
+            "{:?}",
+            src.notes
+        );
+    }
+
+    #[test]
+    fn af_stat_07_accepts_zip_archives_in_local_parent_and_dependency_dirs() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+
+        let local_zip_dir = root.join("custom-libs");
+        let vendor_dir = root.join("vendor");
+        fs::create_dir_all(&local_zip_dir).unwrap();
+        fs::create_dir_all(&vendor_dir).unwrap();
+        let local_zip = local_zip_dir.join("bundle.zip");
+        fs::write(&local_zip, b"zip-1").unwrap();
+        fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"af07\"\n").unwrap();
+        fs::write(root.join("build.gradle.kts"), "// deps\n").unwrap();
+
+        let record = serde_json::json!([{
+            "classpath": [root.join("build/classes/java/test"), local_zip],
+            "task_path": ":test",
+            "project_dir": root,
+            "dependency_dirs": [vendor_dir],
+        }]);
+        let probe_bytes = serde_json::to_vec(&record).unwrap();
+        let probe_file = cache.join("probe.json");
+        fs::write(&probe_file, &probe_bytes).unwrap();
+        persist_cached_gradle_probe_inventory(&root, &probe_file, &probe_bytes, &[&root]).unwrap();
+
+        assert!(cached_gradle_probe_inventory_is_fresh(
+            &root,
+            &probe_file,
+            &probe_bytes,
+            &[&root]
+        ));
+
+        // 1. Adding a `.zip` sibling in a local classpath archive's parent dir invalidates.
+        let sibling_zip = local_zip_dir.join("extra.zip");
+        fs::write(&sibling_zip, b"zip-2").unwrap();
+        assert!(!cached_gradle_probe_inventory_is_fresh(
+            &root,
+            &probe_file,
+            &probe_bytes,
+            &[&root]
+        ));
+        fs::remove_file(&sibling_zip).unwrap();
+
+        // 2. Adding a nested `.zip` in an initially empty `dependency_dirs` tree invalidates.
+        let nested_dir = vendor_dir.join("nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(nested_dir.join("first.zip"), b"nested-zip").unwrap();
+        assert!(!cached_gradle_probe_inventory_is_fresh(
+            &root,
+            &probe_file,
+            &probe_bytes,
+            &[&root]
+        ));
+        let (_, src) = resolve_project_classpath(&root);
+        assert_eq!(src.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(
+            src.notes
+                .iter()
+                .any(|n| n.contains("vendor/nested/first.zip") || n.contains("first.zip")),
+            "{:?}",
+            src.notes
+        );
+    }
+
+    #[test]
+    fn af_stat_09_interface_object_lookup_enforces_public_instance_restriction_with_indexed_object() {
+        let dir = tempdir().unwrap();
+
+        let object_cls = build_minimal_class_with_flags(
+            0x0021, // ACC_PUBLIC | ACC_SUPER
+            "java/lang/Object",
+            "",
+            &[],
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001, // ACC_PUBLIC
+                    name: "toString",
+                    descriptor: "()Ljava/lang/String;",
+                },
+                MemberSpec {
+                    access_flags: 0x0004, // ACC_PROTECTED (not public)
+                    name: "clone",
+                    descriptor: "()Ljava/lang/Object;",
+                },
+                MemberSpec {
+                    access_flags: 0x0004, // ACC_PROTECTED (not public)
+                    name: "finalize",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0009, // ACC_PUBLIC | ACC_STATIC (not instance)
+                    name: "registerNatives",
+                    descriptor: "()V",
+                },
+            ],
+            false,
+        );
+        let iface = build_minimal_class_with_flags(
+            0x0601, // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+            "p/I",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[],
+            false,
+        );
+        let sub_cls = build_minimal_class("p/C", "java/lang/Object", &["p/I"], &[], &[], false);
+
+        let rt_jar = dir.path().join("rt.jar");
+        let app_jar = dir.path().join("app.jar");
+        fs::write(&rt_jar, build_stored_jar(&[("java/lang/Object.class", &object_cls)])).unwrap();
+        fs::write(
+            &app_jar,
+            build_stored_jar(&[("p/I.class", &iface), ("p/C.class", &sub_cls)]),
+        )
+        .unwrap();
+
+        let queries = vec![
+            "java.lang.NoSuchMethodError: p.I.clone()Ljava/lang/Object;".to_string(),
+            "p.I#finalize()V".to_string(),
+            "p.I#registerNatives()V".to_string(),
+            "p.I#toString()Ljava/lang/String;".to_string(),
+            "p.C#clone()Ljava/lang/Object;".to_string(),
+        ];
+
+        // With indexed `java/lang/Object.class`: interface rejects protected/static Object methods
+        // while keeping public instance methods (`toString`) and class inheritance (`p.C#clone`).
+        let with_rt = audit_classpath(&[app_jar.clone(), rt_jar], &queries).unwrap();
+        assert_eq!(with_rt.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(with_rt.resolutions[1].winner_has_member, Some(false));
+        assert_eq!(with_rt.resolutions[2].winner_has_member, Some(false));
+        assert_eq!(with_rt.resolutions[3].winner_has_member, Some(true));
+        assert_eq!(with_rt.resolutions[4].winner_has_member, Some(true));
+
+        // Matches synthetic fallback when `Object.class` is not indexed.
+        let without_rt = audit_classpath(&[app_jar], &queries).unwrap();
+        assert_eq!(without_rt.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(without_rt.resolutions[1].winner_has_member, Some(false));
+        assert_eq!(without_rt.resolutions[2].winner_has_member, Some(false));
+        assert_eq!(without_rt.resolutions[3].winner_has_member, Some(true));
+        assert_eq!(without_rt.resolutions[4].winner_has_member, Some(true));
     }
 }

@@ -95,6 +95,7 @@ class SotaRuntimeConfig:
     net_replay: bool = False
     net_replay_frames: list[Any] | None = None
     net_replay_path: str | Path | None = None
+    net_replay_allow_unrecorded_outbound: bool = False
     free_threaded_delay: bool = False
 
     @property
@@ -2145,6 +2146,7 @@ class WireFrameNetController:
         self._deferred_outbound_mismatches: list[tuple[str, str, str]] = []
         self._replay_sent: list[tuple[int, Any, bytes]] = []
         self._closed_socks: set[int] = set()
+        self._allow_unrecorded_outbound: bool = False
 
     def record(
         self,
@@ -2227,6 +2229,7 @@ class WireFrameNetController:
         *,
         truncated: bool = False,
         dropped_count: int = 0,
+        allow_unrecorded_outbound: bool = False,
     ) -> None:
         """Load recorded WireFrame sequence for deterministic inbound payload replay."""
         _validate_complete_wire_history(truncated, dropped_count, "replay frames")
@@ -2250,6 +2253,7 @@ class WireFrameNetController:
             self._deferred_outbound_mismatches.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
+            self._allow_unrecorded_outbound = bool(allow_unrecorded_outbound)
 
     def get_or_assign_conn_id(self, sock: Any) -> int:
         """Return a deterministic 1-based connection ordinal for a socket."""
@@ -2431,6 +2435,7 @@ class WireFrameNetController:
         del flags
         payload = bytes(data)
         mismatch: tuple[str, str] | None = None
+        mismatch_msg: str | None = None
         with self._lock:
             conn_id, _, conn_proto = self._pin_virtual_socket_locked(
                 sock, None, protocol
@@ -2444,6 +2449,14 @@ class WireFrameNetController:
             sock_key = id(sock)
             send_buf = self._send_buffers.setdefault(sock_key, bytearray())
 
+            has_recorded_conn = any(
+                int(getattr(frame, "conn_id", -1)) == conn_id
+                for frame in self._replay_frames
+            )
+            has_any_recorded_outbound = any(
+                not _is_inbound_direction(getattr(frame, "direction", None))
+                for frame in self._replay_frames
+            )
             has_recorded_outbound = any(
                 not _is_inbound_direction(getattr(frame, "direction", None))
                 and int(getattr(frame, "conn_id", -1)) == conn_id
@@ -2514,12 +2527,30 @@ class WireFrameNetController:
             elif has_recorded_outbound:
                 self._failed_outbound_conns.add(conn_id)
                 mismatch = ("<end of recorded outbound frames>", repr(payload))
-            else:
+            elif (
+                has_recorded_conn
+                and self._allow_unrecorded_outbound
+                and not has_any_recorded_outbound
+            ):
                 self._replay_sent.append((conn_id, norm_proto, payload))
                 return len(payload)
+            else:
+                self._failed_outbound_conns.add(conn_id)
+                if not has_recorded_conn:
+                    mismatch = ("<no recorded frames for connection>", repr(payload))
+                    mismatch_msg = (
+                        f"net_replay unrecorded outbound connection conn_id={conn_id}: "
+                        f"unexpected outbound payload {payload!r}"
+                    )
+                else:
+                    mismatch = ("<no recorded outbound frames>", repr(payload))
+                    mismatch_msg = (
+                        f"net_replay unexpected outbound payload on conn_id={conn_id} "
+                        f"without recorded outbound frames: {payload!r}"
+                    )
 
         expected_str, actual_str = mismatch
-        self._raise_replay_divergence(expected_str, actual_str)
+        self._raise_replay_divergence(expected_str, actual_str, msg=mismatch_msg)
         return 0  # unreachable
 
     def _find_next_replay_frame_locked(
@@ -2573,6 +2604,13 @@ class WireFrameNetController:
                     return fallback_idx, matched_any
                 continue
             if _is_peek_frame(frame) != peek_only:
+                if (
+                    peek_only
+                    and idx not in self._replay_consumed
+                    and (allow_proto_fallback or proto_matches)
+                ):
+                    # Do not peek past unread ordinary inbound bytes to a later explicit peek frame.
+                    return fallback_idx, matched_any
                 continue
             if proto_matches or allow_proto_fallback:
                 matched_any = True
@@ -2867,6 +2905,7 @@ class WireFrameNetController:
             self._deferred_outbound_mismatches.clear()
             self._replay_sent.clear()
             self._closed_socks.clear()
+            self._allow_unrecorded_outbound = False
 
 
 # ---------------------------------------------------------------------------
@@ -2923,7 +2962,13 @@ def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
         _SOTA_CONFIG = new_cfg
         _SOTA_ENABLED = bool(new_cfg.any_enabled)
     if loaded_frames is not None:
-        wire.load_replay_frames(loaded_frames)
+        wire.load_replay_frames(
+            loaded_frames,
+            allow_unrecorded_outbound=bool(new_cfg.net_replay_allow_unrecorded_outbound),
+        )
+    elif new_cfg.net_replay and new_cfg.net_replay_allow_unrecorded_outbound:
+        with wire._lock:
+            wire._allow_unrecorded_outbound = True
     return new_cfg
 
 

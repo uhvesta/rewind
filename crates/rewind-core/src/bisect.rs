@@ -100,9 +100,10 @@ impl VictimBisectOutcome {
     }
 
     /// Returns `Some(true)` if per-test attribution confirms `victim` failed,
-    /// `Some(false)` if explicit `victim_failed` or `passed_tests` confirms `victim` did not fail,
-    /// or `None` when `victim` has no recorded outcome (even when `failed_tests`
-    /// records failures for other tests).
+    /// `Some(false)` if explicit `victim_failed`, a direct `passed_tests` match, or an aggregate
+    /// pass for a class-level victim confirms `victim` did not fail, or `None` when `victim` has
+    /// no recorded outcome (including when a class-level victim only has partial method passes
+    /// in a failing aggregate run).
     pub fn victim_reproduced_failure(&self, victim: &str) -> Option<bool> {
         if let Some(vf) = self.victim_failed {
             return Some(vf);
@@ -113,7 +114,15 @@ impl VictimBisectOutcome {
         if self.failed_tests.iter().any(|t| matches_victim(t)) {
             return Some(true);
         }
-        if self.passed_tests.iter().any(|t| matches_victim(t)) {
+        if self.passed_tests.iter().any(|t| test_id_matches(t, victim)) {
+            return Some(false);
+        }
+        if self.is_valid_pass()
+            && self
+                .passed_tests
+                .iter()
+                .any(|t| crate::repro::test_id_matches_victim(t, victim))
+        {
             return Some(false);
         }
         None
@@ -2523,5 +2532,92 @@ mod tests {
         .unwrap();
         assert_eq!(first_pass_report.status, "inconclusive");
         assert_eq!(first_pass_report.victim, None);
+    }
+
+    #[test]
+    fn af_rust_03_class_level_victim_partial_method_pass_preserves_none_on_aggregate_failure() {
+        let cls = "com.example.ExampleTest";
+        let m_pass = "com.example.ExampleTest#alwaysPass";
+        let m_fail = "com.example.ExampleTest#alwaysFail";
+
+        // 1. Failing aggregate run with only one passing method of class-level victim `ExampleTest`
+        //    must NOT yield `Some(false)`; it preserves `None`.
+        let partial_fail = VictimBisectOutcome {
+            outcome: outcome(false, &["T_setter".into(), cls.into()]),
+            victim_failed: None,
+            passed_tests: vec![m_pass.to_string()],
+            failed_tests: Vec::new(),
+        };
+        assert_eq!(partial_fail.victim_reproduced_failure(cls), None);
+        assert_eq!(partial_fail.victim_reproduced_failure(m_pass), Some(false));
+
+        // 2. Passing aggregate run with a passing method of `ExampleTest` confirms `Some(false)`.
+        let agg_pass = VictimBisectOutcome {
+            outcome: outcome(true, &["T_setter".into(), cls.into()]),
+            victim_failed: None,
+            passed_tests: vec![m_pass.to_string()],
+            failed_tests: Vec::new(),
+        };
+        assert_eq!(agg_pass.victim_reproduced_failure(cls), Some(false));
+
+        // 3. Failing method of `ExampleTest` confirms `Some(true)` even when another method passed.
+        let method_fail = VictimBisectOutcome {
+            outcome: outcome(false, &["T_setter".into(), cls.into()]),
+            victim_failed: None,
+            passed_tests: vec![m_pass.to_string()],
+            failed_tests: vec![m_fail.to_string()],
+        };
+        assert_eq!(method_fail.victim_reproduced_failure(cls), Some(true));
+
+        // 4. Brittle mode with class-level victim where `alwaysPass` passes and `alwaysFail` throws
+        //    a non-assertion error (no failed_tests entry) must NOT falsely confirm `found_pair`
+        //    when a bystander fails alongside it; and when `alwaysFail` fails in `[T_a, cls]`, it
+        //    classifies `standalone_failure`, never `found_pair(Brittle)` or `all_passed`.
+        let order = vec!["T_a".to_string(), cls.to_string()];
+        let standalone_cls = bisect_test_order_with_victim_outcomes(
+            &order,
+            &BisectConfig {
+                victim: Some(cls.to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(false, seq),
+                    victim_failed: None,
+                    passed_tests: vec![m_pass.to_string()],
+                    failed_tests: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(standalone_cls.status, "standalone_failure");
+        assert_eq!(standalone_cls.dependency_kind, None);
+
+        let masked_brittle = bisect_test_order_with_victim_outcomes(
+            &order,
+            &BisectConfig {
+                victim: Some(cls.to_string()),
+                ..Default::default()
+            },
+            |seq| {
+                if seq.iter().any(|t| t == "T_a") {
+                    return Ok(VictimBisectOutcome {
+                        outcome: outcome(false, seq),
+                        victim_failed: None,
+                        passed_tests: vec![m_pass.to_string()],
+                        failed_tests: vec!["T_a".to_string()],
+                    });
+                }
+                Ok(VictimBisectOutcome {
+                    outcome: outcome(false, seq),
+                    victim_failed: None,
+                    passed_tests: vec![m_pass.to_string()],
+                    failed_tests: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(masked_brittle.status, "inconclusive");
+        assert_eq!(masked_brittle.dependency_kind, None);
     }
 }

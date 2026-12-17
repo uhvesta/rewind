@@ -636,6 +636,12 @@ fn is_excluded_snapshot_input_path(rel: &Path, excluded_outputs: &BTreeSet<Strin
     })
 }
 
+fn hash_snapshot_raw_bytes(bytes: &[u8], hasher: &mut Sha256) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+}
+
 fn hash_snapshot_path_components(path: &Path, hasher: &mut Sha256) {
     let comps: Vec<Component<'_>> = path.components().collect();
     let count = u32::try_from(comps.len()).unwrap_or(u32::MAX);
@@ -718,7 +724,7 @@ fn hash_project_inputs_dir(
             hasher.update(b"S\0");
             hash_snapshot_path_components(rel, hasher);
             hasher.update(b"\0");
-            hash_snapshot_path_components(&target, hasher);
+            hash_snapshot_raw_bytes(target.as_os_str().as_encoded_bytes(), hasher);
             hasher.update(b"\0");
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
@@ -2542,6 +2548,10 @@ fn has_syscall_flag(expr: &str, flag: &str) -> bool {
         .any(|tok| tok == flag)
 }
 
+fn is_open_nofollow_flags(flags: &str) -> bool {
+    has_syscall_flag(flags, "O_PATH") && has_syscall_flag(flags, "O_NOFOLLOW")
+}
+
 fn unescape_trace_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -3314,14 +3324,18 @@ fn parse_json_trace_item_with_state(
         _ => {}
     }
 
-    let flags = obj.get("flags").and_then(|v| v.as_str()).unwrap_or("");
+    let flags = obj
+        .get("flags")
+        .or_else(|| obj.get("how").and_then(|h| h.get("flags")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let op = match op_lower.as_str() {
         "open_read" | "openread" | "read" => BuildSyscallOp::OpenRead,
         "open_write" | "openwrite" | "write" => BuildSyscallOp::OpenWrite,
         "rename" | "renameat" | "renameat2" => BuildSyscallOp::Rename,
         "unlink" | "unlinkat" => BuildSyscallOp::Unlink,
         "open" | "openat" | "openat2" | "open_nocancel" => {
-            if is_write_open_flags(flags) {
+            if !has_syscall_flag(flags, "O_PATH") && is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
             } else {
                 BuildSyscallOp::OpenRead
@@ -3382,15 +3396,23 @@ fn parse_json_trace_item_with_state(
         }
         None => (None, None),
     };
-    let nofollow_leaf = matches!(
-        op_lower.as_str(),
-        "statx" | "newfstatat" | "fstatat" | "fstatat64"
-    ) && (has_syscall_flag(flags, "AT_SYMLINK_NOFOLLOW")
-        || obj.get("nofollow").and_then(|v| v.as_bool()).unwrap_or(false)
+    let explicit_nofollow = obj
+        .get("nofollow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
         || obj
             .get("nofollowLeaf")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+            .unwrap_or(false);
+    let nofollow_leaf = match op_lower.as_str() {
+        "statx" | "newfstatat" | "fstatat" | "fstatat64" => {
+            has_syscall_flag(flags, "AT_SYMLINK_NOFOLLOW") || explicit_nofollow
+        }
+        "open" | "openat" | "openat2" | "open_nocancel" => {
+            is_open_nofollow_flags(flags) || explicit_nofollow
+        }
+        _ => false,
+    };
     Some(BuildSyscallEvent {
         op,
         path,
@@ -3532,7 +3554,7 @@ fn parse_trace_line_with_state(
                 resolve_path_against_cwd(Some(&cwd), raw_path)
             };
             let flags = parts.get(1).map(String::as_str).unwrap_or("");
-            let op = if is_write_open_flags(flags) {
+            let op = if !has_syscall_flag(flags, "O_PATH") && is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
             } else {
                 BuildSyscallOp::OpenRead
@@ -3543,7 +3565,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
-                nofollow_leaf: false,
+                nofollow_leaf: is_open_nofollow_flags(flags),
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3563,7 +3585,7 @@ fn parse_trace_line_with_state(
                 )
             };
             let flags = parts.get(2).map(String::as_str).unwrap_or("");
-            let op = if is_write_open_flags(flags) {
+            let op = if !has_syscall_flag(flags, "O_PATH") && is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
             } else {
                 BuildSyscallOp::OpenRead
@@ -3574,7 +3596,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
-                nofollow_leaf: false,
+                nofollow_leaf: is_open_nofollow_flags(flags),
                 raw_line: trimmed.to_string(),
             })
         }
@@ -3600,7 +3622,7 @@ fn parse_trace_line_with_state(
             } else {
                 raw_how
             };
-            let op = if is_write_open_flags(flags) {
+            let op = if !has_syscall_flag(flags, "O_PATH") && is_write_open_flags(flags) {
                 BuildSyscallOp::OpenWrite
             } else {
                 BuildSyscallOp::OpenRead
@@ -3611,7 +3633,7 @@ fn parse_trace_line_with_state(
                 dst_path: None,
                 unresolved_dirfd,
                 dst_unresolved_dirfd: None,
-                nofollow_leaf: false,
+                nofollow_leaf: is_open_nofollow_flags(flags),
                 raw_line: trimmed.to_string(),
             })
         }
@@ -9146,6 +9168,141 @@ mod tests {
                 .map(|f| f.path.as_str())
                 .collect::<Vec<_>>(),
             vec!["inputs/link-out.txt"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_stat_04_symlink_target_hashing_preserves_dot_and_slash_variants() {
+        use std::os::unix::fs::symlink;
+
+        let make_proj = |target: &str| {
+            let proj = tempdir().unwrap();
+            fs::create_dir_all(proj.path().join("config")).unwrap();
+            fs::write(proj.path().join("config/rules.txt"), "rules\n").unwrap();
+            symlink(target, proj.path().join("link-rules")).unwrap();
+            proj
+        };
+
+        let p_plain = make_proj("config/rules.txt");
+        let p_dot = make_proj("config/./rules.txt");
+        let p_double_slash = make_proj("config//rules.txt");
+
+        let excluded = BTreeSet::new();
+        let fp_plain = compute_project_input_fingerprint(p_plain.path(), &excluded).unwrap();
+        let fp_dot = compute_project_input_fingerprint(p_dot.path(), &excluded).unwrap();
+        let fp_double_slash =
+            compute_project_input_fingerprint(p_double_slash.path(), &excluded).unwrap();
+
+        assert_ne!(
+            fp_plain, fp_dot,
+            "symlink targets 'config/rules.txt' and 'config/./rules.txt' must stay distinct"
+        );
+        assert_ne!(
+            fp_plain, fp_double_slash,
+            "symlink targets 'config/rules.txt' and 'config//rules.txt' must stay distinct"
+        );
+        assert_ne!(fp_dot, fp_double_slash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_stat_05_open_flags_derive_nofollow_leaf_across_text_and_json() {
+        use std::os::unix::fs::symlink;
+
+        let proj = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_target = outside.path().join("outside.txt");
+        fs::write(&outside_target, "outside\n").unwrap();
+
+        fs::create_dir_all(proj.path().join("inputs")).unwrap();
+        fs::write(proj.path().join("inputs/declared.txt"), "declared\n").unwrap();
+        symlink(&outside_target, proj.path().join("inputs/link-open.txt")).unwrap();
+        symlink(&outside_target, proj.path().join("inputs/link-openat.txt")).unwrap();
+        symlink(&outside_target, proj.path().join("inputs/link-openat2.txt")).unwrap();
+        symlink(
+            proj.path().join("inputs/declared.txt"),
+            proj.path().join("inputs/link-to-declared.txt"),
+        )
+        .unwrap();
+
+        fs::create_dir_all(proj.path().join("build/reports/rewind")).unwrap();
+        fs::write(
+            proj.path().join("build/reports/rewind/task-io-manifest.json"),
+            r#"{
+                "tasks": [{
+                    "taskPath": ":app",
+                    "inputFiles": ["inputs/declared.txt"]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let p = proj.path().display().to_string();
+        let text_trace = format!(
+            "\
+10 open(\"{p}/inputs/link-open.txt\", O_PATH|O_NOFOLLOW) = 3
+10 openat(AT_FDCWD, \"{p}/inputs/link-openat.txt\", O_RDONLY|O_PATH|O_NOFOLLOW) = 4
+10 openat2(AT_FDCWD, \"{p}/inputs/link-openat2.txt\", {{flags=O_PATH|O_NOFOLLOW|O_CLOEXEC, resolve=0}}, 24) = 5
+10 openat(AT_FDCWD, \"{p}/inputs/link-to-declared.txt\", O_PATH|O_NOFOLLOW) = 6
+10 openat(AT_FDCWD, \"{p}/inputs/link-to-declared.txt\", O_PATH) = 7
+"
+        );
+        let parsed = parse_build_syscall_trace(&text_trace);
+        assert_eq!(parsed.len(), 5);
+        assert!(parsed[0].nofollow_leaf);
+        assert!(parsed[1].nofollow_leaf);
+        assert!(parsed[2].nofollow_leaf);
+        assert!(parsed[3].nofollow_leaf);
+        assert!(!parsed[4].nofollow_leaf);
+
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":app".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+        let rep_text = audit_build_syscalls_from_trace(&cfg, &text_trace, "strace").unwrap();
+        assert!(!rep_text.passed);
+        let text_reads: Vec<&str> = rep_text
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            text_reads,
+            vec![
+                "inputs/link-open.txt",
+                "inputs/link-openat.txt",
+                "inputs/link-openat2.txt",
+                "inputs/link-to-declared.txt",
+            ]
+        );
+
+        let json_trace = serde_json::json!([
+            { "op": "open", "path": format!("{p}/inputs/link-open.txt"), "flags": "O_PATH|O_NOFOLLOW" },
+            { "op": "openat", "path": format!("{p}/inputs/link-openat.txt"), "flags": "O_RDONLY|O_PATH|O_NOFOLLOW" },
+            { "op": "openat2", "path": format!("{p}/inputs/link-openat2.txt"), "flags": "O_PATH|O_NOFOLLOW" },
+            { "op": "openat", "path": format!("{p}/inputs/link-to-declared.txt"), "flags": "O_PATH" }
+        ])
+        .to_string();
+        let rep_json = audit_build_syscalls_from_trace(&cfg, &json_trace, "json").unwrap();
+        assert!(!rep_json.passed);
+        let json_reads: Vec<&str> = rep_json
+            .undeclared_reads
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            json_reads,
+            vec![
+                "inputs/link-open.txt",
+                "inputs/link-openat.txt",
+                "inputs/link-openat2.txt",
+            ]
         );
     }
 }

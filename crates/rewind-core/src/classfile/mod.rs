@@ -330,4 +330,39 @@ mod tests {
         assert_eq!(loose_report.classes_scanned, 1);
         assert!(!loose_report.incomplete);
     }
+
+    #[test]
+    fn af_stat_08_audit_classpath_suppresses_shadowed_widget_when_winner_is_truncated() {
+        let dir = tempdir().expect("tempdir");
+        let first_dir = dir.path().join("first");
+        let second_dir = dir.path().join("second");
+        fs::create_dir_all(first_dir.join("p")).unwrap();
+        fs::create_dir_all(second_dir.join("p")).unwrap();
+
+        fs::write(first_dir.join("p/Widget.class"), b"\xCA\xFE\xBA\xBE\x00").unwrap();
+        fs::write(
+            second_dir.join("p/Widget.class"),
+            minimal_class_bytes("p/Widget"),
+        )
+        .unwrap();
+
+        // Only Widget exists -> shadowed copy must not satisfy analysis.
+        let only_widget_err = audit_classpath(&[first_dir.clone(), second_dir.clone()], false, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(only_widget_err.contains("no classes analysed"), "{only_widget_err}");
+        assert!(only_widget_err.contains("Widget.class"), "{only_widget_err}");
+
+        // With another valid class present, Widget is NOT analyzed from second_dir and incomplete=true.
+        fs::write(
+            second_dir.join("p/Helper.class"),
+            minimal_class_bytes("p/Helper"),
+        )
+        .unwrap();
+        let report = audit_classpath(&[first_dir, second_dir], false, None, None).unwrap();
+        assert_eq!(report.classes_scanned, 1);
+        assert!(report.incomplete);
+        assert_eq!(report.parse_failures.len(), 1);
+        assert!(report.parse_failures[0].origin.ends_with("Widget.class"));
+    }
 }

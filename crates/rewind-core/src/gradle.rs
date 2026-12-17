@@ -696,11 +696,7 @@ fn is_gradle_lockfile_path(path: &Path) -> bool {
 }
 
 fn is_common_local_libs_jar(root: &Path, path: &Path) -> bool {
-    if !path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
-    {
+    if !crate::classpath_audit::is_classpath_archive_path(path) {
         return false;
     }
     let Ok(rel) = path.strip_prefix(root) else {
@@ -6899,6 +6895,17 @@ fn escape_groovy_single_quoted(s: &str) -> String {
     out
 }
 
+/// Original absolute path and resolved target of a probed dependency directory.
+///
+/// Persisting both allows cache freshness checks to detect when a symlinked dependency
+/// directory (e.g. `vendor -> vendor-v1`) is retargeted (e.g. `vendor -> vendor-v2`)
+/// even if both targets have identical or empty contents.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DependencyDirTarget {
+    pub path: PathBuf,
+    pub resolved: PathBuf,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GradleTaskProbeMetadata {
     pub test_classes_dirs: Vec<PathBuf>,
@@ -6918,6 +6925,30 @@ pub struct GradleTaskProbeMetadata {
     /// collections (`fileTree(dir: ...)` / directory `files(...)`), including initially empty ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_dirs: Vec<PathBuf>,
+    /// Original absolute dependency directory paths paired with their resolved targets at probe time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_dir_targets: Vec<DependencyDirTarget>,
+}
+
+fn finalize_parsed_probe_record(mut data: GradleTaskProbeMetadata) -> GradleTaskProbeMetadata {
+    if data.dependency_dir_targets.is_empty() && !data.dependency_dirs.is_empty() {
+        data.dependency_dir_targets = data
+            .dependency_dirs
+            .iter()
+            .map(|p| DependencyDirTarget {
+                path: p.clone(),
+                resolved: crate::classpath_audit::resolve_dep_dir_target(p),
+            })
+            .collect();
+    } else if data.dependency_dirs.is_empty() && !data.dependency_dir_targets.is_empty() {
+        let mut seen = BTreeSet::new();
+        for t in &data.dependency_dir_targets {
+            if seen.insert(t.resolved.clone()) {
+                data.dependency_dirs.push(t.resolved.clone());
+            }
+        }
+    }
+    data
 }
 
 /// Parse the first `Test` task record printed by the classpath probe init script.
@@ -6943,7 +6974,7 @@ pub fn parse_gradle_task_probes(output: &str) -> Result<Vec<GradleTaskProbeMetad
             "REWIND_TEST_TASK_PATH" => {
                 let prev = std::mem::take(&mut data);
                 if !prev.classpath.is_empty() || prev.task_path.is_some() {
-                    records.push(prev);
+                    records.push(finalize_parsed_probe_record(prev));
                 }
                 data.task_path = Some(value.to_owned()).filter(|v| !v.is_empty());
             }
@@ -6965,10 +6996,17 @@ pub fn parse_gradle_task_probes(output: &str) -> Result<Vec<GradleTaskProbeMetad
                     .collect();
             }
             "REWIND_TEST_DEP_DIRS" => data.dependency_dirs = paths(),
+            "REWIND_TEST_DEP_DIR_TARGETS_JSON" => {
+                let parsed: Vec<DependencyDirTarget> = serde_json::from_str(value)?;
+                data.dependency_dir_targets = parsed
+                    .into_iter()
+                    .filter(|t| !t.path.as_os_str().is_empty() && !t.resolved.as_os_str().is_empty())
+                    .collect();
+            }
             _ => {}
         }
     }
-    records.push(data);
+    records.push(finalize_parsed_probe_record(data));
     records.retain(|r| !r.classpath.is_empty());
     if records.is_empty() {
         bail!("Gradle returned no Test classpath");
@@ -7287,12 +7325,9 @@ fn cached_gradle_probes_valid(data: &[GradleTaskProbeMetadata]) -> bool {
     !data.is_empty()
         && data.iter().all(|d| {
             !d.classpath.is_empty()
-                && d.classpath.iter().all(|p| {
-                    let archive = p
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("zip"));
-                    !archive || p.is_file()
-                })
+                && d.classpath
+                    .iter()
+                    .all(|p| !crate::classpath_audit::is_classpath_archive_path(p) || p.is_file())
         })
 }
 
@@ -7473,6 +7508,7 @@ pub fn build_gradle_classpath_probe_init_script(
          \x20       }}.all {{ t ->\n\
          {prop_lines}\
          \x20           def depDirs = new LinkedHashSet<String>()\n\
+         \x20           def depDirTargets = new java.util.LinkedHashMap<String, String>()\n\
          \x20           def rootCanonPath = null\n\
          \x20           def projCanonPath = null\n\
          \x20           try {{ rootCanonPath = proj.rootDir.canonicalPath }} catch (Throwable ignored) {{}}\n\
@@ -7502,11 +7538,13 @@ pub fn build_gradle_classpath_probe_init_script(
          \x20           def addDepDir = {{ File f ->\n\
          \x20               if (f == null) return\n\
          \x20               try {{\n\
+         \x20                   def rawPath = f.toPath().toAbsolutePath().normalize().toString()\n\
          \x20                   def canon = f.canonicalPath\n\
          \x20                   if (excludedRoots.any {{ ex -> isUnder(canon, ex) }}) return\n\
          \x20                   if (hasExcludedRelSegment(canon, rootCanonPath) || hasExcludedRelSegment(canon, projCanonPath)) return\n\
          \x20                   if (canon == rootCanonPath || canon == projCanonPath) return\n\
          \x20                   depDirs.add(canon)\n\
+         \x20                   if (rawPath) {{ depDirTargets.put(rawPath, canon) }}\n\
          \x20               }} catch (Throwable ignored) {{}}\n\
          \x20           }}\n\
          \x20           globalFlatDirs.each {{ d -> addDepDir(d) }}\n\
@@ -7588,6 +7626,7 @@ pub fn build_gradle_classpath_probe_init_script(
          \x20           println(\"REWIND_TEST_CLASSES_DIRS=\" + t.testClassesDirs.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
          \x20           println(\"REWIND_TEST_CLASSPATH=\" + t.classpath.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
          \x20           println(\"REWIND_TEST_DEP_DIRS_JSON=\" + groovy.json.JsonOutput.toJson(depDirs.toList()))\n\
+         \x20           println(\"REWIND_TEST_DEP_DIR_TARGETS_JSON=\" + groovy.json.JsonOutput.toJson(depDirTargets.collect {{ k, v -> [path: k, resolved: v] }}))\n\
          \x20       }}\n\
          \x20   }}\n\
          }}\n"
@@ -11309,6 +11348,7 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
             task_path: Some(":test".to_string()),
             project_dir: Some(PathBuf::from("/proj")),
             dependency_dirs: Vec::new(),
+            dependency_dir_targets: Vec::new(),
         }];
 
         let scrubbed = scrub_gradle_task_probes_for_cache(&input, &scrubber);
@@ -11740,6 +11780,132 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
             src.kind,
             crate::classpath_audit::ClasspathSourceKind::HeuristicDiscovery
         );
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_stat_06_symlinked_dependency_dir_retarget_invalidates_probe_even_with_identical_or_empty_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"af06\"\n").unwrap();
+        fs::write(root.join("build.gradle.kts"), "// flatDir / fileTree\n").unwrap();
+
+        let target_v1 = root.join("vendor-v1");
+        let target_v2 = root.join("vendor-v2");
+        fs::create_dir_all(&target_v1).unwrap();
+        fs::create_dir_all(&target_v2).unwrap();
+        let vendor_link = root.join("vendor");
+        symlink(&target_v1, &vendor_link).unwrap();
+
+        let test_classes = root.join("build/classes/java/test");
+        fs::create_dir_all(&test_classes).unwrap();
+
+        let wrapper = root.join("gradlew");
+        let count_file = root.join("probe-count");
+        let dep_dirs_json = serde_json::to_string(&vec![target_v1.clone()]).unwrap();
+        let dep_targets_json = serde_json::to_string(&vec![DependencyDirTarget {
+            path: vendor_link.clone(),
+            resolved: target_v1.clone(),
+        }])
+        .unwrap();
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho 'REWIND_TEST_TASK_PATH=:test'\necho 'REWIND_TEST_PROJECT_DIR={}'\necho 'REWIND_TEST_CLASSPATH={}'\necho 'REWIND_TEST_DEP_DIRS_JSON={}'\necho 'REWIND_TEST_DEP_DIR_TARGETS_JSON={}'\n",
+                count_file.display(),
+                root.display(),
+                test_classes.display(),
+                dep_dirs_json,
+                dep_targets_json,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+
+        let script = build_gradle_classpath_probe_init_script(&task, &props);
+        assert!(script.contains("REWIND_TEST_DEP_DIR_TARGETS_JSON="));
+
+        let first = probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(
+            first[0].dependency_dir_targets,
+            vec![DependencyDirTarget {
+                path: vendor_link.clone(),
+                resolved: target_v1.clone(),
+            }]
+        );
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Cache hit when symlink target is unchanged.
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Retarget symlink `vendor` from empty `vendor-v1` to empty `vendor-v2`: must invalidate!
+        fs::remove_file(&vendor_link).unwrap();
+        symlink(&target_v2, &vendor_link).unwrap();
+        let (_, src) = crate::classpath_audit::resolve_project_classpath(&root);
+        assert_eq!(
+            src.kind,
+            crate::classpath_audit::ClasspathSourceKind::HeuristicDiscovery
+        );
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_stat_07_local_zip_archive_in_libs_changes_probe_cache_key_and_validates_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"af07\"\n").unwrap();
+        fs::write(root.join("build.gradle.kts"), "dependencies {}\n").unwrap();
+        fs::create_dir_all(root.join("libs")).unwrap();
+        let zip_dep = root.join("libs/dep.zip");
+        fs::write(&zip_dep, b"zip-v1").unwrap();
+
+        let wrapper = root.join("gradlew");
+        let count_file = root.join("probe-count");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho 'REWIND_TEST_TASK_PATH=:test'\necho 'REWIND_TEST_PROJECT_DIR={}'\necho 'REWIND_TEST_CLASSPATH={}'\n",
+                count_file.display(),
+                root.display(),
+                zip_dep.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+
+        let k1 = gradle_probe_cache_key(&root, &wrapper, &task, &props, "script", &env).unwrap();
+        fs::write(root.join("libs/added.zip"), b"zip-v2").unwrap();
+        let k2 = gradle_probe_cache_key(&root, &wrapper, &task, &props, "script", &env).unwrap();
+        assert_ne!(k1, k2, "adding libs/added.zip must change probe cache key");
+
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+        probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Removing a `.zip` classpath archive invalidates cached probe validation too.
+        fs::remove_file(&zip_dep).unwrap();
+        assert!(!cached_gradle_probes_valid(&[GradleTaskProbeMetadata {
+            classpath: vec![zip_dep],
+            ..Default::default()
+        }]));
         probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
     }

@@ -12,6 +12,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -60,6 +61,16 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
     void invokeTerminated() {
         terminated();
+    }
+
+    <V> RunnableScheduledFuture<V> invokeDecorateTask(
+            Runnable runnable, RunnableScheduledFuture<V> task) {
+        return decorateTask(runnable, task);
+    }
+
+    <V> RunnableScheduledFuture<V> invokeDecorateTask(
+            Callable<V> callable, RunnableScheduledFuture<V> task) {
+        return decorateTask(callable, task);
     }
 
     @Override
@@ -198,6 +209,21 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
     @Override
     public int getActiveCount() {
         return delegate.getActiveWorkerCount();
+    }
+
+    @Override
+    public int getLargestPoolSize() {
+        return delegate.getLargestPoolSize();
+    }
+
+    @Override
+    public long getCompletedTaskCount() {
+        return delegate.getCompletedTaskCount();
+    }
+
+    @Override
+    public long getTaskCount() {
+        return delegate.getTaskCount();
     }
 
     @Override

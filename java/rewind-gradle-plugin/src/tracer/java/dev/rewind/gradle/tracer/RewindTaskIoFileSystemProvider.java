@@ -49,10 +49,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
     private static final String PROP_MANIFEST = "rewind.taskIoManifest";
     private static final String PROP_TASK_PATH = "rewind.taskIoTaskPath";
+    private static final String PROP_INVOCATION_ID = "rewind.taskIoInvocationId";
 
     private final FileSystemProvider delegate;
     private final ConcurrentHashMap<FileSystem, TracingFileSystem> wrappedFileSystems = new ConcurrentHashMap<>();
     private static final Set<String> recordedReads = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final ConcurrentHashMap<String, Boolean> recordedReadEntries = new ConcurrentHashMap<>();
     private static final AtomicBoolean hookRegistered = new AtomicBoolean(false);
 
     public RewindTaskIoFileSystemProvider(FileSystemProvider delegate) {
@@ -122,6 +124,47 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         recordReadPath(path, true);
     }
 
+    private Path resolveExistingAncestorPlusSuffix(Path abs) {
+        Path cur = abs;
+        List<String> suffix = new ArrayList<>();
+        while (cur != null) {
+            try {
+                Path real = cur.toRealPath();
+                for (int i = suffix.size() - 1; i >= 0; i--) {
+                    real = real.resolve(suffix.get(i));
+                }
+                return hasParentSegment(real) ? real : real.normalize();
+            } catch (Throwable ignored) {
+                Path fileName = cur.getFileName();
+                if (fileName == null) {
+                    break;
+                }
+                suffix.add(fileName.toString());
+                cur = cur.getParent();
+            }
+        }
+        return hasParentSegment(abs) ? abs : abs.normalize();
+    }
+
+    private boolean isDirectoryAtAccess(Path unwrapped, boolean followLinks) {
+        try {
+            BasicFileAttributes attrs = followLinks
+                ? delegate.readAttributes(unwrapped, BasicFileAttributes.class)
+                : delegate.readAttributes(unwrapped, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return attrs != null && attrs.isDirectory();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void recordAccessEntry(Path resolvedPath, boolean isDirectory) {
+        if (resolvedPath == null) {
+            return;
+        }
+        String key = resolvedPath.toString();
+        recordedReadEntries.merge(key, isDirectory, (a, b) -> Boolean.TRUE.equals(a) && Boolean.TRUE.equals(b));
+    }
+
     private void recordReadPath(Path path, boolean followLinks) {
         if (path == null) {
             return;
@@ -137,18 +180,22 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
             abs = unwrapped.toAbsolutePath();
         } catch (Throwable t) {
             recordedReads.add(unwrapped.toString());
+            recordedReadEntries.merge(unwrapped.toString(), Boolean.FALSE, (a, b) -> Boolean.TRUE.equals(a) && Boolean.TRUE.equals(b));
             return;
         }
+        boolean isDir = isDirectoryAtAccess(abs, followLinks);
         if (hasParentSegment(abs)) {
             try {
                 Path real = followLinks
                     ? abs.toRealPath()
                     : abs.toRealPath(LinkOption.NOFOLLOW_LINKS);
                 recordedReads.add(real.toString());
+                recordAccessEntry(real, isDir);
                 return;
             } catch (Throwable ignored) {
                 // Do not lexically normalize '..' across potential symlinks when target resolution fails.
                 recordedReads.add(abs.toString());
+                recordAccessEntry(abs, false);
                 return;
             }
         }
@@ -157,10 +204,21 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
             try {
                 Path real = abs.toRealPath();
                 recordedReads.add(real.toString());
+                recordAccessEntry(real, isDir);
+                return;
             } catch (Throwable ignored) {
-                // Target may not exist yet; normalized absolute path was recorded above.
+                // Target may not exist yet; resolve existing symlink ancestors at access time.
+            }
+        } else {
+            try {
+                Path realNoFollow = abs.toRealPath(LinkOption.NOFOLLOW_LINKS);
+                recordAccessEntry(realNoFollow, isDir);
+                return;
+            } catch (Throwable ignored) {
+                // Missing leaf; resolve existing symlink ancestors at access time.
             }
         }
+        recordAccessEntry(resolveExistingAncestorPlusSuffix(abs), isDir);
     }
 
     private static final Set<String> recordedEnvReads = ConcurrentHashMap.newKeySet();
@@ -180,6 +238,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     public static void clearRecordedStateForTesting() {
         recordedReads.clear();
+        recordedReadEntries.clear();
         recordedEnvReads.clear();
         recordedSysPropReads.clear();
     }
@@ -222,16 +281,37 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         sb.append(']');
     }
 
+    private static void appendReadEntries(StringBuilder sb, Map<String, Boolean> entries) {
+        sb.append(",\n  \"readEntries\": [");
+        boolean first = true;
+        for (Map.Entry<String, Boolean> entry : new java.util.TreeMap<>(entries).entrySet()) {
+            if (!first) sb.append(", ");
+            sb.append("{\"path\": ");
+            appendJsonString(sb, entry.getKey());
+            sb.append(", \"isDirectory\": ");
+            sb.append(Boolean.TRUE.equals(entry.getValue()) ? "true" : "false");
+            sb.append('}');
+            first = false;
+        }
+        sb.append(']');
+    }
+
     private static void writeManifestSafely() {
         String manifestPath = System.getProperty(PROP_MANIFEST);
         if (manifestPath == null || manifestPath.isEmpty()) {
             return;
         }
         String taskPath = System.getProperty(PROP_TASK_PATH, "");
+        String invocationId = System.getProperty(PROP_INVOCATION_ID, "");
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\n  \"taskPath\": ");
         appendJsonString(sb, taskPath);
+        if (!invocationId.isEmpty()) {
+            sb.append(",\n  \"invocationId\": ");
+            appendJsonString(sb, invocationId);
+        }
         appendReads(sb, "readFiles", recordedReads);
+        appendReadEntries(sb, recordedReadEntries);
         appendReads(sb, "readEnv", recordedEnvReads);
         appendReads(sb, "readSysProps", recordedSysPropReads);
         sb.append("\n}\n");

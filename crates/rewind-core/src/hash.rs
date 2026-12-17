@@ -209,6 +209,12 @@ pub fn hash_file_sha256_and_exec_bits(path: &Path) -> Result<([u8; 32], u32)> {
     Ok((digest, exec_bits))
 }
 
+enum HashedManifestEntry {
+    File([u8; 32], u32),
+    Unreadable,
+}
+
+#[cfg(test)]
 fn hash_python_manifest_files(
     entries: Vec<(String, PathBuf)>,
 ) -> Result<Vec<(String, [u8; 32], u32)>> {
@@ -219,6 +225,22 @@ fn hash_python_manifest_files(
             Ok((rel, digest, exec_bits))
         })
         .collect()
+}
+
+fn hash_python_manifest_files_or_unreadable(
+    entries: Vec<(String, PathBuf)>,
+) -> (Vec<(String, HashedManifestEntry)>, bool) {
+    let results: Vec<(String, HashedManifestEntry)> = entries
+        .into_par_iter()
+        .map(|(rel, path)| match hash_file_sha256_and_exec_bits(&path) {
+            Ok((digest, exec_bits)) => (rel, HashedManifestEntry::File(digest, exec_bits)),
+            Err(_) => (rel, HashedManifestEntry::Unreadable),
+        })
+        .collect();
+    let any_unreadable = results
+        .iter()
+        .any(|(_, entry)| matches!(entry, HashedManifestEntry::Unreadable));
+    (results, any_unreadable)
 }
 
 pub fn hash_file_sha256_hex(path: &Path) -> Result<String> {
@@ -1302,6 +1324,110 @@ fn resolve_target_path(project_root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// Effective external `script.parent()` import directory prepended to `sys.path` when running a
+/// Python script target (`rewindpy.worker`), when not already covered by `project_root`'s walk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExternalScriptImportDir {
+    None,
+    Dir(PathBuf),
+    Uncacheable,
+}
+
+fn split_script_args_for_hash(project_root: &Path, target: &str) -> Vec<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.starts_with('-') {
+        let file_part = split_nodeid_file_part(trimmed);
+        if !file_part.is_empty()
+            && fs::symlink_metadata(resolve_target_path(project_root, file_part)).is_ok()
+            && !has_unbracketed_whitespace(&trimmed[file_part.len()..])
+        {
+            return vec![trimmed.to_string()];
+        }
+    }
+    split_cli_tokens_for_hash(trimmed)
+}
+
+fn is_python_module_invocation(raw_args: &[String]) -> bool {
+    let args = if raw_args.len() >= 2
+        && is_python_launcher_token(&raw_args[0])
+        && raw_args[1].starts_with("-m")
+    {
+        &raw_args[1..]
+    } else {
+        raw_args
+    };
+    matches!(
+        args.first().map(String::as_str),
+        Some(a) if a == "-m" || (a.starts_with("-m") && a.len() > 2)
+    )
+}
+
+fn is_pytest_style_filename(arg: &str) -> bool {
+    let name = Path::new(arg)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+}
+
+pub fn resolve_external_python_script_import_dir(
+    project_root: &Path,
+    target: &str,
+    target_kind: Option<&str>,
+) -> ExternalScriptImportDir {
+    let explicit_script = match target_kind {
+        Some("script") => true,
+        Some(_) => return ExternalScriptImportDir::None,
+        None => false,
+    };
+    let raw_args = split_script_args_for_hash(project_root, target);
+    if raw_args.is_empty() || is_python_module_invocation(&raw_args) {
+        return ExternalScriptImportDir::None;
+    }
+    let argv0 = raw_args[0].as_str();
+    if !explicit_script {
+        if raw_args.len() > 1
+            || argv0.starts_with('-')
+            || split_nodeid_parts(argv0).1.is_some()
+            || is_pytest_style_filename(argv0)
+        {
+            return ExternalScriptImportDir::None;
+        }
+    } else if argv0.starts_with('-') {
+        return ExternalScriptImportDir::None;
+    }
+
+    let script_cand = resolve_target_path(project_root, argv0);
+    match fs::symlink_metadata(&script_cand) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ExternalScriptImportDir::None;
+        }
+        Err(_) => return ExternalScriptImportDir::Uncacheable,
+    }
+    let Ok(canon_script) = fs::canonicalize(&script_cand) else {
+        return ExternalScriptImportDir::Uncacheable;
+    };
+    if canon_script.is_dir() {
+        return ExternalScriptImportDir::None;
+    }
+    if !canon_script.is_file() {
+        return ExternalScriptImportDir::Uncacheable;
+    }
+    let Some(script_parent) = canon_script.parent() else {
+        return ExternalScriptImportDir::None;
+    };
+    if let Ok(proj_canon) = fs::canonicalize(project_root) {
+        if is_covered_by_python_dir_walk(&proj_canon, script_parent) {
+            return ExternalScriptImportDir::None;
+        }
+    }
+    ExternalScriptImportDir::Dir(script_parent.to_path_buf())
+}
+
 fn extract_python_target_paths(project_root: &Path, target: &str) -> Vec<PathBuf> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -1441,28 +1567,52 @@ fn hash_python_inputs_with_workspace_and_data_cap(
         )?;
     }
 
-    // Collect normalized workspace/PYTHONPATH sibling roots that are outside `project_root`.
+    // Collect normalized workspace/PYTHONPATH sibling roots and any external script import
+    // directory (`script.parent()`) outside `project_root`'s walk.
     let mut filtered_extra_roots: Vec<PathBuf> = Vec::new();
     let mut seen_extra_canon: HashSet<PathBuf> = HashSet::new();
-    for root in extra_roots {
+    let mut extra_tree = TreeWalkOutput::default();
+    let mut push_extra_root = |root: &Path| {
+        let lmeta = match fs::symlink_metadata(root) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                extra_tree.uncacheable = true;
+                return;
+            }
+        };
         let Ok(canon) = fs::canonicalize(root) else {
-            continue;
+            extra_tree.uncacheable = true;
+            return;
         };
         if !canon.is_dir() {
-            continue;
+            if lmeta.file_type().is_symlink() {
+                extra_tree.uncacheable = true;
+            }
+            return;
         }
         if let Some(ref proj_canon) = canon_project_root {
             if is_covered_by_python_dir_walk(proj_canon, &canon) {
-                continue;
+                return;
             }
         }
         if seen_extra_canon.insert(canon.clone()) {
             filtered_extra_roots.push(canon);
         }
+    };
+    for root in extra_roots {
+        push_extra_root(root);
+    }
+    let target_kind_hint = extra_args
+        .first()
+        .map(String::as_str)
+        .filter(|k| matches!(*k, "script" | "pytest" | "unittest"));
+    match resolve_external_python_script_import_dir(project_root, target, target_kind_hint) {
+        ExternalScriptImportDir::Dir(script_parent) => push_extra_root(&script_parent),
+        ExternalScriptImportDir::Uncacheable => extra_tree.uncacheable = true,
+        ExternalScriptImportDir::None => {}
     }
     filtered_extra_roots.sort();
-
-    let mut extra_tree = TreeWalkOutput::default();
     if !filtered_extra_roots.is_empty() {
         let mut seen_extra_files: HashSet<PathBuf> = HashSet::new();
         for (idx, extra_root) in filtered_extra_roots.iter().enumerate() {
@@ -1514,8 +1664,13 @@ fn hash_python_inputs_with_workspace_and_data_cap(
         .into_iter()
         .enumerate()
     {
-        let Ok(lmeta) = fs::symlink_metadata(&cand) else {
-            continue;
+        let lmeta = match fs::symlink_metadata(&cand) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                target_tree.uncacheable = true;
+                continue;
+            }
         };
         let mut target_exists = false;
         if lmeta.file_type().is_symlink() {
@@ -1663,11 +1818,18 @@ fn hash_python_inputs_with_workspace_and_data_cap(
     symlink_entries.sort();
     symlink_entries.dedup();
 
-    let uncacheable = tree.uncacheable || extra_tree.uncacheable || target_tree.uncacheable;
+    let (hashed_files, unreadable_files) = hash_python_manifest_files_or_unreadable(files);
+    let (hashed_extra_files, unreadable_extra) =
+        hash_python_manifest_files_or_unreadable(extra_files);
+    let (hashed_target_files, unreadable_target) =
+        hash_python_manifest_files_or_unreadable(target_files);
 
-    let hashed_files = hash_python_manifest_files(files)?;
-    let hashed_extra_files = hash_python_manifest_files(extra_files)?;
-    let hashed_target_files = hash_python_manifest_files(target_files)?;
+    let uncacheable = tree.uncacheable
+        || extra_tree.uncacheable
+        || target_tree.uncacheable
+        || unreadable_files
+        || unreadable_extra
+        || unreadable_target;
 
     let mut hasher = Sha256::new();
     feed_common_header(
@@ -1693,12 +1855,19 @@ fn hash_python_inputs_with_workspace_and_data_cap(
         (&b"wsfile\0"[..], hashed_extra_files),
         (&b"targetfile\0"[..], hashed_target_files),
     ] {
-        for (rel, digest, exec_bits) in entries {
+        for (rel, entry) in entries {
             hasher.update(tag);
             hasher.update(rel.as_bytes());
             hasher.update(b"\0");
-            hasher.update(digest);
-            hasher.update(exec_bits.to_le_bytes());
+            match entry {
+                HashedManifestEntry::File(digest, exec_bits) => {
+                    hasher.update(digest);
+                    hasher.update(exec_bits.to_le_bytes());
+                }
+                HashedManifestEntry::Unreadable => {
+                    hasher.update(b"unreadable\0");
+                }
+            }
         }
     }
     for (tag, dir_entries) in [
@@ -9554,5 +9723,154 @@ mod tests {
             .files
             .iter()
             .any(|(rel, _)| rel == "vendor/rewindpy/__init__.py"));
+    }
+
+    #[test]
+    fn af_rust_04_hash_python_inputs_tracks_external_script_parent_and_propagates_uncacheable() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let ext_script_dir = dir.path().join("ext_scripts");
+        let ext_pkg = ext_script_dir.join("helpers");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::create_dir_all(&ext_pkg).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(proj.join("tests/test_ok.py"), "def test_ok(): pass\n").unwrap();
+
+        let script = ext_script_dir.join("run_job.py");
+        let sibling_mod = ext_script_dir.join("sibling_mod.py");
+        let nested_mod = ext_pkg.join("__init__.py");
+        let data_file = ext_pkg.join("cfg.json");
+        fs::write(&script, "import sibling_mod\n").unwrap();
+        fs::write(&sibling_mod, "VAL = 1\n").unwrap();
+        fs::write(&nested_mod, "PKG = 1\n").unwrap();
+        fs::write(&data_file, "{\"mode\":1}\n").unwrap();
+
+        let cfg = PerturbationConfig::default();
+        let hash_script = |t: &str, args: &[String], max_files: usize, max_bytes: u64| {
+            hash_python_inputs_with_workspace_and_data_cap(
+                &proj,
+                &[],
+                "3.12.0",
+                t,
+                1000,
+                30_000,
+                args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+                max_files,
+                max_bytes,
+            )
+            .unwrap()
+        };
+
+        let script_args = vec!["script".to_string(), "shared_op".to_string()];
+        let h0 = hash_script(
+            &script.to_string_lossy(),
+            &script_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert!(!is_uncacheable_inputs_hash(&h0));
+
+        // 1. Mutating sibling helper module in `script.parent()` invalidates `inputs_hash`.
+        fs::write(&sibling_mod, "VAL = 2\n").unwrap();
+        let h1 = hash_script(
+            &script.to_string_lossy(),
+            &script_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert_ne!(h0, h1);
+
+        // 2. Mutating nested package & package data in `script.parent()` invalidates `inputs_hash`.
+        fs::write(&nested_mod, "PKG = 2\n").unwrap();
+        let h2 = hash_script(
+            &script.to_string_lossy(),
+            &script_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert_ne!(h1, h2);
+
+        fs::write(&data_file, "{\"mode\":2}\n").unwrap();
+        let h3 = hash_script(
+            &script.to_string_lossy(),
+            &script_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert_ne!(h2, h3);
+
+        // 3. `extra_args` with `"pytest"` does NOT walk `script.parent()` for sibling module edits.
+        let pytest_args = vec!["pytest".to_string(), "shared_op".to_string()];
+        let hp0 = hash_script(
+            &script.to_string_lossy(),
+            &pytest_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        fs::write(&sibling_mod, "VAL = 3\n").unwrap();
+        let hp1 = hash_script(
+            &script.to_string_lossy(),
+            &pytest_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert_eq!(hp0, hp1);
+
+        // 4. `-m` module invocations do NOT walk external script parent dirs.
+        assert_eq!(
+            resolve_external_python_script_import_dir(&proj, "-m helpers.run", Some("script")),
+            ExternalScriptImportDir::None
+        );
+
+        // 5. Data-file count cap and size cap inside `script.parent()` mark `inputs_hash` uncacheable.
+        fs::write(ext_pkg.join("extra.txt"), "x").unwrap();
+        let h_count_cap = hash_script(
+            &script.to_string_lossy(),
+            &script_args,
+            1,
+            MAX_PYTHON_PROJECT_DATA_BYTES,
+        );
+        assert!(is_uncacheable_inputs_hash(&h_count_cap));
+
+        let h_size_cap = hash_script(
+            &script.to_string_lossy(),
+            &script_args,
+            MAX_PYTHON_PROJECT_DATA_FILES,
+            1,
+        );
+        assert!(is_uncacheable_inputs_hash(&h_size_cap));
+
+        // 6. Broken symlink and unreadable file inside `script.parent()` mark `inputs_hash` uncacheable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let broken = ext_script_dir.join("broken_helper.py");
+            symlink(ext_script_dir.join("missing.py"), &broken).unwrap();
+            let h_broken = hash_script(
+                &script.to_string_lossy(),
+                &script_args,
+                MAX_PYTHON_PROJECT_DATA_FILES,
+                MAX_PYTHON_PROJECT_DATA_BYTES,
+            );
+            assert!(is_uncacheable_inputs_hash(&h_broken));
+            fs::remove_file(&broken).unwrap();
+
+            fs::set_permissions(&sibling_mod, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&sibling_mod).is_err() {
+                let h_unreadable = hash_script(
+                    &script.to_string_lossy(),
+                    &script_args,
+                    MAX_PYTHON_PROJECT_DATA_FILES,
+                    MAX_PYTHON_PROJECT_DATA_BYTES,
+                );
+                assert!(is_uncacheable_inputs_hash(&h_unreadable));
+            }
+            fs::set_permissions(&sibling_mod, fs::Permissions::from_mode(0o644)).unwrap();
+        }
     }
 }

@@ -101,6 +101,20 @@ typedef int (*rewind_real_posix_spawn_t)(pid_t *, const char *,
                                          const posix_spawn_file_actions_t *,
                                          const posix_spawnattr_t *,
                                          char *const[], char *const[]);
+typedef int (*rewind_real_posix_spawnp_t)(pid_t *, const char *,
+                                          const posix_spawn_file_actions_t *,
+                                          const posix_spawnattr_t *,
+                                          char *const[], char *const[]);
+typedef int (*rewind_real_spawn_fa_init_t)(posix_spawn_file_actions_t *);
+typedef int (*rewind_real_spawn_fa_destroy_t)(posix_spawn_file_actions_t *);
+typedef int (*rewind_real_spawn_fa_addopen_t)(posix_spawn_file_actions_t *, int,
+                                              const char *, int, mode_t);
+typedef int (*rewind_real_spawn_fa_adddup2_t)(posix_spawn_file_actions_t *, int, int);
+typedef int (*rewind_real_spawn_fa_addclose_t)(posix_spawn_file_actions_t *, int);
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+typedef int (*rewind_real_spawn_fa_addchdir_np_t)(posix_spawn_file_actions_t *, const char *);
+typedef int (*rewind_real_spawn_fa_addfchdir_np_t)(posix_spawn_file_actions_t *, int);
+#endif
 typedef int (*rewind_real_rename_t)(const char *, const char *);
 typedef int (*rewind_real_renameat_t)(int, const char *, int, const char *);
 typedef int (*rewind_real_close_t)(int);
@@ -137,6 +151,25 @@ REWIND_DEFINE_RESOLVER(rewind_real_lstat64_t, lstat64, "lstat64")
 #endif
 REWIND_DEFINE_RESOLVER(rewind_real_execve_t, execve, "execve")
 REWIND_DEFINE_RESOLVER(rewind_real_posix_spawn_t, posix_spawn, "posix_spawn")
+REWIND_DEFINE_RESOLVER(rewind_real_posix_spawnp_t, posix_spawnp, "posix_spawnp")
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_init_t, posix_spawn_file_actions_init,
+                       "posix_spawn_file_actions_init")
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_destroy_t, posix_spawn_file_actions_destroy,
+                       "posix_spawn_file_actions_destroy")
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_addopen_t, posix_spawn_file_actions_addopen,
+                       "posix_spawn_file_actions_addopen")
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_adddup2_t, posix_spawn_file_actions_adddup2,
+                       "posix_spawn_file_actions_adddup2")
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_addclose_t, posix_spawn_file_actions_addclose,
+                       "posix_spawn_file_actions_addclose")
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_addchdir_np_t,
+                       posix_spawn_file_actions_addchdir_np,
+                       "posix_spawn_file_actions_addchdir_np")
+REWIND_DEFINE_RESOLVER(rewind_real_spawn_fa_addfchdir_np_t,
+                       posix_spawn_file_actions_addfchdir_np,
+                       "posix_spawn_file_actions_addfchdir_np")
+#endif
 REWIND_DEFINE_RESOLVER(rewind_real_rename_t, rename, "rename")
 REWIND_DEFINE_RESOLVER(rewind_real_renameat_t, renameat, "renameat")
 REWIND_DEFINE_RESOLVER(rewind_real_close_t, close, "close")
@@ -401,12 +434,24 @@ static void rewind_cleanup_unlock_trace_fd(void *arg) {
     rewind_unlock_trace_fd();
 }
 
+static RewindReentrantLock g_spawn_lock = {0};
+
+static void rewind_lock_spawn(void) {
+    rewind_reentrant_lock(&g_spawn_lock);
+}
+
+static void rewind_unlock_spawn(void) {
+    rewind_reentrant_unlock(&g_spawn_lock);
+}
+
 static void rewind_atfork_prepare(void) {
     rewind_lock_init();
     rewind_lock_trace_fd();
+    rewind_lock_spawn();
 }
 
 static void rewind_atfork_parent(void) {
+    rewind_unlock_spawn();
     rewind_unlock_trace_fd();
     rewind_unlock_init();
 }
@@ -436,6 +481,7 @@ static void rewind_atfork_child(void) {
         atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
         atomic_store_explicit(&g_init_state, 0, memory_order_release);
     }
+    rewind_unlock_spawn();
     rewind_unlock_trace_fd();
     rewind_unlock_init();
 }
@@ -2019,6 +2065,372 @@ static inline int rewind_fopen_oflag(const char *mode) {
     return 0;
 }
 
+#define REWIND_SPAWN_ACTIONS_CAP 64u
+
+typedef struct {
+    const posix_spawn_file_actions_t *key;
+    bool in_use;
+    bool has_cwd_change;
+    bool cwd_unresolved;
+    bool anchored_abs;
+    int base_fd;
+    uint64_t overridden_low_fds;
+    bool has_overridden_high_fd;
+    char dir_buf[4096];
+} RewindSpawnActionsEntry;
+
+static RewindSpawnActionsEntry g_spawn_actions[REWIND_SPAWN_ACTIONS_CAP];
+
+static RewindSpawnActionsEntry *rewind_spawn_actions_find_locked(
+    const posix_spawn_file_actions_t *fa) {
+    if (fa == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < REWIND_SPAWN_ACTIONS_CAP; i++) {
+        if (g_spawn_actions[i].in_use && g_spawn_actions[i].key == fa) {
+            return &g_spawn_actions[i];
+        }
+    }
+    return NULL;
+}
+
+static void rewind_spawn_record_init(const posix_spawn_file_actions_t *fa) {
+    if (fa == NULL) {
+        return;
+    }
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
+    if (slot == NULL) {
+        for (size_t i = 0; i < REWIND_SPAWN_ACTIONS_CAP; i++) {
+            if (!g_spawn_actions[i].in_use) {
+                slot = &g_spawn_actions[i];
+                break;
+            }
+        }
+    }
+    if (slot != NULL) {
+        memset(slot, 0, sizeof(*slot));
+        slot->key = fa;
+        slot->in_use = true;
+        slot->base_fd = -1;
+    }
+    rewind_unlock_spawn();
+}
+
+static void rewind_spawn_record_destroy(const posix_spawn_file_actions_t *fa) {
+    if (fa == NULL) {
+        return;
+    }
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
+    if (slot != NULL) {
+        memset(slot, 0, sizeof(*slot));
+    }
+    rewind_unlock_spawn();
+}
+
+static void rewind_spawn_record_fd_override(const posix_spawn_file_actions_t *fa, int fd) {
+    if (fa == NULL) {
+        return;
+    }
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
+    if (slot != NULL) {
+        if (fd >= 0 && fd < 64) {
+            slot->overridden_low_fds |= (1ULL << fd);
+        } else if (fd >= 64) {
+            slot->has_overridden_high_fd = true;
+        }
+    }
+    rewind_unlock_spawn();
+}
+
+static void rewind_spawn_record_chdir(const posix_spawn_file_actions_t *fa, const char *path) {
+    if (fa == NULL) {
+        return;
+    }
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
+    if (slot != NULL) {
+        slot->has_cwd_change = true;
+        if (path == NULL || path[0] == '\0') {
+            slot->cwd_unresolved = true;
+        } else if (path[0] == '/') {
+            size_t len = strnlen(path, sizeof(slot->dir_buf));
+            if (len >= sizeof(slot->dir_buf)) {
+                slot->cwd_unresolved = true;
+            } else {
+                memcpy(slot->dir_buf, path, len + 1u);
+                slot->cwd_unresolved = false;
+                slot->anchored_abs = true;
+                slot->base_fd = -1;
+            }
+        } else if (!slot->cwd_unresolved) {
+            if (slot->dir_buf[0] == '\0') {
+                size_t len = strnlen(path, sizeof(slot->dir_buf));
+                if (len >= sizeof(slot->dir_buf)) {
+                    slot->cwd_unresolved = true;
+                } else {
+                    memcpy(slot->dir_buf, path, len + 1u);
+                }
+            } else {
+                size_t cur_len = strlen(slot->dir_buf);
+                size_t add_len = strnlen(path, sizeof(slot->dir_buf));
+                bool need_slash = !(cur_len > 0u && slot->dir_buf[cur_len - 1u] == '/');
+                size_t extra = (need_slash ? 1u : 0u) + add_len;
+                if (add_len >= sizeof(slot->dir_buf) || cur_len + extra >= sizeof(slot->dir_buf)) {
+                    slot->cwd_unresolved = true;
+                } else {
+                    if (need_slash) {
+                        slot->dir_buf[cur_len++] = '/';
+                    }
+                    memcpy(slot->dir_buf + cur_len, path, add_len + 1u);
+                }
+            }
+        }
+    }
+    rewind_unlock_spawn();
+}
+
+static void rewind_spawn_record_fchdir(const posix_spawn_file_actions_t *fa, int fd) {
+    if (fa == NULL) {
+        return;
+    }
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(fa);
+    if (slot != NULL) {
+        slot->has_cwd_change = true;
+        bool overridden =
+            (fd < 0) ||
+            (fd < 64 ? ((slot->overridden_low_fds & (1ULL << fd)) != 0ULL)
+                     : slot->has_overridden_high_fd);
+        if (overridden) {
+            slot->cwd_unresolved = true;
+            slot->anchored_abs = false;
+            slot->base_fd = -1;
+            slot->dir_buf[0] = '\0';
+        } else {
+            slot->cwd_unresolved = false;
+            slot->anchored_abs = false;
+            slot->base_fd = fd;
+            slot->dir_buf[0] = '\0';
+        }
+    }
+    rewind_unlock_spawn();
+}
+
+static bool rewind_spawn_resolve_cwd_buf(const posix_spawn_file_actions_t *file_actions,
+                                         char *cwd_out,
+                                         size_t cwd_cap) {
+    if (cwd_out == NULL || cwd_cap < 2u) {
+        return false;
+    }
+    if (file_actions == NULL) {
+        return getcwd(cwd_out, cwd_cap) != NULL && cwd_out[0] == '/';
+    }
+
+    RewindSpawnActionsEntry snap;
+    bool found = false;
+    rewind_lock_spawn();
+    RewindSpawnActionsEntry *slot = rewind_spawn_actions_find_locked(file_actions);
+    if (slot != NULL) {
+        snap = *slot;
+        found = true;
+    }
+    rewind_unlock_spawn();
+
+    if (!found || snap.cwd_unresolved) {
+        return false;
+    }
+    if (!snap.has_cwd_change) {
+        return getcwd(cwd_out, cwd_cap) != NULL && cwd_out[0] == '/';
+    }
+    if (snap.anchored_abs) {
+        size_t len = strnlen(snap.dir_buf, cwd_cap);
+        if (len == 0u || len >= cwd_cap || snap.dir_buf[0] != '/') {
+            return false;
+        }
+        memcpy(cwd_out, snap.dir_buf, len + 1u);
+        return true;
+    }
+
+    char base_dir[4096];
+    if (snap.base_fd >= 0) {
+        if (!rewind_resolve_fd_path(snap.base_fd, base_dir, sizeof(base_dir))) {
+            return false;
+        }
+    } else {
+        if (getcwd(base_dir, sizeof(base_dir)) == NULL || base_dir[0] != '/') {
+            return false;
+        }
+    }
+
+    if (snap.dir_buf[0] == '\0') {
+        size_t blen = strnlen(base_dir, cwd_cap);
+        if (blen == 0u || blen >= cwd_cap) {
+            return false;
+        }
+        memcpy(cwd_out, base_dir, blen + 1u);
+        return true;
+    }
+
+    return rewind_join_dir_path_internal(base_dir, snap.dir_buf, cwd_out, cwd_cap, false);
+}
+
+static void rewind_trace_emit_posix_spawn(const posix_spawn_file_actions_t *file_actions,
+                                          const char *path,
+                                          bool search_path) {
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    if (!rewind_trace_sink_ready()) {
+        return;
+    }
+    if (path[0] == '/') {
+        rewind_trace_emit_with_follow(REWIND_TRACE_OP_EXEC, path, true);
+        return;
+    }
+
+    if (!search_path || strchr(path, '/') != NULL) {
+        char spawn_cwd[4096];
+        char req_buf[4096];
+        if (rewind_spawn_resolve_cwd_buf(file_actions, spawn_cwd, sizeof(spawn_cwd)) &&
+            rewind_join_dir_path_internal(spawn_cwd, path, req_buf, sizeof(req_buf), false)) {
+            char target_buf[4096];
+            const char *resolved =
+                rewind_resolve_for_emit(req_buf, true, target_buf, sizeof(target_buf));
+            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, req_buf, resolved);
+            return;
+        }
+        int n = snprintf(req_buf, sizeof(req_buf), "<unresolved-spawn-cwd>/%s", path);
+        if (n > 0) {
+            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, req_buf, NULL);
+        }
+        return;
+    }
+
+    /* On macOS, posix_spawnp(3) without '/' searches relative PATH entries in userspace
+     * against the caller's cwd, then passes "<dir_seg>/<file>" to __posix_spawn where
+     * file_actions (chdir/fchdir) run before exec; on Linux glibc, file_actions execute
+     * before PATH lookup so relative PATH entries resolve directly in spawn_cwd. */
+    char spawn_cwd[4096];
+    bool have_spawn_cwd = rewind_spawn_resolve_cwd_buf(file_actions, spawn_cwd, sizeof(spawn_cwd));
+#if defined(__APPLE__)
+    char caller_cwd[4096];
+    bool have_caller_cwd = (getcwd(caller_cwd, sizeof(caller_cwd)) != NULL && caller_cwd[0] == '/');
+#endif
+    const char *path_env = getenv("PATH");
+    if (path_env == NULL) {
+        path_env = "/bin:/usr/bin";
+    }
+
+    const char *cur = path_env;
+    bool has_relative_entry = false;
+    while (true) {
+        const char *colon = strchr(cur, ':');
+        size_t seg_len = colon != NULL ? (size_t)(colon - cur) : strlen(cur);
+        char dir_seg[4096];
+        char resolved_dir[4096];
+        char cand[4096];
+
+        if (seg_len < sizeof(dir_seg)) {
+            if (seg_len == 0u) {
+                dir_seg[0] = '.';
+                dir_seg[1] = '\0';
+            } else {
+                memcpy(dir_seg, cur, seg_len);
+                dir_seg[seg_len] = '\0';
+            }
+
+            if (dir_seg[0] == '/') {
+                if (rewind_join_dir_path_internal(dir_seg, path, cand, sizeof(cand), false)) {
+                    struct stat st;
+                    if (rewind_raw_stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
+                        access(cand, X_OK) == 0) {
+                        char target_buf[4096];
+                        const char *resolved =
+                            rewind_resolve_for_emit(cand, true, target_buf, sizeof(target_buf));
+                        rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, resolved);
+                        return;
+                    }
+                }
+            } else {
+                has_relative_entry = true;
+#if defined(__APPLE__)
+                if (have_caller_cwd &&
+                    rewind_join_dir_path_internal(caller_cwd, dir_seg, resolved_dir,
+                                                  sizeof(resolved_dir), false) &&
+                    rewind_join_dir_path_internal(resolved_dir, path, cand, sizeof(cand), false)) {
+                    struct stat st;
+                    if (rewind_raw_stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
+                        access(cand, X_OK) == 0) {
+                        if (!have_spawn_cwd) {
+                            char unresolved_buf[4096];
+                            int n = (strcmp(dir_seg, ".") == 0)
+                                ? snprintf(unresolved_buf, sizeof(unresolved_buf),
+                                           "<unresolved-spawn-cwd>/%s", path)
+                                : snprintf(unresolved_buf, sizeof(unresolved_buf),
+                                           "<unresolved-spawn-cwd>/%s/%s", dir_seg, path);
+                            if (n > 0) {
+                                rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, unresolved_buf, NULL);
+                            }
+                            return;
+                        }
+                        char exec_dir[4096];
+                        char exec_cand[4096];
+                        if (rewind_join_dir_path_internal(spawn_cwd, dir_seg, exec_dir,
+                                                          sizeof(exec_dir), false) &&
+                            rewind_join_dir_path_internal(exec_dir, path, exec_cand,
+                                                          sizeof(exec_cand), false)) {
+                            char target_buf[4096];
+                            const char *resolved = rewind_resolve_for_emit(
+                                exec_cand, true, target_buf, sizeof(target_buf));
+                            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, exec_cand, resolved);
+                            return;
+                        }
+                    }
+                }
+#else
+                if (!have_spawn_cwd) {
+                    int n = snprintf(cand, sizeof(cand), "<unresolved-spawn-cwd>/%s", path);
+                    if (n > 0) {
+                        rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, NULL);
+                    }
+                    return;
+                }
+                if (rewind_join_dir_path_internal(spawn_cwd, dir_seg, resolved_dir,
+                                                  sizeof(resolved_dir), false) &&
+                    rewind_join_dir_path_internal(resolved_dir, path, cand, sizeof(cand), false)) {
+                    struct stat st;
+                    if (rewind_raw_stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
+                        access(cand, X_OK) == 0) {
+                        char target_buf[4096];
+                        const char *resolved =
+                            rewind_resolve_for_emit(cand, true, target_buf, sizeof(target_buf));
+                        rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, cand, resolved);
+                        return;
+                    }
+                }
+#endif
+            }
+        }
+
+        if (colon == NULL) {
+            break;
+        }
+        cur = colon + 1;
+    }
+
+    char fallback_buf[4096];
+    if (!have_spawn_cwd && (has_relative_entry || file_actions != NULL)) {
+        if (snprintf(fallback_buf, sizeof(fallback_buf), "<unresolved-spawn-cwd>/%s", path) > 0) {
+            rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, fallback_buf, NULL);
+        }
+    } else if (snprintf(fallback_buf, sizeof(fallback_buf), "<unresolved-path>/%s", path) > 0) {
+        rewind_trace_emit_pair(REWIND_TRACE_OP_EXEC, fallback_buf, NULL);
+    }
+}
+
 #if defined(__APPLE__)
 
 #define DYLD_INTERPOSE(_replacement, _replacee)                               \
@@ -2195,14 +2607,144 @@ static int rewind_execve(const char *path, char *const argv[], char *const envp[
     return execve(path, argv, envp);
 }
 
+static void rewind_trace_guarded_posix_spawn(const posix_spawn_file_actions_t *file_actions,
+                                             const char *path,
+                                             bool search_path) {
+    if (!t_in_hook) {
+        int saved_errno = errno;
+        t_in_hook = 1;
+        rewind_trace_emit_posix_spawn(file_actions, path, search_path);
+        t_in_hook = 0;
+        errno = saved_errno;
+    }
+}
+
+static int rewind_posix_spawn_file_actions_init(posix_spawn_file_actions_t *file_actions) {
+    int rc = posix_spawn_file_actions_init(file_actions);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_init(file_actions);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int rewind_posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *file_actions) {
+    int rc = posix_spawn_file_actions_destroy(file_actions);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_destroy(file_actions);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int rewind_posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *file_actions,
+                                                   int fd,
+                                                   const char *path,
+                                                   int oflag,
+                                                   mode_t mode) {
+    int rc = posix_spawn_file_actions_addopen(file_actions, fd, path, oflag, mode);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fd_override(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int rewind_posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *file_actions,
+                                                   int fd,
+                                                   int newfd) {
+    int rc = posix_spawn_file_actions_adddup2(file_actions, fd, newfd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fd_override(file_actions, newfd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int rewind_posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *file_actions,
+                                                    int fd) {
+    int rc = posix_spawn_file_actions_addclose(file_actions, fd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fd_override(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+static int rewind_posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *file_actions,
+                                                    const char *path) {
+    int rc = posix_spawn_file_actions_addchdir(file_actions, path);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_chdir(file_actions, path);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int rewind_posix_spawn_file_actions_addfchdir(posix_spawn_file_actions_t *file_actions,
+                                                     int fd) {
+    int rc = posix_spawn_file_actions_addfchdir(file_actions, fd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fchdir(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+#endif
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+static int rewind_posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *file_actions,
+                                                       const char *path) {
+    int rc = posix_spawn_file_actions_addchdir_np(file_actions, path);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_chdir(file_actions, path);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int rewind_posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *file_actions,
+                                                        int fd) {
+    int rc = posix_spawn_file_actions_addfchdir_np(file_actions, fd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fchdir(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
 static int rewind_posix_spawn(pid_t *pid,
                               const char *path,
                               const posix_spawn_file_actions_t *file_actions,
                               const posix_spawnattr_t *attrp,
                               char *const argv[],
                               char *const envp[]) {
-    rewind_trace_guarded(REWIND_TRACE_OP_EXEC, path);
+    rewind_trace_guarded_posix_spawn(file_actions, path, false);
     return posix_spawn(pid, path, file_actions, attrp, argv, envp);
+}
+
+static int rewind_posix_spawnp(pid_t *pid,
+                               const char *file,
+                               const posix_spawn_file_actions_t *file_actions,
+                               const posix_spawnattr_t *attrp,
+                               char *const argv[],
+                               char *const envp[]) {
+    rewind_trace_guarded_posix_spawn(file_actions, file, true);
+    return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
 }
 
 static int rewind_rename(const char *oldpath, const char *newpath) {
@@ -2248,6 +2790,21 @@ DYLD_INTERPOSE(rewind_stat, stat)
 DYLD_INTERPOSE(rewind_lstat, lstat)
 DYLD_INTERPOSE(rewind_execve, execve)
 DYLD_INTERPOSE(rewind_posix_spawn, posix_spawn)
+DYLD_INTERPOSE(rewind_posix_spawnp, posix_spawnp)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_init, posix_spawn_file_actions_init)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_destroy, posix_spawn_file_actions_destroy)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_addopen, posix_spawn_file_actions_addopen)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_adddup2, posix_spawn_file_actions_adddup2)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_addclose, posix_spawn_file_actions_addclose)
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_addchdir, posix_spawn_file_actions_addchdir)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_addfchdir, posix_spawn_file_actions_addfchdir)
+#endif
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_addchdir_np)
+DYLD_INTERPOSE(rewind_posix_spawn_file_actions_addfchdir_np, posix_spawn_file_actions_addfchdir_np)
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 DYLD_INTERPOSE(rewind_rename, rename)
 DYLD_INTERPOSE(rewind_renameat, renameat)
 DYLD_INTERPOSE(rewind_close, close)
@@ -2560,12 +3117,144 @@ int posix_spawn(pid_t *pid,
                 char *const envp[]) {
     rewind_real_posix_spawn_t real_fn;
     REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_posix_spawn,
-                             rewind_trace_emit_with_follow(REWIND_TRACE_OP_EXEC, path, true));
+                             rewind_trace_emit_posix_spawn(file_actions, path, false));
     if (real_fn == NULL) {
         return ENOSYS;
     }
     return real_fn(pid, path, file_actions, attrp, argv, envp);
 }
+
+__attribute__((visibility("default")))
+int posix_spawnp(pid_t *pid,
+                 const char *file,
+                 const posix_spawn_file_actions_t *file_actions,
+                 const posix_spawnattr_t *attrp,
+                 char *const argv[],
+                 char *const envp[]) {
+    rewind_real_posix_spawnp_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_posix_spawnp,
+                             rewind_trace_emit_posix_spawn(file_actions, file, true));
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    return real_fn(pid, file, file_actions, attrp, argv, envp);
+}
+
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_init(posix_spawn_file_actions_t *file_actions) {
+    rewind_real_spawn_fa_init_t real_fn = resolve_real_posix_spawn_file_actions_init();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_init(file_actions);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *file_actions) {
+    rewind_real_spawn_fa_destroy_t real_fn = resolve_real_posix_spawn_file_actions_destroy();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_destroy(file_actions);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *file_actions,
+                                     int fd,
+                                     const char *path,
+                                     int oflag,
+                                     mode_t mode) {
+    rewind_real_spawn_fa_addopen_t real_fn = resolve_real_posix_spawn_file_actions_addopen();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions, fd, path, oflag, mode);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fd_override(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *file_actions,
+                                     int fd,
+                                     int newfd) {
+    rewind_real_spawn_fa_adddup2_t real_fn = resolve_real_posix_spawn_file_actions_adddup2();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions, fd, newfd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fd_override(file_actions, newfd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *file_actions, int fd) {
+    rewind_real_spawn_fa_addclose_t real_fn = resolve_real_posix_spawn_file_actions_addclose();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions, fd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fd_override(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *file_actions,
+                                         const char *path) {
+    rewind_real_spawn_fa_addchdir_np_t real_fn =
+        resolve_real_posix_spawn_file_actions_addchdir_np();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions, path);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_chdir(file_actions, path);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *file_actions, int fd) {
+    rewind_real_spawn_fa_addfchdir_np_t real_fn =
+        resolve_real_posix_spawn_file_actions_addfchdir_np();
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    int rc = real_fn(file_actions, fd);
+    if (rc == 0) {
+        int saved_errno = errno;
+        rewind_spawn_record_fchdir(file_actions, fd);
+        errno = saved_errno;
+    }
+    return rc;
+}
+#endif
 
 __attribute__((visibility("default")))
 int rename(const char *oldpath, const char *newpath) {

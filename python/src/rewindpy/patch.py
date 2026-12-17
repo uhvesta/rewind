@@ -3359,7 +3359,7 @@ def _wait_process_future_cooperatively(
         while not done_ev.is_set() and not fut.done():
             if real_endtime is not None and _orig.orig_monotonic() >= real_endtime:
                 return bool(done_ev.is_set() or fut.done())
-            if not sched.has_other_runnable_threads() and sched.has_sleeping_threads():
+            if not sched.has_other_runnable_threads() and sched.has_timed_threads():
                 sched.touch_external_wait()
                 if sched._abort_requested:
                     raise RewindAbortError()
@@ -3623,12 +3623,28 @@ def _prepare_cf_futures(
 
 def _patched_Future_init(self: Any) -> None:
     _orig.orig_Future_init(self)
-    if sys._getframe(1).f_globals.get("__name__") == "concurrent.futures.process":
+    sched = get_active_scheduler()
+    caller_frame = sys._getframe(1)
+    caller_mod = caller_frame.f_globals.get("__name__")
+    if caller_mod == "concurrent.futures.process":
         self._condition = _orig.orig_Condition(_orig.orig_raw_RLock())
         self._rewind_process_future = True
+    elif (
+        caller_mod == "concurrent.futures.thread"
+        and sched is not None
+        and not sched._should_bypass_sync()
+    ):
+        executor = caller_frame.f_locals.get("self")
+        ex_threads = getattr(executor, "_threads", None) if executor is not None else None
+        if ex_threads and any(
+            getattr(t, "ident", None) is not None
+            and t.is_alive()
+            and not sched.is_managed_os_thread(t.ident)
+            for t in list(ex_threads)
+        ):
+            self._condition = _orig.orig_Condition(_orig.orig_raw_RLock())
     seq = _next_cf_future_seq()
     self._rewind_cf_seq = seq
-    sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
         self._rewind_id = sched.register_cf_future(self)
     else:
@@ -3731,7 +3747,12 @@ def _patched_Future_invoke_callbacks(self: Any) -> None:
                 cb(self)
             except Exception:
                 pass
-        if sched is None or sched._should_bypass_sync() or len(user_cbs) <= 1:
+        if (
+            sched is None
+            or sched._should_bypass_sync()
+            or sched.get_managed_thread() is None
+            or len(user_cbs) <= 1
+        ):
             logger = getattr(concurrent.futures._base, "LOGGER", None)
             for callback in user_cbs:
                 try:
@@ -3740,7 +3761,12 @@ def _patched_Future_invoke_callbacks(self: Any) -> None:
                     if logger is not None:
                         logger.exception("exception calling callback for %r", self)
             return
-    elif sched is None or sched._should_bypass_sync() or len(user_cbs) <= 1:
+    elif (
+        sched is None
+        or sched._should_bypass_sync()
+        or sched.get_managed_thread() is None
+        or len(user_cbs) <= 1
+    ):
         _orig.orig_Future_invoke_callbacks(self)
         return
     res_id = sched.get_cf_future_label(self)
@@ -3821,7 +3847,7 @@ class _ProcessWaitEvent(_orig.RawEvent):
         while not self.is_set():
             if real_endtime is not None and _orig.orig_monotonic() >= real_endtime:
                 return self.is_set()
-            if not sched.has_other_runnable_threads() and sched.has_sleeping_threads():
+            if not sched.has_other_runnable_threads() and sched.has_timed_threads():
                 sched.touch_external_wait()
                 if sched._abort_requested:
                     raise RewindAbortError()
@@ -8114,11 +8140,13 @@ _REBIND_SKIP_TOP_PACKAGES = frozenset(
 )
 
 
-def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
+def _iter_stdlib_alias_pairs() -> list[tuple[Any, Any]]:
+    """Shared registry of (original, replacement) pairs for all installed stdlib replacements."""
     use_plain_dt = _should_use_plain_datetime()
     dt_cls = _RewindDatetimePlain if use_plain_dt else _RewindDatetime
     date_cls = _RewindDatePlain if use_plain_dt else _RewindDate
     pairs: list[tuple[Any, Any]] = [
+        # time & datetime
         (_orig.orig_sleep, _rewind_sleep),
         (_orig.orig_monotonic, _rewind_monotonic),
         (_orig.orig_monotonic_ns, _rewind_monotonic_ns),
@@ -8131,25 +8159,38 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_ctime, _rewind_ctime),
         (_orig.orig_asctime, _rewind_asctime),
         (_orig.orig_strftime, _rewind_strftime),
+        (_orig.orig_queue_time, _rewind_monotonic),
+        (_orig.orig_datetime, dt_cls),
+        (_orig.orig_date, date_cls),
+        # threading & _thread
         (_orig.orig_Thread, RewindThread),
         (_orig.orig_Timer, RewindTimer),
         (_orig.orig_stdlib_Lock, RewindLock),
         (_orig.orig_Lock, _patched_allocate_lock),
+        (_orig.orig_start_new_thread, _patched_start_new_thread),
         (_orig.orig_RLock, RewindRLock),
         (_orig.orig_Condition, RewindCondition),
         (_orig.orig_Semaphore, RewindSemaphore),
         (_orig.orig_BoundedSemaphore, RewindBoundedSemaphore),
         (_orig.orig_stdlib_Event, RewindEvent),
         (_orig.orig_Barrier, RewindBarrier),
+        # queue & _queue
         (_orig.orig_Queue, RewindQueue),
         (_orig.orig_LifoQueue, RewindLifoQueue),
         (_orig.orig_PriorityQueue, RewindPriorityQueue),
         (_orig.orig_SimpleQueue, RewindSimpleQueue),
+        # concurrent.futures
         (_orig.orig_ThreadPoolExecutor, RewindThreadPoolExecutor),
+        (_orig.orig_cf_ThreadPoolExecutor, RewindThreadPoolExecutor),
         (_orig.orig_ProcessPoolExecutor, RewindProcessPoolExecutor),
+        (_orig.orig_cf_ProcessPoolExecutor, RewindProcessPoolExecutor),
+        (_orig.orig_ExecutorManagerThread, _ProcessManager),
+        (_orig.orig_create_and_install_waiters, _patched_create_and_install_waiters),
         (_orig.orig_cf_wait, _patched_cf_wait),
+        (_orig.orig_cf_base_wait, _patched_cf_wait),
         (_orig.orig_cf_as_completed, _patched_cf_as_completed),
         (_orig.orig_cf_base_as_completed, _patched_cf_as_completed),
+        # asyncio
         (_orig.orig_asyncio_sleep, _patched_asyncio_sleep),
         (_orig.orig_asyncio_tasks_sleep, _patched_asyncio_sleep),
         (_orig.orig_asyncio_wait_for, _patched_asyncio_wait_for),
@@ -8168,7 +8209,9 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_asyncio_futures_Future, _RewindAsyncioFuture),
         (_orig.orig_asyncio_Task, _RewindAsyncioTask),
         (_orig.orig_asyncio_tasks_Task, _RewindAsyncioTask),
+        # entropy / randomness / random
         (_orig.orig_os_urandom, _rewind_os_urandom),
+        (_orig.orig_random_inst, _rewind_random_inst),
         (_orig.orig_uuid1, _rewind_uuid1),
         (_orig.orig_uuid4, _rewind_uuid4),
         (_orig.orig_secrets_token_bytes, _rewind_secrets_token_bytes),
@@ -8176,55 +8219,79 @@ def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
         (_orig.orig_secrets_token_urlsafe, _rewind_secrets_token_urlsafe),
         (_orig.orig_secrets_randbelow, _rewind_secrets_randbelow),
         (_orig.orig_secrets_choice, _rewind_secrets_choice),
+        # socket / subprocess / select / multiprocessing
+        (_ORIG_SOCKET_GETADDRINFO, _patched_getaddrinfo),
+        (_orig.orig_create_connection, _patched_create_connection),
+        (_orig.orig_Popen, _RewindPopen),
+        (_orig.orig_select_select, _patched_select_select),
+        (_orig.orig_mp_conn_wait, _patched_mp_conn_wait),
+        # filesystem / io / os / glob
         (_orig.orig_listdir, _patched_listdir),
         (_orig.orig_scandir, _patched_scandir),
-        (_orig.orig_select_select, _patched_select_select),
-        (_orig.orig_Popen, _RewindPopen),
+        (_orig.orig_glob_glob, _patched_glob_glob),
+        (_orig.orig_glob_iglob, _patched_glob_iglob),
+        (_orig.orig_os_stat, _patched_os_stat),
+        (_orig.orig_os_path_getmtime, _patched_os_path_getmtime),
         (_orig.orig_builtins_open, _patched_builtins_open),
         (_orig.orig_io_open, _patched_io_open),
         (_orig.orig_os_open, _patched_os_open),
-        (_orig.orig_datetime, dt_cls),
-        (_orig.orig_date, date_cls),
+        (_orig.orig_os_close, _patched_os_close),
+        (_orig.orig_os_read, _patched_os_read),
+        (_ORIG_OS_WRITE, _patched_os_write),
+        (_orig.orig_os_remove, _patched_os_remove),
+        (_orig.orig_os_unlink, _patched_os_unlink),
+        (_orig.orig_os_rmdir, _patched_os_rmdir),
+        (_orig.orig_os_mkdir, _patched_os_mkdir),
+        (_orig.orig_os_makedirs, _patched_os_makedirs),
+        (_orig.orig_os_rename, _patched_os_rename),
+        (_orig.orig_os_replace, _patched_os_replace),
+        (_orig.orig_os_getenv, _patched_os_getenv),
+        (_orig.orig_cpu_count, _rewind_cpu_count),
+        # builtins & weakref
+        (_orig.orig_builtins_import, _patched_builtins_import),
+        (_orig.orig_builtins_set, _RewindSet),
+        (_orig.orig_builtins_frozenset, _RewindFrozenSet),
+        (_orig.orig_builtins_iter, _patched_builtins_iter),
+        (_orig.orig_builtins_enumerate, _RewindEnumerate),
+        (_orig.orig_weakref_finalize, _patched_weakref_finalize),
     ]
-    if _orig.orig_clock_gettime is not None:
-        pairs.append((_orig.orig_clock_gettime, _rewind_clock_gettime))
-    if _orig.orig_clock_gettime_ns is not None:
-        pairs.append((_orig.orig_clock_gettime_ns, _rewind_clock_gettime_ns))
-    if _orig.orig_asyncio_timeout is not None:
-        pairs.append((_orig.orig_asyncio_timeout, _patched_asyncio_timeout))
-    if _orig.orig_asyncio_timeout_at is not None:
-        pairs.append((_orig.orig_asyncio_timeout_at, _patched_asyncio_timeout_at))
-    if _orig.orig_asyncio_eager_task_factory is not None:
-        pairs.append((_orig.orig_asyncio_eager_task_factory, _patched_asyncio_eager_task_factory))
-    if _orig.orig_asyncio_tasks_eager_task_factory is not None:
-        pairs.append(
-            (_orig.orig_asyncio_tasks_eager_task_factory, _patched_asyncio_eager_task_factory)
-        )
-    if _orig.orig_asyncio_create_eager_task_factory is not None:
-        pairs.append(
-            (
-                _orig.orig_asyncio_create_eager_task_factory,
-                _patched_asyncio_create_eager_task_factory,
-            )
-        )
-    if _orig.orig_asyncio_tasks_create_eager_task_factory is not None:
-        pairs.append(
-            (
-                _orig.orig_asyncio_tasks_create_eager_task_factory,
-                _patched_asyncio_create_eager_task_factory,
-            )
-        )
-    if _ORIG_UUID7 is not None:
-        pairs.append((_ORIG_UUID7, _rewind_uuid7))
-    if _ORIG_SECRETS_RANDBITS is not None:
-        pairs.append((_ORIG_SECRETS_RANDBITS, _rewind_secrets_randbits))
+    optional_pairs: list[tuple[Any, Any]] = [
+        (_orig.orig_raw_RLock, _patched_raw_RLock),
+        (_orig.orig_c_SimpleQueue, RewindSimpleQueue),
+        (_orig.orig_sqlite3_connect, _patched_sqlite3_connect),
+        (_orig.orig_cf_yield_finished_futures, _patched_yield_finished_futures),
+        (_orig.orig_clock_gettime, _rewind_clock_gettime),
+        (_orig.orig_clock_gettime_ns, _rewind_clock_gettime_ns),
+        (_orig.orig_asyncio_timeout, _patched_asyncio_timeout),
+        (_orig.orig_asyncio_timeout_at, _patched_asyncio_timeout_at),
+        (_orig.orig_asyncio_cancel_all_tasks, _patched_asyncio_cancel_all_tasks),
+        (_orig.orig_asyncio_eager_task_factory, _patched_asyncio_eager_task_factory),
+        (_orig.orig_asyncio_tasks_eager_task_factory, _patched_asyncio_eager_task_factory),
+        (_orig.orig_asyncio_create_eager_task_factory, _patched_asyncio_create_eager_task_factory),
+        (
+            _orig.orig_asyncio_tasks_create_eager_task_factory,
+            _patched_asyncio_create_eager_task_factory,
+        ),
+        (_ORIG_UUID7, _rewind_uuid7),
+        (_ORIG_SECRETS_RANDBITS, _rewind_secrets_randbits),
+        (_ORIG_RANDOM_URANDOM, _rewind_os_urandom),
+        (_orig.orig_mp_spawnv_passfds, _patched_mp_spawnv_passfds),
+        (_orig.orig_process_cpu_count, _rewind_process_cpu_count),
+    ]
+    for orig_obj, patched_obj in optional_pairs:
+        if orig_obj is not None and patched_obj is not None:
+            pairs.append((orig_obj, patched_obj))
     for name, orig_rfn in _orig.orig_random_funcs.items():
         patched_rfn = _REWIND_RANDOM_FUNCS.get(name)
         if patched_rfn is not None:
             pairs.append((orig_rfn, patched_rfn))
+    return pairs
+
+
+def _build_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
     by_id: dict[int, tuple[Any, Any]] = {}
-    for orig_obj, patched_obj in pairs:
-        if orig_obj is not None and id(orig_obj) not in by_id:
+    for orig_obj, patched_obj in _iter_stdlib_alias_pairs():
+        if orig_obj is not None and patched_obj is not None and id(orig_obj) not in by_id:
             by_id[id(orig_obj)] = (orig_obj, patched_obj)
     return by_id
 
@@ -8250,12 +8317,20 @@ def _active_stdlib_rebind_map() -> dict[int, tuple[Any, Any]]:
 def _active_stdlib_reverse_map(
     rebind_by_id: dict[int, tuple[Any, Any]] | None = None,
 ) -> dict[int, tuple[Any, Any]]:
-    if rebind_by_id is None:
-        rebind_by_id = _active_stdlib_rebind_map()
+    active_map = _active_stdlib_rebind_map() if rebind_by_id is None else rebind_by_id
     reverse_by_id: dict[int, tuple[Any, Any]] = {}
-    for orig_obj, patched_obj in rebind_by_id.values():
+    for orig_obj, patched_obj in active_map.values():
+        if orig_obj is not None and patched_obj is not None:
+            reverse_by_id.setdefault(id(patched_obj), (patched_obj, orig_obj))
+    for orig_obj, patched_obj in _iter_stdlib_alias_pairs():
+        if orig_obj is None or patched_obj is None:
+            continue
+        if rebind_by_id is not None:
+            if orig_obj is _orig.orig_datetime and not _PATCHED_DATETIME:
+                continue
+            if orig_obj is _orig.orig_date and not _PATCHED_DATE:
+                continue
         reverse_by_id.setdefault(id(patched_obj), (patched_obj, orig_obj))
-    reverse_by_id.setdefault(id(_patched_io_open), (_patched_io_open, _orig.orig_io_open))
     return reverse_by_id
 
 

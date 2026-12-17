@@ -1659,7 +1659,7 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             totalTasks = outcomes.size,
             upToDateCount = outcomes.count { it.outcome == "UP-TO-DATE" },
             fromCacheCount = outcomes.count { it.outcome == "FROM-CACHE" },
-            skippedCount = outcomes.count { it.outcome == "SKIPPED" },
+            skippedCount = outcomes.count { it.outcome == "SKIPPED" || it.outcome == "NO-SOURCE" },
             executedCount = outcomes.count { it.outcome == "EXECUTED" },
             notUpToDateOnRerun = notUpToDate
         )

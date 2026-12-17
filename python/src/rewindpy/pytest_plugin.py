@@ -12,6 +12,7 @@ import os
 import random
 import re
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -31,7 +32,12 @@ from .capsule_v2 import (
     get_active_capsule_recorder,
     set_active_capsule_recorder,
 )
-from .detectors_sota import SotaRuntimeConfig, reset_sota_detectors, set_sota_config
+from .detectors_sota import (
+    SotaRuntimeConfig,
+    get_active_async_detectors,
+    reset_sota_detectors,
+    set_sota_config,
+)
 from .manifest import (
     TempPathTracker,
     capture_static_mutation_snapshot,
@@ -1581,6 +1587,7 @@ def _run_single_seed(
         or item.config.getoption("--rewind-check-state-leak")
     )
 
+    detect_async_leaks = bool(opts.get("detect_async_leaks", False))
     session = RewindSession(
         run_dir=run_dir,
         mode="run",
@@ -1635,6 +1642,7 @@ def _run_single_seed(
         fail_on_unmanaged=bool(opts["fail_on_unmanaged"]),
         sql_row_shuffle=bool(opts["sql_row_shuffle"]),
         detect_fs_case_mismatch=bool(opts["detect_fs_case_mismatch"]),
+        detect_async_leaks=detect_async_leaks,
         tz_chaos=bool(opts["tz_chaos"]),
         locale_chaos=bool(opts["locale_chaos"]),
         fs_chaos=bool(opts["fs_chaos"]),
@@ -1644,7 +1652,31 @@ def _run_single_seed(
         _state_leak_threads_only=True,
         _skip_static_mutation_hook=(getattr(item, "_rewind_static_snapshot", None) is not None),
     )
-    res = session.run(_wrapped_runtest)
+    global_async_hooks = bool(getattr(item.config, "_rewind_sota_async_hooks", False))
+    async_det = get_active_async_detectors() if detect_async_leaks else None
+    owns_asyncgen_hooks = False
+    owns_coro_tracking = False
+    if async_det is not None:
+        with async_det._lock:
+            already_asyncgen = bool(async_det._asyncgen_installed)
+            already_coro = async_det._prev_coro_depth is not None
+        try:
+            if not already_asyncgen:
+                async_det.install_asyncgen_hooks()
+                owns_asyncgen_hooks = not global_async_hooks
+            if not already_coro:
+                async_det.install_coroutine_tracking()
+                owns_coro_tracking = not global_async_hooks
+            elif sys.get_coroutine_origin_tracking_depth() <= 0:
+                async_det.install_coroutine_tracking()
+            res = session.run(_wrapped_runtest)
+        finally:
+            if owns_coro_tracking:
+                async_det.uninstall_coroutine_tracking()
+            if owns_asyncgen_hooks:
+                async_det.uninstall_asyncgen_hooks()
+    else:
+        res = session.run(_wrapped_runtest)
     if outcome_exc:
         raise outcome_exc[0]
     if res.status != "pass":

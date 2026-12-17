@@ -311,4 +311,95 @@ class RewindCcAuditorHonestyTest {
             )
         )
     }
+
+    @Test
+    fun `afGbn02 typed CC input snapshots treat matched files as exact matches even after file-to-dir mutation`(@TempDir tempDir: File) {
+        val rootDir = tempDir.canonicalFile
+        val project = org.gradle.testfixtures.ProjectBuilder.builder().withProjectDir(rootDir).build()
+        val usedFile = rootDir.resolve("src/used.txt").apply {
+            parentFile.mkdirs()
+            writeText("used")
+        }
+        val replacedInput = rootDir.resolve("src/became-dir").apply {
+            parentFile.mkdirs()
+            writeText("was-regular-file")
+        }
+        val allowedTarget = rootDir.resolve("src/allowed.txt").apply {
+            parentFile.mkdirs()
+            writeText("allowed")
+        }
+        val symInput = rootDir.resolve("src/link.txt").apply {
+            parentFile.mkdirs()
+        }
+        java.nio.file.Files.createSymbolicLink(symInput.toPath(), allowedTarget.toPath())
+
+        val task = project.tasks.register("ccMutateTask").get().apply {
+            inputs.files(usedFile, replacedInput, symInput)
+            doLast {}
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        val taskGraphProxy = java.lang.reflect.Proxy.newProxyInstance(
+            org.gradle.api.execution.TaskExecutionGraph::class.java.classLoader,
+            arrayOf(org.gradle.api.execution.TaskExecutionGraph::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getAllTasks" -> listOf(task)
+                "getDependencies" -> emptySet<org.gradle.api.Task>()
+                else -> emptySet<org.gradle.api.Task>()
+            }
+        } as org.gradle.api.execution.TaskExecutionGraph
+
+        val serializedJson = RewindHermeticityAuditor.captureSerializedTaskGraph(taskGraphProxy, rootDir)
+        val parsed = RewindHermeticityAuditor.parseSerializedTaskGraph(serializedJson)
+        val node = parsed.single()
+        assertTrue(node.capturedMatchedInputs.isNotEmpty(), "Expected serialized typed input snapshots")
+
+        // Mutate filesystem post-capture:
+        // 1) Replace regular matched input file with a directory containing an undeclared child.
+        assertTrue(replacedInput.delete())
+        assertTrue(replacedInput.mkdirs())
+        val spawnedSecret = replacedInput.resolve("secret-inside.txt").apply { writeText("secret") }
+        // 2) Replace secret target with symlink to allowed after observation (testing exact preserved path too).
+        val secretTarget = rootDir.resolve("src/secret-target.txt").apply { writeText("secret-2") }
+        java.nio.file.Files.delete(symInput.toPath())
+        java.nio.file.Files.createSymbolicLink(symInput.toPath(), secretTarget.toPath())
+
+        RewindTaskIoObserver.clear()
+        val capturedReads = try {
+            RewindTaskIoObserver.withTask(task.path) {
+                RewindTaskIoObserver.recordRead(usedFile.toPath())
+                RewindTaskIoObserver.recordRead(symInput.toPath())
+                RewindTaskIoObserver.recordRead(spawnedSecret.toPath())
+            }
+            RewindTaskIoObserver.observedInputs() to RewindTaskIoObserver.observedReadDirFlags()
+        } finally {
+            RewindTaskIoObserver.clear()
+        }
+
+        val findings = RewindHermeticityAuditor.analyzeSerializedUndeclaredInputs(
+            nodes = parsed,
+            rootDir = rootDir,
+            tracedFiles = capturedReads.first,
+            tracedEnv = emptyMap(),
+            tracedSysProps = emptyMap(),
+            taskOutcomes = mapOf(
+                task.path to RewindHermeticityAuditor.CacheTaskOutcome(
+                    taskPath = task.path,
+                    outcome = "EXECUTED",
+                    isIncremental = false,
+                    executionReasons = emptyList()
+                )
+            ),
+            tracedFileIsDir = capturedReads.second
+        )
+
+        val undeclared = findings.filter { it.kind == "undeclared_file_input" }.mapNotNull { it.inputPath }.toSet()
+        val unused = findings.filter { it.kind == "unused_declared_input" }.mapNotNull { it.inputPath }.toSet()
+        assertTrue("src/became-dir/secret-inside.txt" in undeclared, "Expected spawned child flagged: $findings")
+        assertTrue("src/secret-target.txt" in undeclared, "Expected retargeted symlink read flagged: $findings")
+        assertFalse("src/used.txt" in undeclared, "Used input must not be flagged: $findings")
+        assertTrue("src/became-dir" in unused, "File replaced by dir must remain unused_declared_input: $findings")
+        assertTrue("src/allowed.txt" in unused, "Original symlink target must remain unused_declared_input: $findings")
+    }
 }

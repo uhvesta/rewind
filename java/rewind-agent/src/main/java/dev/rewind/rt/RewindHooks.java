@@ -2520,8 +2520,34 @@ public final class RewindHooks {
     }
 
     public static void threadInterrupt(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (target instanceof RewindThread) {
+            // RewindThread.interrupt() notifies the scheduler itself when super.interrupt() is reached;
+            // a no-op subclass override that omits super.interrupt() must not trigger scheduler interrupt state.
+            target.interrupt();
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.isActive() ? RewindScheduler.current() : null;
+        if (sched == null) {
+            target.interrupt();
+            return;
+        }
+        if (!OVERRIDES_THREAD_INTERRUPT.get(target.getClass())) {
+            target.interrupt();
+            sched.onThreadInterrupted(target);
+            return;
+        }
+        boolean wasInterrupted = sched.isAdoptedOrExternalThreadInterruptedWithoutHb(target);
         target.interrupt();
-        if (!RewindScheduler.isActive()) {
+        if (wasInterrupted || sched.isAdoptedOrExternalThreadInterruptedWithoutHb(target)) {
+            sched.onThreadInterrupted(target);
+        }
+    }
+
+    public static void afterSuperThreadInterrupt(Thread target) {
+        if (target == null || target instanceof RewindThread || !RewindScheduler.isActive()) {
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -2529,6 +2555,18 @@ public final class RewindHooks {
             sched.onThreadInterrupted(target);
         }
     }
+
+    private static final ClassValue<Boolean> OVERRIDES_THREAD_INTERRUPT = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                Class<?> decl = cls.getMethod("interrupt").getDeclaringClass();
+                return decl != Thread.class && decl != RewindThread.class;
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return false;
+            }
+        }
+    };
 
     public static boolean threadInterrupted() {
         if (!RewindScheduler.isActive()) {
@@ -2542,12 +2580,42 @@ public final class RewindHooks {
         if (target == null) {
             throw new NullPointerException();
         }
-        if (!RewindScheduler.isActive()) {
+        if (!RewindScheduler.isActive() || OVERRIDES_THREAD_IS_INTERRUPTED.get(target.getClass())) {
             return target.isInterrupted();
         }
         RewindScheduler sched = RewindScheduler.current();
         return sched != null ? sched.isThreadInterrupted(target, false) : target.isInterrupted();
     }
+
+    public static boolean threadIsInterruptedSuper(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return rawThreadIsInterrupted(target);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.isThreadInterruptedSuper(target) : rawThreadIsInterrupted(target);
+    }
+
+    static boolean rawThreadIsInterrupted(Thread target) {
+        if (target instanceof RewindThread) {
+            return ((RewindThread) target).rewindRawIsInterrupted();
+        }
+        return target.isInterrupted();
+    }
+
+    private static final ClassValue<Boolean> OVERRIDES_THREAD_IS_INTERRUPTED = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                Class<?> decl = cls.getMethod("isInterrupted").getDeclaringClass();
+                return decl != Thread.class && decl != RewindThread.class;
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return false;
+            }
+        }
+    };
 
     public static boolean threadIsAlive(Thread target) {
         if (target == null) {
@@ -2596,6 +2664,27 @@ public final class RewindHooks {
         return sched != null ? sched.getThreadState(target) : target.getState();
     }
 
+    public static Thread.State threadGetStateSuper(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return rawThreadState(target);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.getThreadStateSuper(target) : rawThreadState(target);
+    }
+
+    static Thread.State rawThreadState(Thread target) {
+        if (target instanceof RewindThread) {
+            return ((RewindThread) target).rewindRawThreadState();
+        }
+        if (!OVERRIDES_THREAD_GET_STATE.get(target.getClass())) {
+            return target.getState();
+        }
+        return target.isAlive() ? Thread.State.RUNNABLE : Thread.State.NEW;
+    }
+
     static boolean overridesThreadGetState(Class<?> cls) {
         return cls != null && OVERRIDES_THREAD_GET_STATE.get(cls);
     }
@@ -2604,7 +2693,8 @@ public final class RewindHooks {
         @Override
         protected Boolean computeValue(Class<?> cls) {
             try {
-                return cls.getMethod("getState").getDeclaringClass() != Thread.class;
+                Class<?> decl = cls.getMethod("getState").getDeclaringClass();
+                return decl != Thread.class && decl != RewindThread.class;
             } catch (NoSuchMethodException | SecurityException ignored) {
                 return false;
             }
@@ -2621,6 +2711,28 @@ public final class RewindHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         return sched != null ? sched.getThreadId(target) : target.getId();
+    }
+
+    public static long threadGetIdSuper(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return realThreadId(target);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.getThreadId(target) : realThreadId(target);
+    }
+
+    public static boolean hasRawOrManagedThreadSuper(Thread target) {
+        if (target instanceof RewindThread) {
+            return true;
+        }
+        if (!RewindScheduler.isActive()) {
+            return false;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null && sched.isManagedThreadActive(target);
     }
 
     /**
@@ -2642,7 +2754,8 @@ public final class RewindHooks {
         @Override
         protected Boolean computeValue(Class<?> cls) {
             try {
-                return cls.getMethod("getId").getDeclaringClass() != Thread.class;
+                Class<?> decl = cls.getMethod("getId").getDeclaringClass();
+                return decl != Thread.class && decl != RewindThread.class;
             } catch (NoSuchMethodException | SecurityException ignored) {
                 return false;
             }
@@ -2673,6 +2786,9 @@ public final class RewindHooks {
             } catch (Throwable t) {
                 throw new IllegalStateException(t);
             }
+        }
+        if (target instanceof RewindThread) {
+            return ((RewindThread) target).rewindRawThreadId();
         }
         return target.getId();
     }

@@ -1379,7 +1379,13 @@ public final class RewindScheduler {
     private static RewindScheduler currentInstance = null;
 
     public static boolean isActive() {
-        return active && (FOREIGN_ASYNC_THREADS.get() == 0 || !inForeignAsyncWork());
+        if (!active) {
+            return false;
+        }
+        if (isInSchedulerInternal()) {
+            return false;
+        }
+        return FOREIGN_ASYNC_THREADS.get() == 0 || !inForeignAsyncWork();
     }
 
     // ---- A2:WARM-05: async work created by an earlier session runs as unmanaged foreign work ----
@@ -1389,6 +1395,105 @@ public final class RewindScheduler {
     /** Threads currently inside {@link #enterForeignAsyncWork}; 0 keeps {@link #isActive} a single extra read. */
     private static final AtomicInteger FOREIGN_ASYNC_THREADS = new AtomicInteger();
     private static final ThreadLocal<int[]> FOREIGN_ASYNC_DEPTH = new ThreadLocal<>();
+
+    /** Non-RewindThread subclasses currently inside scheduler-internal Condition.await() waits. */
+    private static final AtomicInteger SCHED_INTERNAL_THREADS = new AtomicInteger();
+    private static final ThreadLocal<int[]> SCHED_INTERNAL_DEPTH = new ThreadLocal<>();
+
+    private static boolean inSchedulerInternalTls() {
+        int[] d = SCHED_INTERNAL_DEPTH.get();
+        return d != null && d[0] > 0;
+    }
+
+    static boolean isInSchedulerInternal() {
+        Thread curr = Thread.currentThread();
+        if (curr instanceof RewindThread && ((RewindThread) curr).isInSchedulerInternal()) {
+            return true;
+        }
+        return SCHED_INTERNAL_THREADS.get() != 0 && inSchedulerInternalTls();
+    }
+
+    static void enterSchedulerInternal() {
+        Thread curr = Thread.currentThread();
+        if (curr instanceof RewindThread) {
+            ((RewindThread) curr).enterSchedulerInternal();
+            return;
+        }
+        if (curr.getClass() == Thread.class) {
+            return;
+        }
+        int[] d = SCHED_INTERNAL_DEPTH.get();
+        if (d == null) {
+            d = new int[1];
+            SCHED_INTERNAL_DEPTH.set(d);
+        }
+        if (d[0]++ == 0) {
+            SCHED_INTERNAL_THREADS.incrementAndGet();
+        }
+    }
+
+    static void exitSchedulerInternal() {
+        Thread curr = Thread.currentThread();
+        if (curr instanceof RewindThread) {
+            ((RewindThread) curr).exitSchedulerInternal();
+            return;
+        }
+        if (curr.getClass() == Thread.class) {
+            return;
+        }
+        int[] d = SCHED_INTERNAL_DEPTH.get();
+        if (d != null && d[0] > 0 && --d[0] == 0) {
+            SCHED_INTERNAL_DEPTH.remove();
+            SCHED_INTERNAL_THREADS.decrementAndGet();
+        }
+    }
+
+    private static void awaitSchedulerCondition(Condition cond) throws InterruptedException {
+        enterSchedulerInternal();
+        try {
+            cond.await();
+        } finally {
+            exitSchedulerInternal();
+        }
+    }
+
+    private static boolean awaitSchedulerCondition(Condition cond, long time, TimeUnit unit)
+            throws InterruptedException {
+        enterSchedulerInternal();
+        try {
+            return cond.await(time, unit);
+        } finally {
+            exitSchedulerInternal();
+        }
+    }
+
+    private static long awaitSchedulerConditionNanos(Condition cond, long nanos)
+            throws InterruptedException {
+        enterSchedulerInternal();
+        try {
+            return cond.awaitNanos(nanos);
+        } finally {
+            exitSchedulerInternal();
+        }
+    }
+
+    private static boolean rawIsInterrupted(Thread t) {
+        if (t == null) {
+            return false;
+        }
+        if (t instanceof RewindThread) {
+            return ((RewindThread) t).rewindRawIsInterrupted();
+        }
+        if (t.getClass() == Thread.class) {
+            return t.isInterrupted();
+        }
+        enterSchedulerInternal();
+        try {
+            return t.isInterrupted();
+        } finally {
+            exitSchedulerInternal();
+        }
+    }
 
     /** True while the current thread runs a task/callback created by a session other than the active one. */
     public static boolean inForeignAsyncWork() {
@@ -1494,7 +1599,7 @@ public final class RewindScheduler {
     }
 
     public static void touchHeartbeat() {
-        if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) {
+        if (isInSchedulerInternal() || (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork())) {
             return;
         }
         RewindScheduler sched = currentInstance;
@@ -1505,7 +1610,8 @@ public final class RewindScheduler {
 
     public static RewindScheduler current() {
         RewindScheduler s = currentInstance;
-        if (s != null && FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) {
+        if (s != null && (isInSchedulerInternal()
+                || (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()))) {
             return null;
         }
         return s;
@@ -2486,7 +2592,7 @@ public final class RewindScheduler {
 
         Thread mainThread = Thread.currentThread();
         for (Thread t : Thread.getAllStackTraces().keySet()) {
-            baselineThreadIds.add(t.getId());
+            baselineThreadIds.add(RewindHooks.realThreadId(t));
         }
         ThreadState t0 = new ThreadState(nextThreadId++, mainThread, schedLock.newCondition());
         t0.started = true;
@@ -2722,7 +2828,7 @@ public final class RewindScheduler {
                 return false;
             }
             Object infosObj = getThreadInfoWithMonitorsMethod.invoke(
-                    mxBean, new long[]{t.getId()}, Boolean.TRUE, Boolean.FALSE);
+                    mxBean, new long[]{RewindHooks.realThreadId(t)}, Boolean.TRUE, Boolean.FALSE);
             if (!(infosObj instanceof Object[])) {
                 return false;
             }
@@ -2767,7 +2873,7 @@ public final class RewindScheduler {
                 return false;
             }
             Object infosObj = getThreadInfoWithMonitorsMethod.invoke(
-                    mxBean, new long[]{t.getId()}, Boolean.TRUE, Boolean.FALSE);
+                    mxBean, new long[]{RewindHooks.realThreadId(t)}, Boolean.TRUE, Boolean.FALSE);
             if (!(infosObj instanceof Object[])) {
                 return false;
             }
@@ -2833,7 +2939,7 @@ public final class RewindScheduler {
     }
 
     private boolean tryHandTurnToMonitorOwner(ThreadState activeSt, Thread blockedTarget) {
-        long ownerJavaTid = getMonitorLockOwnerId(blockedTarget.getId());
+        long ownerJavaTid = getMonitorLockOwnerId(RewindHooks.realThreadId(blockedTarget));
         if (ownerJavaTid <= 0L) {
             return false;
         }
@@ -2845,7 +2951,7 @@ public final class RewindScheduler {
             }
             ThreadState ownerSt = null;
             for (ThreadState cand : threadsById.values()) {
-                if (!cand.exited && cand.javaThread.getId() == ownerJavaTid) {
+                if (!cand.exited && RewindHooks.realThreadId(cand.javaThread) == ownerJavaTid) {
                     ownerSt = cand;
                     break;
                 }
@@ -3418,6 +3524,9 @@ public final class RewindScheduler {
             }
             return adopted;
         }
+        if (st.waitingInScheduler || isInSchedulerInternal()) {
+            return null;
+        }
         if (st.yieldedByWatchdog && !aborted && !finished) {
             st.yieldedByWatchdog = false;
             waitForTurnLocked(st);
@@ -3435,17 +3544,18 @@ public final class RewindScheduler {
      * primitives instead of turning locks/sleeps/parks into no-ops.
      */
     public boolean shouldControlCurrentThread() {
-        if (!active || aborted || finished) {
+        if (!isActive() || aborted || finished) {
             return false;
         }
         Thread curr = Thread.currentThread();
         schedLock.lock();
         try {
-            if (!active || aborted || finished) {
+            if (!isActive() || aborted || finished) {
                 return false;
             }
-            if (threadMap.containsKey(curr)) {
-                return true;
+            ThreadState existing = threadMap.get(curr);
+            if (existing != null) {
+                return !existing.waitingInScheduler;
             }
             String name = curr.getName();
             if (isJvmInternalThreadObj(curr)
@@ -4106,7 +4216,7 @@ public final class RewindScheduler {
     }
 
     public void onObservationPoint(String loc, String detail) {
-        if (!active) {
+        if (!isActive()) {
             return;
         }
         if (canFastSkipSingleThreadStep()) {
@@ -5298,14 +5408,14 @@ public final class RewindScheduler {
     }
 
     public void onNonThreadSafeCollectionAccess(Object target, boolean isWrite, String loc) {
-        if (target == null || !active || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
+        if (target == null || !isActive() || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
             return;
         }
         onFieldAccess(target, target.getClass().getName(), "$content", isWrite, false, loc);
     }
 
     public boolean beginUnsafeCollectionMutation(Object target, String op, String loc) {
-        if (target == null || !active || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
+        if (target == null || !isActive() || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
             return false;
         }
         schedLock.lock();
@@ -5386,7 +5496,7 @@ public final class RewindScheduler {
     }
 
     public void recordParallelStreamUnsafeMutation(Object target, String op, String loc, long beforeEpoch) {
-        if (target == null || !active || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
+        if (target == null || !isActive() || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
             return;
         }
         schedLock.lock();
@@ -5434,7 +5544,7 @@ public final class RewindScheduler {
     }
 
     public void onArrayAccess(Object arrayRef, int index, boolean isWrite, String loc) {
-        if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || arrayRef == null) {
+        if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || arrayRef == null) {
             return;
         }
         if (canFastSkipSingleThreadFieldAccess()) {
@@ -5501,7 +5611,7 @@ public final class RewindScheduler {
     }
 
     public void onSurgicalPoint(String siteKey, int roleCode) {
-        if (!active) {
+        if (!isActive()) {
             return;
         }
         String safeKey = siteKey != null ? siteKey : "";
@@ -7410,7 +7520,7 @@ public final class RewindScheduler {
             ThreadState waiter = queue.get(i);
             if (waiter.exited || waiter.status != ThreadStatus.BLOCKED) {
                 queue.remove(i);
-            } else if (waiter.interruptibleWait && waiter.javaThread.isInterrupted()) {
+            } else if (waiter.interruptibleWait && isWaiterInterruptedLocked(waiter)) {
                 queue.remove(i);
                 wakeWaiterLocked(waiter, false);
             }
@@ -7427,6 +7537,14 @@ public final class RewindScheduler {
             recordWakeupTargetLocked(waiter);
         }
         pendingWakeupHandoff = true;
+    }
+
+    private static boolean isWaiterInterruptedLocked(ThreadState waiter) {
+        if (waiter == null || waiter.javaThread == null) {
+            return false;
+        }
+        boolean raw = rawIsInterrupted(waiter.javaThread);
+        return raw || (!waiter.exited && waiter.schedulerClearedInterrupt);
     }
 
     /** Returns {@code false} (without waiting) when the current thread is not managed by the active session. */
@@ -8252,7 +8370,7 @@ public final class RewindScheduler {
                 && !aborted
                 && !finished) {
             try {
-                externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+                awaitSchedulerCondition(externalIoCond, 1L, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {
                 if (aborted || finished) {
                     break;
@@ -8307,7 +8425,7 @@ public final class RewindScheduler {
                 && !aborted
                 && !finished) {
             try {
-                externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+                awaitSchedulerCondition(externalIoCond, 1L, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {
                 if (aborted || finished) {
                     break;
@@ -9012,7 +9130,7 @@ public final class RewindScheduler {
             while (activeTid != me.id && !aborted && !finished) {
                 me.waitingInScheduler = true;
                 try {
-                    me.turnCond.await();
+                    awaitSchedulerCondition(me.turnCond);
                 } catch (InterruptedException e) {
                     if (aborted || finished) {
                         break;
@@ -9537,11 +9655,59 @@ public final class RewindScheduler {
             }
             ThreadState st = threadMap.get(target);
             ThreadState me = threadMap.get(Thread.currentThread());
-            boolean was = target.isInterrupted() || (st != null && !st.exited && st.schedulerClearedInterrupt);
+            boolean raw = rawIsInterrupted(target);
+            boolean was = raw || (st != null && !st.exited && st.schedulerClearedInterrupt);
             if (was && st != null && st.interruptHb != null && me != null) {
                 me.hbClock = vcMerge(me.hbClock, st.interruptHb);
             }
             return was;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public boolean isThreadInterruptedSuper(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!isActive()) {
+            return RewindHooks.rawThreadIsInterrupted(target);
+        }
+        return isThreadInterrupted(target, false);
+    }
+
+    public boolean isAdoptedOrExternalThreadInterruptedWithoutHb(Thread target) {
+        if (target == null) {
+            return false;
+        }
+        if (rawIsInterrupted(target)) {
+            return true;
+        }
+        if (hasPendingSchedulerInterrupt(target)) {
+            return true;
+        }
+        if (!active) {
+            return false;
+        }
+        schedLock.lock();
+        try {
+            ThreadState st = threadMap.get(target);
+            return st != null && !st.exited && st.schedulerClearedInterrupt;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public boolean isManagedThreadActive(Thread target) {
+        if (!active || target == null || aborted || finished) {
+            return false;
+        }
+        schedLock.lock();
+        try {
+            if (aborted || finished) {
+                return false;
+            }
+            return threadMap.get(target) != null;
         } finally {
             schedLock.unlock();
         }
@@ -9685,14 +9851,14 @@ public final class RewindScheduler {
                 waitForTurnLocked(me);
                 checkAbortedLocked();
             }
-            if (interruptible && Thread.currentThread().isInterrupted()) {
+            if (interruptible && rawIsInterrupted(Thread.currentThread())) {
                 throw new InterruptedException();
             }
             long deadline = timeoutNs > 0L ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
             while (!safeEvalIoReady(ready)) {
                 if (finished) return true;
                 checkAbortedLocked();
-                if (interruptible && Thread.currentThread().isInterrupted()) {
+                if (interruptible && rawIsInterrupted(Thread.currentThread())) {
                     throw new InterruptedException();
                 }
                 if (timeoutNs > 0L && virtualTimeNs >= deadline) return false;
@@ -9716,7 +9882,7 @@ public final class RewindScheduler {
                     me.ioReadyPredicate = null;
                     me.selectorWaitState = null;
                 }
-                if (interruptible && Thread.currentThread().isInterrupted()) {
+                if (interruptible && rawIsInterrupted(Thread.currentThread())) {
                     throw new InterruptedException();
                 }
             }
@@ -10111,7 +10277,7 @@ public final class RewindScheduler {
                 checkAbortedLocked();
                 parkedState = me;
                 me.parkBlocker = blocker;
-                if (Thread.currentThread().isInterrupted() || me.schedulerClearedInterrupt) {
+                if (rawIsInterrupted(Thread.currentThread()) || me.schedulerClearedInterrupt) {
                     if (me.unparkPermit) {
                         me.unparkPermit = false;
                         if (me.unparkHb != null) {
@@ -10174,7 +10340,7 @@ public final class RewindScheduler {
                 me.consecutiveSpuriousWakeups = 0;
                 if (shouldInjectInterruptChaosLocked(me, "park:" + me.tid, loc)) {
                     me.spuriousWakeupDeadlineNs = 0L;
-                    if (!Thread.currentThread().isInterrupted()) {
+                    if (!rawIsInterrupted(Thread.currentThread())) {
                         abortInterruptedThreads.add(Thread.currentThread());
                     }
                     Thread.currentThread().interrupt();
@@ -10486,11 +10652,21 @@ public final class RewindScheduler {
         if (!active || RewindHooks.overridesThreadGetState(target.getClass())) {
             return target.getState();
         }
+        return getThreadStateSuper(target);
+    }
+
+    public Thread.State getThreadStateSuper(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!active) {
+            return RewindHooks.rawThreadState(target);
+        }
         schedLock.lock();
         try {
             ThreadState st = threadMap.get(target);
             if (st == null) {
-                return target.getState();
+                return RewindHooks.rawThreadState(target);
             }
             if (target != Thread.currentThread() && !st.exited && st.status != ThreadStatus.EXITED) {
                 ThreadState me = threadMap.get(Thread.currentThread());
@@ -10504,7 +10680,7 @@ public final class RewindScheduler {
                     yieldPointLocked(me, EventKind.STEP, OP_CUSTOM, "thread.getState", "", st.tid, "",
                             ScheduleCodec.KIND_YIELD, false);
                     if (aborted || finished) {
-                        return target.getState();
+                        return RewindHooks.rawThreadState(target);
                     }
                 }
             }
@@ -10629,7 +10805,7 @@ public final class RewindScheduler {
         RewindIoReactor.onSelectorWaitStart(this);
         try {
             while (!aborted && !finished && sel.isOpen()) {
-                if (Thread.currentThread().isInterrupted()) {
+                if (rawIsInterrupted(Thread.currentThread())) {
                     return 0;
                 }
                 if (RewindIoReactor.isSelectorModelReady(this, sel)) {
@@ -10646,7 +10822,7 @@ public final class RewindScheduler {
                     }
                     long lagDeadline = System.nanoTime() + 20_000_000L;
                     while (System.nanoTime() < lagDeadline && !aborted && !finished && sel.isOpen()) {
-                        if (Thread.currentThread().isInterrupted()) {
+                        if (rawIsInterrupted(Thread.currentThread())) {
                             return 0;
                         }
                         if (RewindHooks.consumeSelectorWakeup(sel)) {
@@ -10997,7 +11173,7 @@ public final class RewindScheduler {
                         break;
                     }
                     try {
-                        externalIoCond.awaitNanos(Math.min(remainingNs, 2_000_000L));
+                        awaitSchedulerConditionNanos(externalIoCond, Math.min(remainingNs, 2_000_000L));
                     } catch (InterruptedException ignored) {
                         break;
                     }
@@ -11712,7 +11888,7 @@ public final class RewindScheduler {
                             && !RewindExecutor.isIdleWorker(ts.javaThread)
                             && !RewindAsyncBoundary.isIdleExternalWorker(ts.javaThread)
                             && !ts.idleInExternalPool) {
-                        out.putIfAbsent(ts.javaThread.getId(), name != null ? name : "");
+                        out.putIfAbsent(RewindHooks.realThreadId(ts.javaThread), name != null ? name : "");
                     }
                 }
             }
@@ -13579,10 +13755,10 @@ public final class RewindScheduler {
             me.waitingInScheduler = true;
             try {
                 if (config.unmanagedBlockMs <= 0 && !adoptedThreads.isEmpty()) {
-                    me.turnCond.await(5L, TimeUnit.MILLISECONDS);
+                    awaitSchedulerCondition(me.turnCond, 5L, TimeUnit.MILLISECONDS);
                     reapDeadAdoptedThreadsLocked();
                 } else {
-                    me.turnCond.await();
+                    awaitSchedulerCondition(me.turnCond);
                 }
             } catch (InterruptedException e) {
                 if (aborted || finished) {
@@ -13807,7 +13983,7 @@ public final class RewindScheduler {
                 while ((target == null || target.status == ThreadStatus.BLOCKED) && !aborted && !finished) {
                     startPendingExternalIoTasksLocked();
                     try {
-                        externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+                        awaitSchedulerCondition(externalIoCond, 1L, TimeUnit.MILLISECONDS);
                     } catch (InterruptedException ignored) {
                         if (aborted || finished) {
                             break;
@@ -13862,7 +14038,7 @@ public final class RewindScheduler {
             long untilNs = System.nanoTime() + Math.min(config.unmanagedBlockMs > 0L ? config.unmanagedBlockMs : 250L, 250L) * 1_000_000L;
             while (runnable.isEmpty() && pendingExternalAsyncTasks > 0 && !aborted && !finished && System.nanoTime() - untilNs < 0L) {
                 try {
-                    externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+                    awaitSchedulerCondition(externalIoCond, 1L, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException ignored) {
                     if (aborted || finished) {
                         break;
@@ -13905,7 +14081,7 @@ public final class RewindScheduler {
                         && !finished) {
                     startPendingExternalIoTasksLocked();
                     try {
-                        externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+                        awaitSchedulerCondition(externalIoCond, 1L, TimeUnit.MILLISECONDS);
                     } catch (InterruptedException ignored) {
                         if (aborted || finished) {
                             break;
@@ -15167,7 +15343,8 @@ public final class RewindScheduler {
                         }
                         abortSupervisorPhase = 3;
                         for (Thread t : owned) {
-                            if (!t.isInterrupted()) {
+                            boolean wasInterrupted = rawIsInterrupted(t);
+                            if (!wasInterrupted) {
                                 abortInterruptedThreads.add(t); // R2: endSession clears only a flag we set
                             }
                             t.interrupt();
@@ -15195,7 +15372,7 @@ public final class RewindScheduler {
             }
             StackTraceElement[] st = t.getStackTrace();
             if (stuck.length() > 0) stuck.append(", ");
-            stuck.append(t.getName()).append(" (").append(t.getState());
+            stuck.append(t.getName()).append(" (").append(RewindHooks.rawThreadState(t));
             if (st.length > 0) stuck.append(" at ").append(st[0]);
             stuck.append(')');
         }
@@ -15501,7 +15678,7 @@ public final class RewindScheduler {
             if (t == null || !t.isAlive()) {
                 continue;
             }
-            if (baselineThreadIds.contains(t.getId()) || threadMap.containsKey(t)) {
+            if (baselineThreadIds.contains(RewindHooks.realThreadId(t)) || threadMap.containsKey(t)) {
                 continue;
             }
             if (isExemptThreadAtSessionEnd(t, entry.getValue())) {
@@ -16182,7 +16359,7 @@ public final class RewindScheduler {
                 }
             }
             List<String> busyAdopted = adoptedStillInTask(adoptedInTask);
-            while (!busyAdopted.isEmpty() && System.nanoTime() < deadlineNs && !Thread.currentThread().isInterrupted()) {
+            while (!busyAdopted.isEmpty() && System.nanoTime() < deadlineNs && !rawIsInterrupted(Thread.currentThread())) {
                 java.util.concurrent.locks.LockSupport.parkNanos(Math.min(2_000_000L, Math.max(0L, deadlineNs - System.nanoTime())));
                 busyAdopted = adoptedStillInTask(adoptedInTask);
             }

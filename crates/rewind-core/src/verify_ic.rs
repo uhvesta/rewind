@@ -6281,12 +6281,29 @@ where
     })
     .context("incremental Gradle build invocation failed")?;
 
+    let inc_runtime_layout = if !explicit_mode {
+        inc_runtime_layout_paths.as_ref().and_then(
+            |(root_map, nested_map, task_dests_map)| {
+                parse_runtime_project_dirs_files(
+                    inc_guard.path(),
+                    root_map,
+                    nested_map,
+                    task_dests_map,
+                )
+            },
+        )
+    } else {
+        None
+    };
+
     // Run 2 (Clean): copy project into an isolated TempDirGuard and run with --rerun-tasks --no-build-cache.
     let clean_guard = TempDirGuard::new("verify-ic-clean")?;
     let mut clean_skip_dirs = explicit_class_dirs.clone();
     if !explicit_mode {
         // Also exclude `<projectDir>/build` for subprojects declared in `settings.gradle[.kts]`
-        // even if they rely on root `subprojects { ... }` without a local `build.gradle[.kts]`.
+        // even if they rely on root `subprojects { ... }` without a local `build.gradle[.kts]`,
+        // plus any runtime-discovered project `build/` directories and validated in-project
+        // custom compiler destinations from the incremental run (e.g. `out/generated-classes`).
         let pre_layout = parse_gradle_settings_layout(&cfg.project_dir);
         for dir_parts in pre_layout
             .project_to_dir
@@ -6296,6 +6313,28 @@ where
             let build_dir = join_rel_parts(Path::new(""), dir_parts).join("build");
             if !clean_skip_dirs.contains(&build_dir) {
                 clean_skip_dirs.push(build_dir);
+            }
+        }
+        if let Some(inc_rt) = inc_runtime_layout.as_ref() {
+            for dir_parts in inc_rt
+                .project_to_dir
+                .values()
+                .chain(inc_rt.nested_project_to_dir.values())
+            {
+                let build_dir = join_rel_parts(Path::new(""), dir_parts).join("build");
+                if !clean_skip_dirs.contains(&build_dir) {
+                    clean_skip_dirs.push(build_dir);
+                }
+            }
+            for td in inc_rt.task_dests.values() {
+                if !td.is_compiler {
+                    continue;
+                }
+                if let RuntimeTaskDestKind::InsideRoot { rel, .. } = &td.dest {
+                    if !rel.as_os_str().is_empty() && !clean_skip_dirs.contains(rel) {
+                        clean_skip_dirs.push(rel.clone());
+                    }
+                }
             }
         }
     }
@@ -6328,16 +6367,6 @@ where
     .context("clean Gradle build invocation failed")?;
 
     let effective = if !explicit_mode {
-        let inc_runtime_layout = inc_runtime_layout_paths.as_ref().and_then(
-            |(root_map, nested_map, task_dests_map)| {
-                parse_runtime_project_dirs_files(
-                    inc_guard.path(),
-                    root_map,
-                    nested_map,
-                    task_dests_map,
-                )
-            },
-        );
         let clean_runtime_layout = runtime_layout_paths.as_ref().and_then(
             |(root_map, nested_map, task_dests_map)| {
                 parse_runtime_project_dirs_files(
@@ -11699,5 +11728,161 @@ mod tests {
             "{}",
             rep_outcome_diverge.verdict_reason
         );
+    }
+
+    #[test]
+    fn af_stat_01_excludes_incremental_custom_compiler_dests_before_clean_copy() {
+        let current_bytes = build_sample_class(false, 10, 42, "current", "()V", &[], None);
+        let stale_deleted_bytes =
+            build_sample_class(false, 10, 99, "deletedMethod", "()V", &[], None);
+
+        let extract_init_targets = |inv: &GradleInvocation| -> Option<(PathBuf, PathBuf)> {
+            let pos = inv.args.iter().position(|a| a == "--init-script")?;
+            let script = fs::read_to_string(&inv.args[pos + 1]).unwrap();
+            let root_marker = "new File(isRoot ? '";
+            let r_start = script.find(root_marker).unwrap() + root_marker.len();
+            let r_end = script[r_start..].find('\'').unwrap() + r_start;
+            let dest_marker = "def destTarget = new File('";
+            let d_start = script.find(dest_marker).unwrap() + dest_marker.len();
+            let d_end = script[d_start..].find('\'').unwrap() + d_start;
+            Some((
+                PathBuf::from(&script[r_start..r_end]),
+                PathBuf::from(&script[d_start..d_end]),
+            ))
+        };
+        let write_class = |base: &Path, rel: &str, bytes: &[u8]| {
+            let p = base.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        };
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle"), "rootProject.name = 'af01'\n").unwrap();
+        fs::write(proj.path().join("build.gradle"), "// custom compiler dest\n").unwrap();
+        // Pre-existing classes in custom non-`build/` destination `out/generated-classes`,
+        // including an orphaned class `Deleted.class` left behind by incremental compilation.
+        write_class(
+            proj.path(),
+            "out/generated-classes/com/acme/Current.class",
+            &current_bytes,
+        );
+        write_class(
+            proj.path(),
+            "out/generated-classes/com/acme/Deleted.class",
+            &stale_deleted_bytes,
+        );
+
+        let cfg = VerifyIcConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            ..Default::default()
+        };
+
+        // 1. Incremental run outputs `out/generated-classes` (including stale `Deleted.class`).
+        //    Clean copy MUST exclude `out/generated-classes` before running clean `:compileJava`
+        //    so `Deleted.class` is NOT inherited into clean workspace and Diverged is reported!
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv).unwrap();
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            fs::write(root_out, format!(":\t{}\n", inv.work_dir.display()))?;
+            fs::write(
+                dests_out,
+                format!(
+                    ":compileJava\t{}\t1\n",
+                    inv.work_dir.join("out/generated-classes").display()
+                ),
+            )?;
+            let is_clean = inv.args.iter().any(|a| a == "--rerun-tasks");
+            if is_clean {
+                assert!(
+                    !inv.work_dir.join("out/generated-classes").exists(),
+                    "clean workspace copy must exclude incremental custom compiler dest out/generated-classes"
+                );
+                write_class(
+                    &inv.work_dir,
+                    "out/generated-classes/com/acme/Current.class",
+                    &current_bytes,
+                );
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(report.verdict, IcVerdict::Diverged, "{report:?}");
+        assert!(!report.clean_matches_incremental);
+        assert_eq!(
+            report.findings[0].relative_class_path,
+            "out/generated-classes/com/acme/Deleted.class"
+        );
+
+        // 2. When incremental also only has `Current.class`, excluding `out/generated-classes` from
+        //    clean copy and reconciling independently captured clean metadata passes Match cleanly.
+        fs::remove_file(proj.path().join("out/generated-classes/com/acme/Deleted.class")).unwrap();
+        let clean_match = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv).unwrap();
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            fs::write(root_out, format!(":\t{}\n", inv.work_dir.display()))?;
+            fs::write(
+                dests_out,
+                format!(
+                    ":compileJava\t{}\t1\n",
+                    inv.work_dir.join("out/generated-classes").display()
+                ),
+            )?;
+            let is_clean = inv.args.iter().any(|a| a == "--rerun-tasks");
+            if is_clean {
+                assert!(!inv.work_dir.join("out/generated-classes").exists());
+                write_class(
+                    &inv.work_dir,
+                    "out/generated-classes/com/acme/Current.class",
+                    &current_bytes,
+                );
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(clean_match.verdict, IcVerdict::Match, "{clean_match:?}");
+
+        // 3. When incremental destination was `out/generated-classes` and clean destination
+        //    diverges to `out/clean-classes`, clean copy still excluded `out/generated-classes`
+        //    AND independent clean reconciliation still flags Inconclusive.
+        let diverged_dests = verify_incremental_compilation_with(&cfg, |inv| {
+            let (root_out, dests_out) = extract_init_targets(inv).unwrap();
+            fs::create_dir_all(root_out.parent().unwrap())?;
+            fs::write(root_out, format!(":\t{}\n", inv.work_dir.display()))?;
+            let is_clean = inv.args.iter().any(|a| a == "--rerun-tasks");
+            let dest_rel = if is_clean {
+                assert!(!inv.work_dir.join("out/generated-classes").exists());
+                write_class(
+                    &inv.work_dir,
+                    "out/clean-classes/com/acme/Current.class",
+                    &current_bytes,
+                );
+                "out/clean-classes"
+            } else {
+                "out/generated-classes"
+            };
+            fs::write(
+                dests_out,
+                format!(":compileJava\t{}\t1\n", inv.work_dir.join(dest_rel).display()),
+            )?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :compileJava\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(diverged_dests.verdict, IcVerdict::Inconclusive);
+        assert!(diverged_dests.verdict_reason.contains("out/generated-classes"));
+        assert!(diverged_dests.verdict_reason.contains("out/clean-classes"));
     }
 }

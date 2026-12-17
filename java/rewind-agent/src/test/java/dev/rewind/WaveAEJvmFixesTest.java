@@ -529,7 +529,30 @@ public class WaveAEJvmFixesTest {
                     case "dq": q = new RewindDelayQueue<>(); break;
                     case "ltq": q = new RewindLinkedTransferQueue<>(); break;
                     case "stpe":
-                        stpe = new RewindScheduledThreadPoolExecutor(1);
+                        stpe = new RewindScheduledThreadPoolExecutor(1) {
+                            @Override
+                            protected <V> java.util.concurrent.RunnableScheduledFuture<V> decorateTask(
+                                    Runnable runnable, java.util.concurrent.RunnableScheduledFuture<V> task) {
+                                if (!(runnable instanceof StpeOverlayItem)) {
+                                    return task;
+                                }
+                                return new java.util.concurrent.RunnableScheduledFuture<V>() {
+                                    @Override public boolean isPeriodic() { return task.isPeriodic(); }
+                                    @Override public long getDelay(TimeUnit unit) { return task.getDelay(unit); }
+                                    @Override public int compareTo(Delayed o) { return task.compareTo(o); }
+                                    @Override public void run() { task.run(); }
+                                    @Override public boolean cancel(boolean mayInterrupt) { return task.cancel(mayInterrupt); }
+                                    @Override public boolean isCancelled() { return task.isCancelled(); }
+                                    @Override public boolean isDone() { return task.isDone(); }
+                                    @Override public V get() throws InterruptedException, java.util.concurrent.ExecutionException { return task.get(); }
+                                    @Override public V get(long timeout, TimeUnit unit)
+                                            throws InterruptedException, java.util.concurrent.ExecutionException, java.util.concurrent.TimeoutException {
+                                        return task.get(timeout, unit);
+                                    }
+                                    @Override public boolean equals(Object obj) { return runnable.equals(obj); }
+                                };
+                            }
+                        };
                         stpe.execute(() -> {
                             stpeIn.countDown();
                             try {

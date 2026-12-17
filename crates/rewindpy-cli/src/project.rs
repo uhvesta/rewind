@@ -1533,11 +1533,38 @@ fn merge_tool_config(pkg: RewindPyToolConfig, ws: RewindPyToolConfig) -> RewindP
     }
 }
 
+pub use rewind_core::hash::ExternalScriptImportDir;
+
+/// Resolve the effective external `script.parent()` import directory prepended to `sys.path`
+/// by `rewindpy.worker` for non-module, non-directory `script` targets when it is not already
+/// covered by `project_root`'s Python directory walk.
+pub fn resolve_external_script_import_dir(
+    project_root: &Path,
+    target: &str,
+    target_kind: &str,
+) -> ExternalScriptImportDir {
+    rewind_core::hash::resolve_external_python_script_import_dir(
+        project_root,
+        target,
+        Some(target_kind),
+    )
+}
+
 pub fn discover_project_in(
     start_dir: &Path,
     cli_python: Option<&Path>,
     cli_venv: Option<&Path>,
     target_hint: Option<&str>,
+) -> Result<DiscoveredPyProject> {
+    discover_project_in_with_runner(start_dir, cli_python, cli_venv, target_hint, RunnerMode::Auto)
+}
+
+pub fn discover_project_in_with_runner(
+    start_dir: &Path,
+    cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
+    target_hint: Option<&str>,
+    runner_mode: RunnerMode,
 ) -> Result<DiscoveredPyProject> {
     let (package_root, workspace_root) = resolve_monorepo_roots(start_dir, target_hint);
     let pkg_pyproject = package_root.join("pyproject.toml");
@@ -1566,11 +1593,40 @@ pub fn discover_project_in(
     )?;
     let (python_version, has_rewindpy) = query_python_version_and_rewindpy(&python_exe)?;
 
-    let (mut pythonpath_entries, workspace_input_roots) =
+    let (mut pythonpath_entries, mut workspace_input_roots) =
         derive_pythonpath_and_workspace_roots(&package_root, &workspace_root);
     if !has_rewindpy {
         if let Some(repo_py_src) = find_repo_python_src(&package_root) {
             push_unique(&mut pythonpath_entries, repo_py_src);
+        }
+    }
+
+    if let Some(raw_hint) = target_hint.or(tool_config.target.as_deref()) {
+        let trimmed = raw_hint.trim();
+        if !trimmed.is_empty() {
+            let direct_part = file_part(trimmed);
+            let effective_target = if package_root.join(direct_part).exists() {
+                trimmed.to_string()
+            } else if start_dir != package_root && start_dir.join(direct_part).exists() {
+                let resolved = resolve_target_tokens_for_project(
+                    &package_root,
+                    start_dir,
+                    &[trimmed.to_string()],
+                );
+                resolved.into_iter().next().unwrap_or_else(|| trimmed.to_string())
+            } else {
+                let raw_tokens = split_cli_tokens(trimmed);
+                let resolved_tokens =
+                    resolve_target_tokens_for_project(&package_root, start_dir, &raw_tokens);
+                resolved_tokens.join(" ")
+            };
+            let kind =
+                classify_target_kind(runner_mode, &tool_config, &package_root, &effective_target);
+            if let ExternalScriptImportDir::Dir(script_dir) =
+                resolve_external_script_import_dir(&package_root, &effective_target, &kind)
+            {
+                push_unique(&mut workspace_input_roots, script_dir);
+            }
         }
     }
 
@@ -2540,6 +2596,60 @@ pythonpath = ../ext_ignored
         assert!(
             !ws_roots.contains(&base.join("missing_opt_dir")),
             "non-existent pythonpath entry must not be added: {ws_roots:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn af_rust_04_discovers_external_script_import_dir_without_polluting_pythonpath() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = make_temp_dir("af-rust-04-script-import");
+        let proj = base.join("proj");
+        let ext = base.join("outside_scripts");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let script = ext.join("run_job.py");
+        fs::write(&script, "print('ok')\n").unwrap();
+
+        let fake_py = base.join("python3");
+        fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_py, perms).unwrap();
+
+        let discovered = discover_project_in(
+            &proj,
+            Some(&fake_py),
+            None,
+            Some(script.to_str().unwrap()),
+        )
+        .unwrap();
+        let ext_canon = fs::canonicalize(&ext).unwrap();
+        assert!(
+            discovered.workspace_input_roots.contains(&ext_canon),
+            "workspace_input_roots should include external script parent: {:?}",
+            discovered.workspace_input_roots
+        );
+        assert!(
+            !discovered.pythonpath_entries.contains(&ext_canon),
+            "pythonpath_entries must not pollute PYTHONPATH with script.parent(): {:?}",
+            discovered.pythonpath_entries
+        );
+
+        let discovered_pytest = discover_project_in_with_runner(
+            &proj,
+            Some(&fake_py),
+            None,
+            Some(script.to_str().unwrap()),
+            RunnerMode::Pytest,
+        )
+        .unwrap();
+        assert!(
+            !discovered_pytest.workspace_input_roots.contains(&ext_canon),
+            "RunnerMode::Pytest should not treat script as script import dir"
         );
 
         let _ = fs::remove_dir_all(&base);

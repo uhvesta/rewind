@@ -1128,12 +1128,48 @@ fn copy_file_cow_writable(src: &Path, dst: &Path) -> Result<()> {
     ensure_owner_writable(dst)
 }
 
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        suffix.push(name);
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+    }
+    let mut base = fs::canonicalize(&existing).unwrap_or(existing);
+    for seg in suffix.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+fn ensure_canonical_disjoint(src: &Path, dst: &Path, context: &str) -> Result<()> {
+    let canon_src = canonicalize_existing_prefix(src);
+    let canon_dst = canonicalize_existing_prefix(dst);
+    if canon_dst == canon_src
+        || canon_dst.starts_with(&canon_src)
+        || canon_src.starts_with(&canon_dst)
+    {
+        bail!(
+            "refusing {context}: canonical source '{}' and destination '{}' contain each other",
+            canon_src.display(),
+            canon_dst.display()
+        );
+    }
+    Ok(())
+}
+
 fn copy_dir_private(
     src_dir: &Path,
     dst_dir: &Path,
     active_ancestors: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let canon_src = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    ensure_canonical_disjoint(&canon_src, dst_dir, "recursive directory staging")?;
     if !active_ancestors.insert(canon_src.clone()) {
         return Ok(());
     }
@@ -1229,6 +1265,8 @@ fn stage_private_copy(
     }
 
     let resolved_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    ensure_canonical_disjoint(&resolved_src, canonical_sandbox, "sandbox staging")?;
+    ensure_canonical_disjoint(&resolved_src, &dst, "sandbox destination staging")?;
     if resolved_src.is_dir() || fs::metadata(src).is_ok_and(|m| m.is_dir()) {
         if !allow_dir {
             bail!(
@@ -1650,6 +1688,7 @@ fn populate_empty_input_dirs(
             continue;
         }
         let real_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        ensure_canonical_disjoint(&real_src, canonical_sandbox, "empty input directory staging")?;
         let mut targets_to_stage = vec![rel.clone()];
         if real_src != src {
             if let Ok(target_rel) = real_src.strip_prefix(canonical_project) {
@@ -3251,15 +3290,105 @@ struct StagedVerifySandbox {
     allowlisted_entries: BTreeMap<PathBuf, AllowlistEntryKind>,
 }
 
+fn collect_canonical_staged_source_dirs(
+    project_dir: &Path,
+    canonical_project: &Path,
+    manifest_ctx: &TaskManifestContext,
+    extra_allowed_paths: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![canonical_project.to_path_buf()];
+    let raw_entries = manifest_ctx
+        .declared_input_dirs
+        .iter()
+        .map(|s| s.as_str())
+        .chain(manifest_ctx.upstream_output_dirs.iter().map(|s| s.as_str()))
+        .chain(manifest_ctx.empty_input_dirs.iter().map(|s| s.as_str()))
+        .map(str::to_string)
+        .chain(
+            extra_allowed_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
+    for raw in raw_entries {
+        let Some(rel) = to_project_relative(project_dir, canonical_project, &raw)? else {
+            continue;
+        };
+        let candidate = canonical_project.join(&rel);
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            if canon.is_dir() {
+                dirs.push(canon);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+fn ensure_sandbox_temp_root_outside_sources(
+    temp_root: &Path,
+    project_dir: &Path,
+    canonical_project: &Path,
+    manifest_ctx: &TaskManifestContext,
+    extra_allowed_paths: &[PathBuf],
+) -> Result<()> {
+    let canon_temp = canonicalize_existing_prefix(temp_root);
+    let source_dirs = collect_canonical_staged_source_dirs(
+        project_dir,
+        canonical_project,
+        manifest_ctx,
+        extra_allowed_paths,
+    )?;
+    for src_dir in source_dirs {
+        let canon_src = canonicalize_existing_prefix(&src_dir);
+        if canon_temp == canon_src || canon_temp.starts_with(&canon_src) {
+            bail!(
+                "refusing to create verification sandbox inside staged source directory '{}' (temp root '{}')",
+                canon_src.display(),
+                canon_temp.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn stage_verify_inputs_sandbox(
     cfg: &VerifyInputsConfig,
     canonical_project: &Path,
     manifest_ctx: &TaskManifestContext,
 ) -> Result<StagedVerifySandbox> {
+    let temp_root = std::env::temp_dir();
+    ensure_sandbox_temp_root_outside_sources(
+        &temp_root,
+        &cfg.project_dir,
+        canonical_project,
+        manifest_ctx,
+        &cfg.extra_allowed_paths,
+    )?;
     let guard = TempDirGuard::new("verify-inputs")?;
+    stage_verify_inputs_sandbox_with_guard(cfg, canonical_project, manifest_ctx, guard)
+}
+
+fn stage_verify_inputs_sandbox_with_guard(
+    cfg: &VerifyInputsConfig,
+    canonical_project: &Path,
+    manifest_ctx: &TaskManifestContext,
+    guard: TempDirGuard,
+) -> Result<StagedVerifySandbox> {
     let sandbox_dir = guard.path().to_path_buf();
     let canonical_sandbox =
         fs::canonicalize(&sandbox_dir).unwrap_or_else(|_| sandbox_dir.clone());
+    ensure_canonical_disjoint(
+        canonical_project,
+        &canonical_sandbox,
+        "verification sandbox setup",
+    )?;
+    for src_dir in collect_canonical_staged_source_dirs(
+        &cfg.project_dir,
+        canonical_project,
+        manifest_ctx,
+        &cfg.extra_allowed_paths,
+    )? {
+        ensure_canonical_disjoint(&src_dir, &canonical_sandbox, "verification sandbox setup")?;
+    }
 
     let mut symlinked_scaffolding = BTreeSet::new();
     let mut symlinked_inputs = BTreeSet::new();
@@ -11784,5 +11913,141 @@ mod tests {
         })
         .unwrap();
         assert!(report.passed);
+    }
+
+    #[test]
+    fn af_gbn_05_rejects_canonical_containment_and_sandbox_inside_staged_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        let inputs_dir = proj.join("inputs");
+        fs::create_dir_all(inputs_dir.join("sub")).unwrap();
+        fs::write(inputs_dir.join("sub/data.txt"), "payload\n").unwrap();
+
+        // 1. copy_dir_private and stage_private_copy reject destination nested inside canonical source.
+        let nested_dst = inputs_dir.join("sub/nested_copy");
+        let mut ancestors = BTreeSet::new();
+        let err_nested = copy_dir_private(&inputs_dir, &nested_dst, &mut ancestors).unwrap_err();
+        assert!(
+            err_nested.to_string().contains("contain each other"),
+            "unexpected error for dst inside src: {err_nested}"
+        );
+        assert!(
+            !nested_dst.exists(),
+            "containment rejection must fail before creating destination directory"
+        );
+
+        let sandbox_inside_src = inputs_dir.join("sandbox_inside");
+        fs::create_dir_all(&sandbox_inside_src).unwrap();
+        let canon_sandbox_inside = fs::canonicalize(&sandbox_inside_src).unwrap();
+        let err_stage = stage_private_copy(
+            &inputs_dir,
+            &sandbox_inside_src,
+            &canon_sandbox_inside,
+            Path::new("staged_copy"),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_stage.to_string().contains("contain each other"),
+            "unexpected error for sandbox inside staged src: {err_stage}"
+        );
+        assert!(!sandbox_inside_src.join("staged_copy").exists());
+
+        // 2. Canonical source inside destination is also rejected before copying.
+        let child_src = sandbox_inside_src.join("inner_src");
+        fs::create_dir_all(&child_src).unwrap();
+        let err_parent_dst = stage_private_copy(
+            &child_src,
+            &inputs_dir,
+            &inputs_dir,
+            Path::new("sandbox_inside"),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_parent_dst.to_string().contains("contain each other"),
+            "unexpected error for src inside dst: {err_parent_dst}"
+        );
+
+        // 3. Symlink inside staged source pointing to parent of destination cannot recurse infinitely.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_sandbox = tempfile::tempdir().unwrap();
+            let canon_outside_sandbox = fs::canonicalize(outside_sandbox.path()).unwrap();
+            let sym_src_dir = proj.join("sym_inputs");
+            fs::create_dir_all(&sym_src_dir).unwrap();
+            symlink(&canon_outside_sandbox, sym_src_dir.join("escape_to_sandbox_root")).unwrap();
+
+            let err_sym = stage_private_copy(
+                &sym_src_dir,
+                outside_sandbox.path(),
+                &canon_outside_sandbox,
+                Path::new("staged_sym"),
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                err_sym.to_string().contains("contain each other"),
+                "unexpected error for symlinked containment: {err_sym}"
+            );
+
+            // 4. stage_verify_inputs_sandbox refuses creating a sandbox when a staged source resolves to temp_dir()
+            //    or when temp root lies inside a staged source directory.
+            let link_to_tmp = proj.join("tmp_input_link");
+            symlink(std::env::temp_dir(), &link_to_tmp).unwrap();
+            let cfg_tmp_link = VerifyInputsConfig {
+                project_dir: proj.clone(),
+                task: ":custom".to_string(),
+                sandbox_mode: SandboxMode::Symlink,
+                ..Default::default()
+            };
+            let ctx_tmp_link = TaskManifestContext {
+                manifest_path: proj.join("manifest.json"),
+                resolved_task_path: ":custom".to_string(),
+                declared_input_files: Vec::new(),
+                declared_input_dirs: vec!["tmp_input_link".to_string()],
+                empty_input_dirs: Vec::new(),
+                upstream_tasks: Vec::new(),
+                upstream_output_files: Vec::new(),
+                upstream_output_dirs: Vec::new(),
+            };
+            let err_sandbox_in_tmp =
+                stage_verify_inputs_sandbox(&cfg_tmp_link, &proj, &ctx_tmp_link)
+                    .err()
+                    .expect("expected sandbox inside staged tmp link to fail");
+            assert!(
+                err_sandbox_in_tmp
+                    .to_string()
+                    .contains("inside staged source directory"),
+                "unexpected error when staged source contains std::env::temp_dir(): {err_sandbox_in_tmp}"
+            );
+        }
+
+        // 5. ensure_sandbox_temp_root_outside_sources rejects temp root inside project_dir or staged input dir.
+        let ctx_normal = TaskManifestContext {
+            manifest_path: proj.join("manifest.json"),
+            resolved_task_path: ":custom".to_string(),
+            declared_input_files: Vec::new(),
+            declared_input_dirs: vec!["inputs".to_string()],
+            empty_input_dirs: Vec::new(),
+            upstream_tasks: Vec::new(),
+            upstream_output_files: Vec::new(),
+            upstream_output_dirs: Vec::new(),
+        };
+        let err_temp_in_inputs = ensure_sandbox_temp_root_outside_sources(
+            &inputs_dir.join("sub"),
+            &proj,
+            &proj,
+            &ctx_normal,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_temp_in_inputs
+                .to_string()
+                .contains("inside staged source directory"),
+            "{err_temp_in_inputs}"
+        );
     }
 }

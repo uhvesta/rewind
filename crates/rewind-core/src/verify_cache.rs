@@ -280,13 +280,37 @@ pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Like [`copy_project_for_build`], additionally skipping any normalized project-relative
-/// paths in `extra_skip_rel_paths` (such as custom `--class-dir` output directories).
+/// paths in `extra_skip_rel_paths` (such as explicit `--class-dir` / `--output-path` directories
+/// or runtime-discovered compiler task destinations).
 pub(crate) fn copy_project_for_build_excluding(
     src: &Path,
     dst: &Path,
     extra_skip_rel_paths: &[PathBuf],
 ) -> Result<()> {
-    copy_project_with_mode(src, dst, ProjectCopyMode::CleanBuild, extra_skip_rel_paths)
+    let normalized_skips: Vec<PathBuf> = extra_skip_rel_paths
+        .iter()
+        .filter_map(|p| normalize_extra_skip_rel_path(p))
+        .collect();
+    copy_project_with_mode(src, dst, ProjectCopyMode::CleanBuild, &normalized_skips)
+}
+
+fn normalize_extra_skip_rel_path(path: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) if !part.is_empty() => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::Normal(_) => {}
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn matches_extra_skip_rel_path(rel: &Path, extra_skip_rel_paths: &[PathBuf]) -> bool {
+    extra_skip_rel_paths
+        .iter()
+        .any(|skip| !skip.as_os_str().is_empty() && (rel == skip.as_path() || rel.starts_with(skip.as_path())))
 }
 
 /// Recursively copy a project directory while preserving `build/`, subproject `build/`,
@@ -347,11 +371,15 @@ fn copy_dir_filtered(
 
         let skip_explicit = mode == ProjectCopyMode::CleanBuild
             && !extra_skip_rel_paths.is_empty()
-            && src_path.strip_prefix(root).is_ok_and(|rel| {
-                extra_skip_rel_paths
-                    .iter()
-                    .any(|skip| !skip.as_os_str().is_empty() && rel == skip.as_path())
-            });
+            && (src_path
+                .strip_prefix(root)
+                .is_ok_and(|rel| matches_extra_skip_rel_path(rel, extra_skip_rel_paths))
+                || (file_type.is_symlink()
+                    && src_path.canonicalize().is_ok_and(|resolved| {
+                        resolved
+                            .strip_prefix(root)
+                            .is_ok_and(|rel| matches_extra_skip_rel_path(rel, extra_skip_rel_paths))
+                    })));
 
         if src_path == dst_root
             || skip_explicit
@@ -1360,7 +1388,11 @@ fn collect_from_cache_declared_outputs(
     from_cache_tasks: &[String],
     out: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
-    for (raw_rel, tasks) in &provenance.output_to_tasks {
+    let entries = provenance
+        .dir_b_output_to_tasks
+        .iter()
+        .chain(provenance.dir_b_clean_output_to_tasks.iter());
+    for (raw_rel, tasks) in entries {
         if !tasks
             .iter()
             .any(|task| is_from_cache_task(task, from_cache_tasks, provenance))
@@ -2485,7 +2517,9 @@ pub(crate) fn assemble_gradle_args(
 
 #[derive(Default)]
 struct TaskOutputProvenance {
-    output_to_tasks: BTreeMap<String, BTreeSet<String>>,
+    dir_b_output_to_tasks: BTreeMap<String, BTreeSet<String>>,
+    dir_b_clean_output_to_tasks: BTreeMap<String, BTreeSet<String>>,
+    project_output_to_tasks: BTreeMap<String, BTreeSet<String>>,
     dir_b_manifest_outcomes: BTreeMap<String, String>,
 }
 
@@ -2568,8 +2602,8 @@ fn collect_provenance_paths_from_value(
 fn load_provenance_file_into(
     path: &Path,
     roots: &[&Path],
-    record_outcomes: bool,
-    provenance: &mut TaskOutputProvenance,
+    output_to_tasks: &mut BTreeMap<String, BTreeSet<String>>,
+    mut dir_b_manifest_outcomes: Option<&mut BTreeMap<String, String>>,
 ) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
@@ -2584,8 +2618,7 @@ fn load_provenance_file_into(
                 task_val.as_str().map(str::trim).filter(|s| !s.is_empty()),
                 normalize_provenance_rel_path(out_path, roots),
             ) {
-                provenance
-                    .output_to_tasks
+                output_to_tasks
                     .entry(norm)
                     .or_default()
                     .insert(task.to_string());
@@ -2607,7 +2640,7 @@ fn load_provenance_file_into(
             else {
                 continue;
             };
-            if record_outcomes {
+            if let Some(outcomes) = dir_b_manifest_outcomes.as_deref_mut() {
                 let manifest_outcome = obj
                     .get("outcome")
                     .and_then(|v| v.as_str())
@@ -2624,8 +2657,7 @@ fn load_provenance_file_into(
                         }
                     });
                 if let Some(outcome) = manifest_outcome {
-                    provenance
-                        .dir_b_manifest_outcomes
+                    outcomes
                         .entry(task_path.to_string())
                         .or_insert(outcome);
                 }
@@ -2647,8 +2679,7 @@ fn load_provenance_file_into(
             if !paths.is_empty() {
                 loaded_any = true;
                 for norm in paths {
-                    provenance
-                        .output_to_tasks
+                    output_to_tasks
                         .entry(norm)
                         .or_default()
                         .insert(task_path.to_string());
@@ -2677,18 +2708,33 @@ fn collect_verify_cache_provenance(
     let mut loaded_from_runs = false;
 
     for rel in MANIFEST_RELS {
-        if load_provenance_file_into(&dir_b.join(rel), &roots, true, &mut provenance) {
+        if load_provenance_file_into(
+            &dir_b.join(rel),
+            &roots,
+            &mut provenance.dir_b_output_to_tasks,
+            Some(&mut provenance.dir_b_manifest_outcomes),
+        ) {
             loaded_from_runs = true;
         }
     }
     for rel in MANIFEST_RELS {
-        if load_provenance_file_into(&dir_b_clean.join(rel), &roots, false, &mut provenance) {
+        if load_provenance_file_into(
+            &dir_b_clean.join(rel),
+            &roots,
+            &mut provenance.dir_b_clean_output_to_tasks,
+            None,
+        ) {
             loaded_from_runs = true;
         }
     }
     if !loaded_from_runs {
         for rel in MANIFEST_RELS {
-            load_provenance_file_into(&project_dir.join(rel), &roots, false, &mut provenance);
+            load_provenance_file_into(
+                &project_dir.join(rel),
+                &roots,
+                &mut provenance.project_output_to_tasks,
+                None,
+            );
         }
     }
     provenance
@@ -2712,13 +2758,12 @@ fn task_matches_set(tasks: &[String], candidate: &str) -> bool {
         .any(|t| t == candidate || t.trim_start_matches(':') == norm)
 }
 
-fn resolve_output_owners(
+fn lookup_map_owners(
     rel_path: &str,
-    report: Option<&ArtifactDiffReport>,
-    provenance: &TaskOutputProvenance,
+    map: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     let mut owners = BTreeSet::new();
-    for (manifest_path, tasks) in &provenance.output_to_tasks {
+    for (manifest_path, tasks) in map {
         if manifest_path == rel_path
             || rel_path.starts_with(&format!("{manifest_path}/"))
             || manifest_path.starts_with(&format!("{rel_path}/"))
@@ -2726,6 +2771,15 @@ fn resolve_output_owners(
             owners.extend(tasks.iter().cloned());
         }
     }
+    owners
+}
+
+fn resolve_dir_b_owners(
+    rel_path: &str,
+    report: Option<&ArtifactDiffReport>,
+    provenance: &TaskOutputProvenance,
+) -> BTreeSet<String> {
+    let mut owners = lookup_map_owners(rel_path, &provenance.dir_b_output_to_tasks);
     if let Some(rep) = report {
         for task in rep.writer_attribution.values() {
             let trimmed = task.trim();
@@ -2735,6 +2789,29 @@ fn resolve_output_owners(
         }
     }
     owners
+}
+
+fn normalize_owner_task_set(tasks: &BTreeSet<String>) -> BTreeSet<String> {
+    tasks
+        .iter()
+        .map(|t| t.trim_start_matches(':').to_string())
+        .collect()
+}
+
+fn has_conflicting_ownership(
+    rel_path: &str,
+    report: Option<&ArtifactDiffReport>,
+    provenance: &TaskOutputProvenance,
+) -> bool {
+    let owners_b = resolve_dir_b_owners(rel_path, report, provenance);
+    let owners_clean = lookup_map_owners(rel_path, &provenance.dir_b_clean_output_to_tasks);
+    if owners_clean.is_empty() {
+        return false;
+    }
+    if owners_b.is_empty() {
+        return !provenance.dir_b_output_to_tasks.is_empty();
+    }
+    normalize_owner_task_set(&owners_b) != normalize_owner_task_set(&owners_clean)
 }
 
 fn output_embeds_workspace_root(canon_ws: &Path, rel: &Path, target_root: &Path) -> bool {
@@ -2765,7 +2842,10 @@ fn is_explicitly_uncached_output(
     if is_uncompared_status(&diff.status) {
         return false;
     }
-    let owners = resolve_output_owners(&diff.relative_path, diff.report.as_ref(), provenance);
+    if has_conflicting_ownership(&diff.relative_path, diff.report.as_ref(), provenance) {
+        return false;
+    }
+    let owners = resolve_dir_b_owners(&diff.relative_path, diff.report.as_ref(), provenance);
     if owners.is_empty() {
         return false;
     }
@@ -3119,12 +3199,20 @@ where
         .iter()
         .filter(|d| !is_uncompared_status(&d.status))
         .count();
+    let conflicting_ownership_outputs: Vec<String> = filtered_summary
+        .diffs
+        .iter()
+        .filter(|d| !is_uncompared_status(&d.status))
+        .filter(|d| has_conflicting_ownership(&d.relative_path, d.report.as_ref(), &provenance))
+        .map(|d| d.relative_path.clone())
+        .collect();
     let verified_from_cache_outputs = filtered_summary
         .diffs
         .iter()
         .filter(|d| !is_uncompared_status(&d.status))
+        .filter(|d| !has_conflicting_ownership(&d.relative_path, d.report.as_ref(), &provenance))
         .filter(|d| {
-            resolve_output_owners(&d.relative_path, d.report.as_ref(), &provenance)
+            resolve_dir_b_owners(&d.relative_path, d.report.as_ref(), &provenance)
                 .iter()
                 .any(|owner| is_from_cache_task(owner, from_cache_list, &provenance))
         })
@@ -3325,6 +3413,17 @@ where
         let reason = format!(
             "build output(s) include escaping, dangling, cyclic, or unsupported symlink/entry target(s) that cannot be safely verified: {}",
             unverified_symlink_outputs.join(", ")
+        );
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason} ({checked})."),
+        )
+    } else if !conflicting_ownership_outputs.is_empty() {
+        let reason = format!(
+            "task output provenance conflicted between dirB and dirB_clean for {} output(s): {}",
+            conflicting_ownership_outputs.len(),
+            conflicting_ownership_outputs.join(", ")
         );
         (
             CacheRelocationVerdict::Inconclusive,
@@ -6788,5 +6887,150 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         );
         assert!(with_explicit.relocatable, "{with_explicit:?}");
         assert_eq!(with_explicit.verdict, CacheRelocationVerdict::Relocatable);
+    }
+
+    #[test]
+    fn af_stat_02_requires_dir_b_from_cache_ownership_and_rejects_conflicting_provenance() {
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+
+        // 1. Only dirB_clean has provenance claiming FROM-CACHE :jar owns `build/libs/app.jar`,
+        //    while dirB emitted no provenance -> must NOT count toward verified_from_cache_outputs
+        //    and must be Inconclusive.
+        let clean_only_prov = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            if run == 2 {
+                let prov = serde_json::json!({
+                    "tasks": [
+                        { "taskPath": ":jar", "outcome": "EXECUTED", "outputs": ["build/libs/app.jar"] }
+                    ]
+                });
+                write_out(
+                    dir,
+                    ".rewind/verify-cache-task-outputs.json",
+                    serde_json::to_string(&prov)?.as_bytes(),
+                )?;
+            }
+            write_out(dir, "build/libs/app.jar", valid_empty_zip)
+        });
+        assert!(!clean_only_prov.relocatable, "{clean_only_prov:?}");
+        assert_eq!(clean_only_prov.verdict, CacheRelocationVerdict::Inconclusive);
+        assert!(clean_only_prov
+            .verdict_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("provenance")));
+
+        // 2. dirB claims `:jar` (FROM-CACHE) owns `build/libs/app.jar`, while dirB_clean claims
+        //    `:repackage` owns `build/libs/app.jar` -> conflicting ownership => Inconclusive.
+        let conflicting_owners = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            let owner = if run == 1 { ":jar" } else { ":repackage" };
+            let prov = serde_json::json!({
+                "tasks": [
+                    {
+                        "taskPath": owner,
+                        "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                        "outputs": ["build/libs/app.jar"]
+                    }
+                ]
+            });
+            write_out(
+                dir,
+                ".rewind/verify-cache-task-outputs.json",
+                serde_json::to_string(&prov)?.as_bytes(),
+            )?;
+            write_out(dir, "build/libs/app.jar", valid_empty_zip)
+        });
+        assert!(!conflicting_owners.relocatable, "{conflicting_owners:?}");
+        assert_eq!(
+            conflicting_owners.verdict,
+            CacheRelocationVerdict::Inconclusive
+        );
+        assert!(conflicting_owners
+            .verdict_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("conflicted") && r.contains("build/libs/app.jar")));
+
+        // 3. Even with explicit `--output-path`, conflicting ownership across dirB and dirB_clean
+        //    must return Inconclusive.
+        let explicit_conflict = run_mock_verify_cache(
+            vec!["build/libs/app.jar".to_string()],
+            true,
+            true,
+            |run, dir| {
+                let owner = if run == 1 { ":jar" } else { ":other" };
+                let prov = serde_json::json!({
+                    "tasks": [
+                        {
+                            "taskPath": owner,
+                            "outcome": if run == 1 { "FROM-CACHE" } else { "EXECUTED" },
+                            "outputs": ["build/libs/app.jar"]
+                        }
+                    ]
+                });
+                write_out(
+                    dir,
+                    ".rewind/verify-cache-task-outputs.json",
+                    serde_json::to_string(&prov)?.as_bytes(),
+                )?;
+                write_out(dir, "build/libs/app.jar", valid_empty_zip)
+            },
+        );
+        assert!(!explicit_conflict.relocatable, "{explicit_conflict:?}");
+        assert_eq!(
+            explicit_conflict.verdict,
+            CacheRelocationVerdict::Inconclusive
+        );
+
+        // 4. Stale provenance on project_dir alone (neither dirB nor dirB_clean wrote provenance)
+        //    must NOT grant affirmative dirB FROM-CACHE ownership.
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        write_out(
+            proj.path(),
+            "build/reports/rewind/task-io-manifest.json",
+            serde_json::to_string(&serde_json::json!({
+                "tasks": [
+                    { "taskPath": ":jar", "outputs": ["build/libs/app.jar"] }
+                ]
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+        let mut call = 0usize;
+        let stale_proj_prov = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            if call == 1 {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("entry-jar"), valid_empty_zip)?;
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else if call == 2 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!stale_proj_prov.relocatable);
+        assert_eq!(stale_proj_prov.verdict, CacheRelocationVerdict::Inconclusive);
     }
 }

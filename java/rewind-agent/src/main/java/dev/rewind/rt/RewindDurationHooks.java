@@ -95,7 +95,7 @@ public final class RewindDurationHooks {
         long nanos = toNanosSaturated(duration);
         // NEW from the real thread (a managed start starts the real thread at once); termination from the scheduler's
         // view, which needs no yield point (getState() under an active session is a spin-counted step).
-        if (target.getState() == Thread.State.NEW) {
+        if (RewindHooks.rawThreadState(target) == Thread.State.NEW) {
             throw new IllegalThreadStateException("Thread not started");
         }
         if (!RewindHooks.threadIsAlive(target)) {

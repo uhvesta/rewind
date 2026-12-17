@@ -311,12 +311,14 @@ abstract class RewindPlugin @Inject constructor(
                 } else {
                     project.rootProject.layout.buildDirectory.dir("reports/rewind/task-io").get().asFile
                 }
+                val attachDirectly = isOrchestratorInvocation(project) ||
+                    (!isolatedProjects && !project.rootProject.plugins.hasPlugin(RewindPlugin::class.java))
 
                 project.tasks.withType(JavaExec::class.java).configureEach {
-                    configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir)
+                    configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir, attachManifestActions = attachDirectly)
                 }
                 project.tasks.withType(Test::class.java).configureEach {
-                    configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir)
+                    configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir, attachManifestActions = attachDirectly)
                     appendSystemPropertyJvmArgIfAbsent(this, "rewind.traceTaskIo", "true")
                 }
             }
@@ -369,7 +371,12 @@ abstract class RewindPlugin @Inject constructor(
         }
     }
 
-    private fun configureForkedIoTracerArgs(task: org.gradle.process.JavaForkOptions, ioTracerJar: File, taskIoDir: File) {
+    private fun configureForkedIoTracerArgs(
+        task: org.gradle.process.JavaForkOptions,
+        ioTracerJar: File,
+        taskIoDir: File,
+        attachManifestActions: Boolean = true
+    ) {
         val hasProvider = task.allJvmArgs.any { it.contains("java.nio.file.spi.DefaultFileSystemProvider") } ||
             task.systemProperties.containsKey("java.nio.file.spi.DefaultFileSystemProvider")
         if (hasProvider) return
@@ -382,8 +389,27 @@ abstract class RewindPlugin @Inject constructor(
             "-Drewind.taskIoManifest=${manifestFile.absolutePath}",
             "-Drewind.taskIoTaskPath=$taskPath"
         )
-        gradleTask.doFirst(RewindClearTaskIoManifestsAction(manifestFile))
-        gradleTask.doLast(RewindMergeTaskIoManifestsAction(manifestFile, taskPath))
+        if (attachManifestActions) {
+            gradleTask.doFirst(RewindClearTaskIoManifestsAction(manifestFile, null))
+            gradleTask.doLast(RewindMergeTaskIoManifestsAction(manifestFile, taskPath, null))
+        }
+    }
+
+    private fun attachTaskIoManifestActions(
+        task: org.gradle.process.JavaForkOptions,
+        taskIoDir: File,
+        auditServiceProvider: Provider<RewindAuditService>
+    ) {
+        val hasIoManifest = task.systemProperties.containsKey("rewind.taskIoManifest") ||
+            task.jvmArgs.orEmpty().any { it.startsWith("-Drewind.taskIoManifest=") }
+        if (!hasIoManifest) return
+        val gradleTask = task as Task
+        val taskPath = gradleTask.path
+        val manifestFile = File(taskIoDir, "${sanitizeTaskPathForFile(taskPath)}.json")
+        gradleTask.usesService(auditServiceProvider)
+        task.jvmArgumentProviders.add(RewindTaskIoInvocationJvmArgsProvider(auditServiceProvider))
+        gradleTask.doFirst(RewindClearTaskIoManifestsAction(manifestFile, auditServiceProvider))
+        gradleTask.doLast(RewindMergeTaskIoManifestsAction(manifestFile, taskPath, auditServiceProvider))
     }
 
     private fun whenEvaluated(project: Project, action: () -> Unit) {
@@ -3124,6 +3150,22 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.buildStartEpochMs.set(buildStartEpochMs)
                 }
                 listenerRegistry.onTaskCompletion(serviceProvider)
+                if (traceTaskIo) {
+                    val sharedTaskIoDir = rootProject.layout.buildDirectory.dir("reports/rewind/task-io").get().asFile
+                    for (p in projectsToInspect) {
+                        val projectTaskIoDir = if (isolatedProjects) {
+                            p.layout.buildDirectory.dir("reports/rewind/task-io").get().asFile
+                        } else {
+                            sharedTaskIoDir
+                        }
+                        p.tasks.withType(JavaExec::class.java).configureEach {
+                            attachTaskIoManifestActions(this, projectTaskIoDir, serviceProvider)
+                        }
+                        p.tasks.withType(Test::class.java).configureEach {
+                            attachTaskIoManifestActions(this, projectTaskIoDir, serviceProvider)
+                        }
+                    }
+                }
 
                 if (!ccRequested && auditCacheCaptureFile == null) {
                     val projectDirs = projectsToInspect.map { it.projectDir }
@@ -3163,16 +3205,21 @@ abstract class RewindPlugin @Inject constructor(
 
     private fun resolveIoTracerJar(project: Project): File {
         val rootDir = Companion.safeRootProjectDirectory(project).asFile
-        val candidates = listOf(
-            File(rootDir, "java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar"),
-            File(rootDir, "java/rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar"),
-            File(rootDir, "../rewind-gradle-plugin/build/libs/rewind-io-tracer.jar"),
-            File(rootDir, "../rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar")
-        )
-        for (c in candidates) {
-            if (c.isFile) return c.canonicalFile
-        }
-        Companion.resolveBundledJar(rootDir, "/rewind-io-tracer.jar", "rewind-io-tracer.jar")?.let { return it }
+        val path = project.providers.of(RewindJarLocationValueSource::class.java) {
+            parameters.rootDirPath.set(rootDir.absolutePath)
+            parameters.explicitPaths.set(emptyList())
+            parameters.relativeCandidates.set(
+                listOf(
+                    "java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar",
+                    "java/rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar",
+                    "../rewind-gradle-plugin/build/libs/rewind-io-tracer.jar",
+                    "../rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar"
+                )
+            )
+            parameters.resourcePath.set("/rewind-io-tracer.jar")
+            parameters.fileName.set("rewind-io-tracer.jar")
+        }.orNull
+        if (!path.isNullOrBlank()) return File(path)
         throw org.gradle.api.GradleException("Unable to locate rewind-io-tracer.jar.")
     }
 }
@@ -3323,8 +3370,18 @@ internal fun pidManifestFilesFor(canonical: File): List<File> {
     }.orEmpty().sortedBy { it.name }
 }
 
+private class RewindTaskIoInvocationJvmArgsProvider(
+    @get:Internal val auditService: Provider<RewindAuditService>
+) : CommandLineArgumentProvider {
+    override fun asArguments(): Iterable<String> {
+        val invId = auditService.orNull?.invocationId?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return listOf("-Drewind.taskIoInvocationId=$invId")
+    }
+}
+
 internal class RewindClearTaskIoManifestsAction(
-    private val manifestFile: File
+    private val manifestFile: File,
+    private val auditService: Provider<RewindAuditService>? = null
 ) : org.gradle.api.Action<Task> {
     override fun execute(task: Task) {
         runCatching { Files.deleteIfExists(manifestFile.toPath()) }
@@ -3336,12 +3393,16 @@ internal class RewindClearTaskIoManifestsAction(
 
 internal class RewindMergeTaskIoManifestsAction(
     private val manifestFile: File,
-    private val taskPath: String
+    private val taskPath: String,
+    private val auditService: Provider<RewindAuditService>? = null
 ) : org.gradle.api.Action<Task> {
     override fun execute(task: Task) {
         val pidFiles = pidManifestFilesFor(manifestFile)
         if (pidFiles.isEmpty()) return
+        val expectedInvocationId = auditService?.orNull?.invocationId?.takeIf { it.isNotBlank() }
         val readFiles = java.util.TreeSet<String>()
+        val readEntries = java.util.TreeMap<String, Boolean>()
+        var sawReadEntries = false
         val readEnv = java.util.TreeSet<String>()
         val readSysProps = java.util.TreeSet<String>()
         var matchedAny = false
@@ -3349,18 +3410,44 @@ internal class RewindMergeTaskIoManifestsAction(
             val parsed = runCatching { RewindJson.parse(file.readText()) }.getOrNull() as? Map<*, *> ?: continue
             val embeddedTaskPath = RewindJson.asString(parsed["taskPath"])
             if (embeddedTaskPath != taskPath) continue
+            if (expectedInvocationId != null) {
+                val pidInvocationId = RewindJson.asString(parsed["invocationId"])
+                if (pidInvocationId != expectedInvocationId) continue
+            }
             matchedAny = true
             readFiles.addAll(RewindJson.asStringList(parsed["readFiles"]))
+            val rawEntries = parsed["readEntries"] as? List<*>
+            if (rawEntries != null) {
+                sawReadEntries = true
+                for (item in rawEntries) {
+                    val entryObj = item as? Map<*, *> ?: continue
+                    val p = RewindJson.asString(entryObj["path"])?.takeIf { it.isNotBlank() } ?: continue
+                    val isDir = RewindJson.asBoolean(entryObj["isDirectory"], default = false)
+                    val prev = readEntries[p]
+                    readEntries[p] = if (prev == null) isDir else (prev && isDir)
+                }
+            }
             readEnv.addAll(RewindJson.asStringList(parsed["readEnv"]))
             readSysProps.addAll(RewindJson.asStringList(parsed["readSysProps"]))
         }
         if (!matchedAny) return
         val merged = linkedMapOf<String, Any?>(
-            "taskPath" to taskPath,
-            "readFiles" to readFiles.toList(),
-            "readEnv" to readEnv.toList(),
-            "readSysProps" to readSysProps.toList()
+            "taskPath" to taskPath
         )
+        if (expectedInvocationId != null) {
+            merged["invocationId"] = expectedInvocationId
+        }
+        merged["readFiles"] = readFiles.toList()
+        if (sawReadEntries) {
+            merged["readEntries"] = readEntries.entries.map { (p, isDir) ->
+                linkedMapOf<String, Any?>(
+                    "path" to p,
+                    "isDirectory" to isDir
+                )
+            }
+        }
+        merged["readEnv"] = readEnv.toList()
+        merged["readSysProps"] = readSysProps.toList()
         val parent = manifestFile.parentFile
         if (parent != null && !parent.exists()) {
             parent.mkdirs()

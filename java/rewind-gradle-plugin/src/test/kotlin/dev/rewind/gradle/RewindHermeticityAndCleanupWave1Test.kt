@@ -1128,20 +1128,26 @@ class RewindHermeticityAndCleanupWave1Test {
         val outcomes = mapOf(
             task.path to RewindHermeticityAuditor.CacheTaskOutcome(task.path, "EXECUTED", false, emptyList())
         )
+        RewindTaskIoObserver.clear()
+        val capturedReads = try {
+            RewindTaskIoObserver.withTask(task.path) {
+                RewindTaskIoObserver.recordRead(usedFile.toPath())
+                RewindTaskIoObserver.recordRead(symInput.toPath())
+                RewindTaskIoObserver.recordRead(spawnedSecretChild.toPath())
+            }
+            RewindTaskIoObserver.observedInputs() to RewindTaskIoObserver.observedReadDirFlags()
+        } finally {
+            RewindTaskIoObserver.clear()
+        }
         val findingsList = auditor.analyzeUndeclaredInputs(
             tasks = listOf(task),
             rootDir = root,
-            tracedFiles = mapOf(
-                task.path to setOf(
-                    usedFile.toPath(),
-                    symInput.toPath(),
-                    spawnedSecretChild.toPath()
-                )
-            ),
+            tracedFiles = capturedReads.first,
             tracedEnv = emptyMap(),
             tracedSysProps = emptyMap(),
             taskOutcomes = outcomes,
-            precomputedEffectiveInputs = mapOf(task.path to preSnapshot)
+            precomputedEffectiveInputs = mapOf(task.path to preSnapshot),
+            tracedFileIsDir = capturedReads.second
         )
 
         val undeclared = findingsList.filter { it.kind == "undeclared_file_input" }.mapNotNull { it.inputPath }.toSet()
@@ -1350,5 +1356,503 @@ class RewindHermeticityAndCleanupWave1Test {
             manifestEntry.outputFiles.keys.intersect(manifestEntry.outputDirs.toSet()).isEmpty(),
             "Manifest outputFiles and outputDirs must be disjoint: ${manifestEntry.outputFiles.keys} vs ${manifestEntry.outputDirs}"
         )
+    }
+
+    @Test fun `AF-GBN-01 preserves access-time observed read identities across post-access mutations`() {
+        val allowed = write("af01/allowed.txt")
+        val secretDirect = write("af01/secret-direct.txt")
+        val secretViaLink = write("af01/secret-via-link.txt")
+        val secretReplacedByDir = write("af01/secret-became-dir")
+        val accessLink = root.resolve("af01/access-link.txt").apply { parentFile.mkdirs() }
+        Files.createSymbolicLink(accessLink.toPath(), secretViaLink.toPath())
+
+        // Also test Read-After-Write overlap survival in analyzeSerializedTaskGraphOverlaps
+        val unorderedOut = write("af01/produced.txt")
+
+        val producerTask = project.tasks.register("af01Producer").get().apply {
+            outputs.file(unorderedOut)
+            doLast {}
+        }
+        val svcReport = temp.resolve("af01-service-report.json")
+        val consumerTask = project.tasks.register("af01Consumer").get().apply {
+            inputs.files(allowed)
+            doLast {
+                RewindTaskIoObserver.recordRead(allowed.toPath())
+                RewindTaskIoObserver.recordRead(secretDirect.toPath())
+                RewindTaskIoObserver.recordRead(accessLink.toPath())
+                RewindTaskIoObserver.recordRead(secretReplacedByDir.toPath())
+                RewindTaskIoObserver.recordRead(unorderedOut.toPath())
+
+                // Mutate filesystem AFTER reads were captured:
+                // 1) Replace secretDirect with symlink -> allowed
+                assertTrue(secretDirect.delete())
+                Files.createSymbolicLink(secretDirect.toPath(), allowed.toPath())
+                // 2) Repoint accessLink -> allowed and replace secretViaLink -> allowed
+                Files.delete(accessLink.toPath())
+                Files.createSymbolicLink(accessLink.toPath(), allowed.toPath())
+                assertTrue(secretViaLink.delete())
+                Files.createSymbolicLink(secretViaLink.toPath(), allowed.toPath())
+                // 3) Replace secretReplacedByDir with a directory
+                assertTrue(secretReplacedByDir.delete())
+                assertTrue(secretReplacedByDir.mkdirs())
+                // 4) Replace unorderedOut with symlink -> allowed
+                assertTrue(unorderedOut.delete())
+                Files.createSymbolicLink(unorderedOut.toPath(), allowed.toPath())
+            }
+        }
+
+        val service = project.gradle.sharedServices.registerIfAbsent("auditAf01", RewindAuditService::class.java) {
+            parameters.rootDir.set(root)
+            parameters.reportFile.set(svcReport)
+            parameters.passiveMode.set(true)
+            parameters.analyzeOverlaps.set(true)
+            parameters.traceTaskIo.set(true)
+            parameters.maxWorkerCount.set(1)
+        }.get()
+        val listeners = attachServiceToMockGraph(service, listOf(producerTask, consumerTask))
+        listeners.forEach { it.beforeExecute(consumerTask) }
+        consumerTask.actions.forEach { it.execute(consumerTask) }
+        listeners.forEach { it.afterExecute(consumerTask, consumerTask.state) }
+
+        // Keep copies of captured observer state before close() clears it, to also verify direct auditor APIs.
+        val capturedFiles = RewindTaskIoObserver.observedInputs()
+        val capturedFlags = RewindTaskIoObserver.observedReadDirFlags()
+        service.close()
+
+        val reportObj = RewindJson.asObject(RewindJson.parse(svcReport.readText()))
+        val reportUndeclared = RewindJson.asArray(reportObj["undeclaredInputs"])
+            .map { RewindJson.asObject(it) }
+            .filter { RewindJson.asString(it["kind"]) == "undeclared_file_input" }
+            .mapNotNull { RewindJson.asString(it["inputPath"]) }
+            .toSet()
+        assertTrue("af01/secret-direct.txt" in reportUndeclared, "Lost secret-direct.txt: $reportUndeclared")
+        assertTrue("af01/secret-via-link.txt" in reportUndeclared, "Lost secret-via-link.txt: $reportUndeclared")
+        assertTrue("af01/secret-became-dir" in reportUndeclared, "Suppressed secret-became-dir: $reportUndeclared")
+        assertFalse("af01/allowed.txt" in reportUndeclared, "$reportUndeclared")
+
+        // Verify direct analyzeSerializedUndeclaredInputs and analyzeSerializedTaskGraphOverlaps do not re-canonicalize.
+        val serializedNodes = listOf(
+            RewindHermeticityAuditor.SerializedTaskMetadata(
+                taskPath = producerTask.path,
+                hasActions = true,
+                isTest = false,
+                isExcludedBuiltin = false,
+                predecessors = emptyList(),
+                declaredInputs = emptyList(),
+                declaredOutputs = listOf(unorderedOut.absolutePath),
+                classpathRoots = emptyList(),
+                tempDirPath = null,
+                inputPropKeys = emptyList()
+            ),
+            RewindHermeticityAuditor.SerializedTaskMetadata(
+                taskPath = consumerTask.path,
+                hasActions = true,
+                isTest = false,
+                isExcludedBuiltin = false,
+                predecessors = emptyList(),
+                declaredInputs = listOf(allowed.absolutePath),
+                declaredOutputs = emptyList(),
+                classpathRoots = emptyList(),
+                tempDirPath = null,
+                inputPropKeys = emptyList()
+            )
+        )
+        val serFindings = auditor.analyzeSerializedUndeclaredInputs(
+            nodes = serializedNodes,
+            rootDir = root,
+            tracedFiles = capturedFiles,
+            tracedEnv = emptyMap(),
+            tracedSysProps = emptyMap(),
+            taskOutcomes = mapOf(consumerTask.path to RewindHermeticityAuditor.CacheTaskOutcome(consumerTask.path, "EXECUTED", false, emptyList())),
+            tracedFileIsDir = capturedFlags
+        )
+        val serPaths = serFindings.filter { it.kind == "undeclared_file_input" }.mapNotNull { it.inputPath }.toSet()
+        assertTrue("af01/secret-direct.txt" in serPaths, "$serPaths")
+        assertTrue("af01/secret-via-link.txt" in serPaths, "$serPaths")
+        assertTrue("af01/secret-became-dir" in serPaths, "$serPaths")
+
+        val serOverlaps = auditor.analyzeSerializedTaskGraphOverlaps(
+            nodes = serializedNodes,
+            rootDir = root,
+            observedInputs = capturedFiles
+        )
+        assertTrue(
+            serOverlaps.any { it.kind == "read_write_unordered_overlap" && it.overlappingPath == "af01/produced.txt" },
+            "Expected read_write_unordered_overlap preserved across post-read symlink swap: $serOverlaps"
+        )
+
+        // Forked JVM + manifest ingestion must also preserve access-time resolved paths & file-vs-dir status.
+        val jar = temp.resolve("af01-tracer.jar")
+        javaClass.getResourceAsStream("/rewind-io-tracer.jar")!!.use { input ->
+            jar.outputStream().use { input.copyTo(it) }
+        }
+        val probeSrc = write("Af01Probe.java")
+        probeSrc.writeText(
+            """
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.nio.file.Paths;
+            public class Af01Probe {
+                public static void main(String[] args) throws Exception {
+                    Path allowedLink = Paths.get(args[0]);
+                    Path secretFile = Paths.get(args[1]);
+                    Path dirReplaced = Paths.get(args[2]);
+                    Path fabricatedTarget = Paths.get(args[3]);
+                    Path declaredAllowed = Paths.get(args[4]);
+                    Files.readAllBytes(allowedLink);
+                    Files.readAllBytes(secretFile);
+                    Files.readAllBytes(dirReplaced);
+                    // Mutate after access, before JVM exit:
+                    Files.delete(allowedLink);
+                    Files.createSymbolicLink(allowedLink, fabricatedTarget);
+                    Files.delete(secretFile);
+                    Files.createSymbolicLink(secretFile, declaredAllowed);
+                    Files.delete(dirReplaced);
+                    Files.createDirectories(dirReplaced);
+                }
+            }
+            """.trimIndent()
+        )
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        assertEquals(0, compiler.run(null, null, null, "-cp", jar.path, probeSrc.path))
+        val forkAllowedLink = root.resolve("af01-fork/allowed-link.txt").apply { parentFile.mkdirs() }
+        val forkSecret = write("af01-fork/secret.txt")
+        val forkBecameDir = write("af01-fork/became-dir")
+        val forkFabricated = write("af01-fork/fabricated.txt")
+        Files.createSymbolicLink(forkAllowedLink.toPath(), allowed.toPath())
+
+        val forkManifests = temp.resolve("af01-fork-io").apply { mkdirs() }
+        val forkManifest = forkManifests.resolve("reader.json")
+        val proc = ProcessBuilder(
+            File(System.getProperty("java.home"), "bin/java").path,
+            "-Xbootclasspath/a:${jar.path}",
+            "-cp", root.path,
+            "-Djava.nio.file.spi.DefaultFileSystemProvider=dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider",
+            "-Drewind.taskIoManifest=${forkManifest.absolutePath}",
+            "-Drewind.taskIoTaskPath=:af01Fork",
+            "-Drewind.taskIoInvocationId=inv-af01",
+            "Af01Probe",
+            forkAllowedLink.absolutePath,
+            forkSecret.absolutePath,
+            forkBecameDir.absolutePath,
+            forkFabricated.absolutePath,
+            allowed.absolutePath
+        ).directory(root).redirectErrorStream(true).start()
+        val procOut = proc.inputStream.bufferedReader().readText()
+        assertEquals(0, proc.waitFor(), procOut)
+
+        val forkTask = project.tasks.register("af01Fork").get().apply {
+            inputs.files(allowed, forkAllowedLink)
+            doLast {}
+        }
+        val ingested = auditor.ingestTaskIoManifests(listOf(forkManifests), root, expectedInvocationId = "inv-af01")
+        val forkFindings = auditor.analyzeUndeclaredInputs(
+            tasks = listOf(forkTask),
+            rootDir = root,
+            tracedFiles = ingested.filesByTask,
+            tracedEnv = ingested.envByTask,
+            tracedSysProps = ingested.sysPropsByTask,
+            taskOutcomes = mapOf(forkTask.path to RewindHermeticityAuditor.CacheTaskOutcome(forkTask.path, "EXECUTED", false, emptyList())),
+            tracedFileIsDir = ingested.fileIsDirByTask
+        ).filter { it.kind == "undeclared_file_input" }.mapNotNull { it.inputPath }.toSet()
+
+        assertTrue("af01-fork/secret.txt" in forkFindings, "Lost af01-fork/secret.txt: $forkFindings")
+        assertTrue("af01-fork/became-dir" in forkFindings, "Suppressed af01-fork/became-dir: $forkFindings")
+        assertFalse("af01-fork/fabricated.txt" in forkFindings, "Must not fabricate post-access link target: $forkFindings")
+    }
+
+    @Test fun `AF-GBN-03 scopes forked manifests by invocationId and excludes non-executed task observations`() {
+        val allowed = write("af03/allowed.txt")
+        val secret = write("af03/secret.txt")
+        val ioDir = temp.resolve("af03-io").apply { mkdirs() }
+        ioDir.resolve("stale-no-inv-pid1.json").writeText(
+            """{"taskPath":":taskA","readFiles":["${secret.absolutePath}"],"readEntries":[{"path":"${secret.absolutePath}","isDirectory":false}]}"""
+        )
+        ioDir.resolve("stale-wrong-inv-pid2.json").writeText(
+            """{"taskPath":":taskA","invocationId":"old-inv","readFiles":["${secret.absolutePath}"],"readEntries":[{"path":"${secret.absolutePath}","isDirectory":false}]}"""
+        )
+        ioDir.resolve("fresh-pid3.json").writeText(
+            """{"taskPath":":taskB","invocationId":"cur-inv","readFiles":["${secret.absolutePath}"],"readEntries":[{"path":"${secret.absolutePath}","isDirectory":false}]}"""
+        )
+
+        val ingested = auditor.ingestTaskIoManifests(listOf(ioDir), root, expectedInvocationId = "cur-inv")
+        assertFalse(":taskA" in ingested.filesByTask, "Stale/missing invocationId manifest must be rejected: ${ingested.filesByTask}")
+        assertTrue(":taskB" in ingested.filesByTask, "Matching invocationId manifest must be accepted: ${ingested.filesByTask}")
+
+        // Direct live & serialized analyzers must exclude SKIPPED, UP-TO-DATE, FROM-CACHE, NO-SOURCE observations.
+        val taskA = project.tasks.register("taskA").get().apply {
+            inputs.files(allowed)
+            doLast {}
+        }
+        val nodes = listOf(
+            RewindHermeticityAuditor.SerializedTaskMetadata(
+                taskPath = taskA.path,
+                hasActions = true,
+                isTest = false,
+                isExcludedBuiltin = false,
+                predecessors = emptyList(),
+                declaredInputs = listOf(allowed.absolutePath),
+                declaredOutputs = emptyList(),
+                classpathRoots = emptyList(),
+                tempDirPath = null,
+                inputPropKeys = emptyList()
+            )
+        )
+        for (nonExecutedOutcome in listOf("SKIPPED", "UP-TO-DATE", "FROM-CACHE", "NO-SOURCE")) {
+            val outcomes = mapOf(
+                taskA.path to RewindHermeticityAuditor.CacheTaskOutcome(taskA.path, nonExecutedOutcome, false, emptyList())
+            )
+            val live = auditor.analyzeUndeclaredInputs(
+                tasks = listOf(taskA),
+                rootDir = root,
+                tracedFiles = mapOf(taskA.path to setOf(secret.toPath())),
+                tracedEnv = mapOf(taskA.path to setOf("STALE_ENV")),
+                tracedSysProps = mapOf(taskA.path to setOf("stale.prop")),
+                taskOutcomes = outcomes
+            )
+            assertTrue(live.isEmpty(), "Expected no findings for $nonExecutedOutcome task in live mode, got: $live")
+
+            val serialized = auditor.analyzeSerializedUndeclaredInputs(
+                nodes = nodes,
+                rootDir = root,
+                tracedFiles = mapOf(taskA.path to setOf(secret.toPath())),
+                tracedEnv = mapOf(taskA.path to setOf("STALE_ENV")),
+                tracedSysProps = mapOf(taskA.path to setOf("stale.prop")),
+                taskOutcomes = outcomes
+            )
+            assertTrue(serialized.isEmpty(), "Expected no findings for $nonExecutedOutcome task in CC mode, got: $serialized")
+        }
+
+        // End-to-end GradleRunner with JavaExec, SKIPPED, NO-SOURCE, UP-TO-DATE, and --configuration-cache.
+        val e2eDir = temp.resolve("af03-e2e").apply { mkdirs() }
+        e2eDir.resolve("settings.gradle.kts").writeText("rootProject.name = \"af03-e2e\"\n")
+        e2eDir.resolve("src/main/java/demo/App.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+                import java.nio.file.Files;
+                import java.nio.file.Paths;
+                public class App {
+                    public static void main(String[] args) throws Exception {
+                        for (String arg : args) {
+                            Files.readAllBytes(Paths.get(arg));
+                        }
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val e2eAllowed = e2eDir.resolve("allowed.txt").apply { writeText("ok\n") }
+        val e2eSecret = e2eDir.resolve("secret.txt").apply { writeText("secret\n") }
+        e2eDir.resolve("build.gradle.kts").writeText(
+            """
+            import org.gradle.api.DefaultTask
+            import org.gradle.api.file.ConfigurableFileCollection
+            import org.gradle.api.tasks.InputFiles
+            import org.gradle.api.tasks.OutputFile
+            import org.gradle.api.tasks.SkipWhenEmpty
+            import org.gradle.api.tasks.TaskAction
+            import org.gradle.api.tasks.JavaExec
+
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            abstract class NoSourceTask : DefaultTask() {
+                @get:InputFiles
+                @get:SkipWhenEmpty
+                abstract val sources: ConfigurableFileCollection
+                @TaskAction
+                fun run() {}
+            }
+
+            val readerExec by tasks.registering(JavaExec::class) {
+                val outFile = layout.buildDirectory.file("out.txt")
+                dependsOn("classes")
+                classpath = sourceSets["main"].runtimeClasspath
+                mainClass.set("demo.App")
+                inputs.file("${e2eAllowed.invariantSeparatorsPath}")
+                outputs.file(outFile)
+                args("${e2eSecret.invariantSeparatorsPath}")
+                doLast {
+                    outFile.get().asFile.apply { parentFile.mkdirs(); writeText("done") }
+                }
+            }
+
+            val skippedTask by tasks.registering {
+                onlyIf { false }
+                doLast {}
+            }
+
+            val noSourceTask by tasks.registering(NoSourceTask::class) {
+                // empty sources -> NO-SOURCE
+            }
+            """.trimIndent()
+        )
+
+        // Pre-compile classes so build/classes/java/main already exists before CC store.
+        org.gradle.testkit.runner.GradleRunner.create()
+            .withProjectDir(e2eDir)
+            .withPluginClasspath()
+            .withArguments("classes")
+            .build()
+
+        // Build 1: store configuration cache + execute :readerExec
+        org.gradle.testkit.runner.GradleRunner.create()
+            .withProjectDir(e2eDir)
+            .withPluginClasspath()
+            .withArguments(
+                "readerExec",
+                "skippedTask",
+                "noSourceTask",
+                "--configuration-cache",
+                "-Prewind.traceTaskIo=true",
+                "-Prewind.failOnHermeticityViolation=false"
+            )
+            .build()
+
+        val reportFile = e2eDir.resolve("build/reports/rewind/hermeticity-report.json")
+        val r1 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        val r1Undeclared = RewindJson.asArray(r1["undeclaredInputs"]).map { RewindJson.asObject(it) }
+        val taskIoDir = e2eDir.resolve("build/reports/rewind/task-io")
+        assertTrue(
+            r1Undeclared.any {
+                RewindJson.asString(it["taskPath"]) == ":readerExec" &&
+                    RewindJson.asString(it["kind"]) == "undeclared_file_input" &&
+                    RewindJson.asString(it["inputPath"]) == "secret.txt"
+            },
+            "Build 1 should flag :readerExec undeclared secret.txt under CC: $r1Undeclared"
+        )
+        val mergedManifest = taskIoDir.resolve("${RewindPlugin.sanitizeTaskPathForFile(":readerExec")}.json")
+        assertTrue(mergedManifest.isFile, "Expected merged manifest for :readerExec")
+        val mergedObj = RewindJson.asObject(RewindJson.parse(mergedManifest.readText()))
+        val firstInvId = RewindJson.asString(mergedObj["invocationId"])
+        assertTrue(!firstInvId.isNullOrBlank(), "Merged manifest must record non-blank invocationId: $mergedObj")
+
+        // Plant stale manifests for :skippedTask and :noSourceTask alongside Build 1's stale :readerExec manifest.
+        taskIoDir.resolve("stale-skipped.json").writeText(
+            """{"taskPath":":skippedTask","invocationId":"$firstInvId","readFiles":["${e2eSecret.absolutePath}"],"readEntries":[{"path":"${e2eSecret.absolutePath}","isDirectory":false}]}"""
+        )
+        taskIoDir.resolve("stale-nosource.json").writeText(
+            """{"taskPath":":noSourceTask","readEnv":["STALE_NOSOURCE_ENV"],"observedInputs":["${e2eSecret.absolutePath}"]}"""
+        )
+
+        // Build 2: CC hit, :readerExec is UP-TO-DATE, :skippedTask is SKIPPED, :noSourceTask is NO-SOURCE.
+        val build2 = org.gradle.testkit.runner.GradleRunner.create()
+            .withProjectDir(e2eDir)
+            .withPluginClasspath()
+            .withArguments(
+                "readerExec",
+                "skippedTask",
+                "noSourceTask",
+                "--configuration-cache",
+                "-Prewind.traceTaskIo=true",
+                "-Prewind.failOnHermeticityViolation=false"
+            )
+            .build()
+        assertTrue(build2.output.contains("Reusing configuration cache"), "Expected CC reuse on Build 2:\n${build2.output}")
+
+        val r2 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        val r2Undeclared = RewindJson.asArray(r2["undeclaredInputs"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            r2Undeclared.none {
+                RewindJson.asString(it["taskPath"]) in setOf(":readerExec", ":skippedTask", ":noSourceTask")
+            },
+            "Build 2 UP-TO-DATE / SKIPPED / NO-SOURCE tasks must exclude stale observations: $r2Undeclared"
+        )
+
+        // Build 3: CC hit + --rerun-tasks executes :readerExec again and produces a fresh invocationId.
+        org.gradle.testkit.runner.GradleRunner.create()
+            .withProjectDir(e2eDir)
+            .withPluginClasspath()
+            .withArguments(
+                "readerExec",
+                "--rerun-tasks",
+                "--configuration-cache",
+                "-Prewind.traceTaskIo=true",
+                "-Prewind.failOnHermeticityViolation=false"
+            )
+            .build()
+        val thirdInvId = RewindJson.asString(RewindJson.asObject(RewindJson.parse(mergedManifest.readText()))["invocationId"])
+        assertTrue(!thirdInvId.isNullOrBlank() && thirdInvId != firstInvId, "Expected new invocationId on Build 3 CC hit ($firstInvId vs $thirdInvId)")
+        val r3 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        val r3Undeclared = RewindJson.asArray(r3["undeclaredInputs"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            r3Undeclared.any {
+                RewindJson.asString(it["taskPath"]) == ":readerExec" &&
+                    RewindJson.asString(it["inputPath"]) == "secret.txt"
+            },
+            "Build 3 rerun under CC hit must flag :readerExec secret.txt: $r3Undeclared"
+        )
+    }
+
+    @Test fun `AF-GBN-04 post-execution outputDir enumeration is authoritative and drops deleted pre-execution descendants`() {
+        val outDir = root.resolve("build/af04-out").apply { mkdirs() }
+        val staleDescendant = outDir.resolve("stale-pre.txt").apply { writeText("stale") }
+        val freshDescendant = outDir.resolve("fresh-post.txt")
+
+        val task = project.tasks.register("af04SyncTask").get().apply {
+            outputs.dir(outDir)
+            doLast {
+                assertTrue(staleDescendant.delete())
+                freshDescendant.writeText("fresh")
+            }
+        }
+
+        // Direct mergePostExecutionOutputsAndDeps check
+        val preFp = RewindCacheExplainSupport.captureTaskFingerprint(task, root, root)
+        assertTrue("build/af04-out/stale-pre.txt" in preFp.outputFiles, "${preFp.outputFiles}")
+        val preMetadata = RewindCacheExplainSupport.collectTaskOutputsAndDependencies(task, root)
+
+        task.actions.forEach { it.execute(task) }
+
+        val postFp = RewindCacheExplainSupport.mergePostExecutionOutputsAndDeps(preFp, task, root)
+        assertEquals(listOf("build/af04-out"), postFp.outputDirs)
+        assertEquals(listOf("build/af04-out/fresh-post.txt"), postFp.outputFiles)
+
+        // Direct mergeOutcomes check when whenReady precomputed metadata still holds deleted pre-exec descendant
+        val mergedOutcomes = RewindCacheExplainSupport.mergeOutcomes(
+            captured = mapOf(task.path to postFp),
+            outcomes = listOf(RewindHermeticityAuditor.CacheTaskOutcome(task.path, "EXECUTED", false, emptyList())),
+            precomputedOutputsAndDeps = mapOf(task.path to preMetadata)
+        ).single()
+        assertEquals(listOf("build/af04-out"), mergedOutcomes.outputDirs)
+        assertEquals(listOf("build/af04-out/fresh-post.txt"), mergedOutcomes.outputFiles)
+
+        // End-to-end RewindAuditService explainCache run
+        val e2eDir = temp.resolve("af04-e2e").apply { mkdirs() }
+        val e2eOutDir = e2eDir.resolve("build/gen").apply { mkdirs() }
+        e2eOutDir.resolve("deleted-before.txt").writeText("old")
+        e2eDir.resolve("settings.gradle.kts").writeText("rootProject.name = \"af04-e2e\"\n")
+        e2eDir.resolve("build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm")
+            }
+            val gen by tasks.registering {
+                val outDir = layout.buildDirectory.dir("gen")
+                outputs.dir(outDir)
+                doLast {
+                    val dir = outDir.get().asFile
+                    dir.resolve("deleted-before.txt").delete()
+                    dir.resolve("created-after.txt").writeText("new")
+                }
+            }
+            """.trimIndent()
+        )
+        org.gradle.testkit.runner.GradleRunner.create()
+            .withProjectDir(e2eDir)
+            .withPluginClasspath()
+            .withArguments("gen", "-Prewind.explainCache=true")
+            .build()
+
+        val fps = RewindCacheExplainSupport.readFingerprintsFile(
+            e2eDir.resolve("build/reports/rewind/cache-fingerprints.json")
+        ).associateBy { it.taskPath }
+        val genFp = fps.getValue(":gen")
+        assertEquals(listOf("build/gen"), genFp.outputDirs)
+        assertEquals(listOf("build/gen/created-after.txt"), genFp.outputFiles)
     }
 }

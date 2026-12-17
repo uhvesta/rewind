@@ -27,7 +27,9 @@ def _rewind_py_wheel_impl(ctx):
         rel = f.short_path
         if prefix and rel.startswith(prefix):
             rel = rel[len(prefix):]
-        args.add("--src", "{}={}".format(rel, f.path))
+        args.add("--file")
+        args.add(rel)
+        args.add(f.path)
 
     ctx.actions.run(
         outputs = [out],

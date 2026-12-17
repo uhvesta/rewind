@@ -133,6 +133,16 @@ static bool trace_file_contains_path(const char *file_path,
 #define TEST_LSTAT(p, st) rewind_lstat(p, st)
 #define TEST_RENAME(oldp, newp) rewind_rename(oldp, newp)
 #define TEST_RENAMEAT(odfd, oldp, ndfd, newp) rewind_renameat(odfd, oldp, ndfd, newp)
+#define TEST_POSIX_SPAWN(pid, p, fa, attr, argv, envp) \
+    rewind_posix_spawn(pid, p, fa, attr, argv, envp)
+#define TEST_POSIX_SPAWNP(pid, f, fa, attr, argv, envp) \
+    rewind_posix_spawnp(pid, f, fa, attr, argv, envp)
+#define TEST_SPAWN_FA_INIT(fa) rewind_posix_spawn_file_actions_init(fa)
+#define TEST_SPAWN_FA_DESTROY(fa) rewind_posix_spawn_file_actions_destroy(fa)
+#define TEST_SPAWN_FA_ADDOPEN(fa, fd, p, fl, m) \
+    rewind_posix_spawn_file_actions_addopen(fa, fd, p, fl, m)
+#define TEST_SPAWN_FA_ADDCHDIR_NP(fa, p) rewind_posix_spawn_file_actions_addchdir_np(fa, p)
+#define TEST_SPAWN_FA_ADDFCHDIR_NP(fa, fd) rewind_posix_spawn_file_actions_addfchdir_np(fa, fd)
 #else
 #define TEST_CLOSE(fd) close(fd)
 #define TEST_DUP2(oldfd, newfd) dup2(oldfd, newfd)
@@ -145,6 +155,16 @@ static bool trace_file_contains_path(const char *file_path,
 #define TEST_LSTAT(p, st) lstat(p, st)
 #define TEST_RENAME(oldp, newp) rename(oldp, newp)
 #define TEST_RENAMEAT(odfd, oldp, ndfd, newp) renameat(odfd, oldp, ndfd, newp)
+#define TEST_POSIX_SPAWN(pid, p, fa, attr, argv, envp) \
+    posix_spawn(pid, p, fa, attr, argv, envp)
+#define TEST_POSIX_SPAWNP(pid, f, fa, attr, argv, envp) \
+    posix_spawnp(pid, f, fa, attr, argv, envp)
+#define TEST_SPAWN_FA_INIT(fa) posix_spawn_file_actions_init(fa)
+#define TEST_SPAWN_FA_DESTROY(fa) posix_spawn_file_actions_destroy(fa)
+#define TEST_SPAWN_FA_ADDOPEN(fa, fd, p, fl, m) \
+    posix_spawn_file_actions_addopen(fa, fd, p, fl, m)
+#define TEST_SPAWN_FA_ADDCHDIR_NP(fa, p) posix_spawn_file_actions_addchdir_np(fa, p)
+#define TEST_SPAWN_FA_ADDFCHDIR_NP(fa, fd) posix_spawn_file_actions_addfchdir_np(fa, fd)
 #endif
 
 static void reset_trace_state_for_test(void) {
@@ -1330,6 +1350,264 @@ static void test_open_excl_and_fopen_x_do_not_follow_symlinks(const char *tmp_di
     CHECK(rmdir(real_dir) == 0);
 }
 
+static void write_exec_script(const char *path) {
+    int fd = rewind_raw_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    CHECK(fd >= 0);
+    const char script[] = "#!/bin/sh\nexit 0\n";
+    ssize_t wr = write(fd, script, sizeof(script) - 1u);
+    CHECK(wr == (ssize_t)(sizeof(script) - 1u));
+    CHECK(rewind_raw_close(fd) == 0);
+}
+
+static void test_posix_spawn_chdir_and_fchdir_resolution(const char *tmp_dir) {
+    reset_trace_state_for_test();
+
+    char trace_base[4096];
+    CHECK(snprintf(trace_base, sizeof(trace_base), "%s/spawn_chdir_trace.rwtr", tmp_dir) > 0);
+    CHECK(setenv(REWIND_TRACE_ENV_FILE, trace_base, 1) == 0);
+    unsetenv(REWIND_TRACE_ENV_SHM);
+
+    char orig_cwd[4096];
+    CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+
+    char base_dir[4096];
+    char caller_dir[4096];
+    char abs_spawn_dir[4096];
+    char rel_nested_dir[4096];
+    char fd_spawn_dir[4096];
+    char fd_nested_dir[4096];
+    char spawnp_dir[4096];
+    CHECK(snprintf(base_dir, sizeof(base_dir), "%s/af_gbn_06", tmp_dir) > 0);
+    CHECK(snprintf(caller_dir, sizeof(caller_dir), "%s/caller_cwd", base_dir) > 0);
+    CHECK(snprintf(abs_spawn_dir, sizeof(abs_spawn_dir), "%s/abs_spawn_dir", base_dir) > 0);
+    CHECK(snprintf(rel_nested_dir, sizeof(rel_nested_dir), "%s/rel_sub/inner", caller_dir) > 0);
+    CHECK(snprintf(fd_spawn_dir, sizeof(fd_spawn_dir), "%s/fd_spawn_dir", base_dir) > 0);
+    CHECK(snprintf(fd_nested_dir, sizeof(fd_nested_dir), "%s/nested", fd_spawn_dir) > 0);
+    CHECK(snprintf(spawnp_dir, sizeof(spawnp_dir), "%s/spawnp_dir", base_dir) > 0);
+
+    CHECK(mkdir(base_dir, 0755) == 0);
+    CHECK(mkdir(caller_dir, 0755) == 0);
+    CHECK(mkdir(abs_spawn_dir, 0755) == 0);
+    char rel_sub_dir[4096];
+    CHECK(snprintf(rel_sub_dir, sizeof(rel_sub_dir), "%s/rel_sub", caller_dir) > 0);
+    CHECK(mkdir(rel_sub_dir, 0755) == 0);
+    CHECK(mkdir(rel_nested_dir, 0755) == 0);
+    CHECK(mkdir(fd_spawn_dir, 0755) == 0);
+    CHECK(mkdir(fd_nested_dir, 0755) == 0);
+    CHECK(mkdir(spawnp_dir, 0755) == 0);
+
+    char abs_tool[4096];
+    char inner_tool[4096];
+    char fd_tool[4096];
+    char spawnp_rel_tool[4096];
+    char spawnp_path_tool[4096];
+#if defined(__APPLE__)
+    char caller_spawnp_decoy[4096];
+#endif
+    CHECK(snprintf(abs_tool, sizeof(abs_tool), "%s/abs_tool", abs_spawn_dir) > 0);
+    CHECK(snprintf(inner_tool, sizeof(inner_tool), "%s/inner_tool", rel_nested_dir) > 0);
+    CHECK(snprintf(fd_tool, sizeof(fd_tool), "%s/fd_tool", fd_nested_dir) > 0);
+    CHECK(snprintf(spawnp_rel_tool, sizeof(spawnp_rel_tool), "%s/spawnp_rel", spawnp_dir) > 0);
+    CHECK(snprintf(spawnp_path_tool, sizeof(spawnp_path_tool), "%s/spawnp_cmd", spawnp_dir) > 0);
+    write_exec_script(abs_tool);
+    write_exec_script(inner_tool);
+    write_exec_script(fd_tool);
+    write_exec_script(spawnp_rel_tool);
+    write_exec_script(spawnp_path_tool);
+#if defined(__APPLE__)
+    /* On macOS, posix_spawnp searches relative PATH='.' in caller_dir before handing
+     * './spawnp_cmd' to __posix_spawn, which then executes file_actions (chdir(spawnp_dir))
+     * first; giving the caller copy exit 42 proves spawnp_dir/spawnp_cmd executed. */
+    CHECK(snprintf(caller_spawnp_decoy, sizeof(caller_spawnp_decoy), "%s/spawnp_cmd", caller_dir) > 0);
+    {
+        FILE *df = fopen(caller_spawnp_decoy, "w");
+        CHECK(df != NULL);
+        CHECK(fputs("#!/bin/sh\nexit 42\n", df) >= 0);
+        CHECK(fclose(df) == 0);
+        CHECK(chmod(caller_spawnp_decoy, 0755) == 0);
+    }
+#endif
+
+    char canon_abs_tool[4096];
+    char canon_inner_tool[4096];
+    char canon_fd_tool[4096];
+    char canon_spawnp_rel[4096];
+    char canon_spawnp_cmd[4096];
+    char canon_caller_dir[4096];
+    char canon_fd_spawn_dir[4096];
+    CHECK(realpath(abs_tool, canon_abs_tool) != NULL);
+    CHECK(realpath(inner_tool, canon_inner_tool) != NULL);
+    CHECK(realpath(fd_tool, canon_fd_tool) != NULL);
+    CHECK(realpath(spawnp_rel_tool, canon_spawnp_rel) != NULL);
+    CHECK(realpath(spawnp_path_tool, canon_spawnp_cmd) != NULL);
+    CHECK(realpath(caller_dir, canon_caller_dir) != NULL);
+    CHECK(realpath(fd_spawn_dir, canon_fd_spawn_dir) != NULL);
+
+    CHECK(chdir(caller_dir) == 0);
+    CHECK(rewind_trace_sink_ready());
+
+    extern char **environ;
+
+    /* 1. posix_spawn with addchdir_np(abs_spawn_dir) and relative "./abs_tool". */
+    {
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, abs_spawn_dir) == 0);
+        char *argv[] = {"abs_tool", NULL};
+        pid_t child = -1;
+        CHECK(TEST_POSIX_SPAWN(&child, "./abs_tool", &fa, NULL, argv, environ) == 0);
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+    }
+
+    /* 2. posix_spawn with chained relative addchdir_np("rel_sub") -> addchdir_np("inner"). */
+    {
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, "rel_sub") == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, "inner") == 0);
+        char *argv[] = {"inner_tool", NULL};
+        pid_t child = -1;
+        CHECK(TEST_POSIX_SPAWN(&child, "./inner_tool", &fa, NULL, argv, environ) == 0);
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+    }
+
+    /* 3. posix_spawn with addfchdir_np(dir_fd) + relative addchdir_np("nested"). */
+    {
+        int dir_fd = rewind_raw_open(fd_spawn_dir, O_RDONLY, 0);
+        CHECK(dir_fd >= 0);
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDFCHDIR_NP(&fa, dir_fd) == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, "nested") == 0);
+        char *argv[] = {"fd_tool", NULL};
+        pid_t child = -1;
+        CHECK(TEST_POSIX_SPAWN(&child, "./fd_tool", &fa, NULL, argv, environ) == 0);
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+        CHECK(rewind_raw_close(dir_fd) == 0);
+    }
+
+    /* 4. posix_spawnp with addchdir_np: relative path containing '/' and bare cmd in PATH='.:/usr/bin'. */
+    {
+        const char *old_path_env = getenv("PATH");
+        char *saved_path_env = old_path_env != NULL ? strdup(old_path_env) : NULL;
+        CHECK(setenv("PATH", ".:/bin:/usr/bin", 1) == 0);
+
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDCHDIR_NP(&fa, spawnp_dir) == 0);
+
+        char *argv1[] = {"spawnp_rel", NULL};
+        pid_t c1 = -1;
+        CHECK(TEST_POSIX_SPAWNP(&c1, "./spawnp_rel", &fa, NULL, argv1, environ) == 0);
+        int st1 = 0;
+        CHECK(waitpid(c1, &st1, 0) == c1);
+        CHECK(WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+
+        char *argv2[] = {"spawnp_cmd", NULL};
+        pid_t c2 = -1;
+        CHECK(TEST_POSIX_SPAWNP(&c2, "spawnp_cmd", &fa, NULL, argv2, environ) == 0);
+        int st2 = 0;
+        CHECK(waitpid(c2, &st2, 0) == c2);
+        CHECK(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+        if (saved_path_env != NULL) {
+            CHECK(setenv("PATH", saved_path_env, 1) == 0);
+            free(saved_path_env);
+        } else {
+            unsetenv("PATH");
+        }
+    }
+
+    /* 5. Unresolvable fchdir fd emits <unresolved-spawn-cwd>/... rather than caller cwd. */
+    {
+        int closed_fd = rewind_raw_open(fd_spawn_dir, O_RDONLY, 0);
+        CHECK(closed_fd >= 0);
+        posix_spawn_file_actions_t fa;
+        CHECK(TEST_SPAWN_FA_INIT(&fa) == 0);
+        CHECK(TEST_SPAWN_FA_ADDFCHDIR_NP(&fa, closed_fd) == 0);
+        CHECK(rewind_raw_close(closed_fd) == 0);
+
+        char *argv[] = {"missing_tool", NULL};
+        pid_t child = -1;
+        int rc = TEST_POSIX_SPAWN(&child, "./missing_tool", &fa, NULL, argv, environ);
+        if (rc == 0 && child > 0) {
+            int st = 0;
+            (void)waitpid(child, &st, 0);
+        }
+        CHECK(TEST_SPAWN_FA_DESTROY(&fa) == 0);
+    }
+
+    char expected_abs_req[4096];
+    char expected_inner_req[4096];
+    char expected_fd_req[4096];
+    char expected_spawnp_rel_req[4096];
+    char expected_spawnp_cmd_req[4096];
+    char wrong_caller_abs_req[4096];
+    char wrong_caller_missing_req[4096];
+    CHECK(snprintf(expected_abs_req, sizeof(expected_abs_req), "%s/abs_tool", abs_spawn_dir) > 0);
+    CHECK(snprintf(expected_inner_req, sizeof(expected_inner_req), "%s/rel_sub/inner/inner_tool",
+                   canon_caller_dir) > 0);
+    CHECK(snprintf(expected_fd_req, sizeof(expected_fd_req), "%s/nested/fd_tool",
+                   canon_fd_spawn_dir) > 0);
+    CHECK(snprintf(expected_spawnp_rel_req, sizeof(expected_spawnp_rel_req), "%s/spawnp_rel",
+                   spawnp_dir) > 0);
+    CHECK(snprintf(expected_spawnp_cmd_req, sizeof(expected_spawnp_cmd_req), "%s/spawnp_cmd",
+                   spawnp_dir) > 0);
+    CHECK(snprintf(wrong_caller_abs_req, sizeof(wrong_caller_abs_req), "%s/abs_tool",
+                   canon_caller_dir) > 0);
+    CHECK(snprintf(wrong_caller_missing_req, sizeof(wrong_caller_missing_req), "%s/missing_tool",
+                   canon_caller_dir) > 0);
+
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, expected_abs_req,
+                                canon_abs_tool) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, wrong_caller_abs_req,
+                                NULL) == 0u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, expected_inner_req,
+                                canon_inner_tool) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, expected_fd_req,
+                                canon_fd_tool) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, expected_spawnp_rel_req,
+                                canon_spawnp_rel) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, expected_spawnp_cmd_req,
+                                canon_spawnp_cmd) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC,
+                                "<unresolved-spawn-cwd>/./missing_tool", NULL) == 1u);
+    CHECK(trace_file_count_pair(g_trace_file_path, REWIND_TRACE_OP_EXEC, wrong_caller_missing_req,
+                                NULL) == 0u);
+
+    int sink_fd = atomic_load_explicit(&g_trace_fd, memory_order_acquire);
+    CHECK(TEST_CLOSE(sink_fd) == 0);
+    CHECK(chdir(orig_cwd) == 0);
+
+    CHECK(unlink(g_trace_file_path) == 0);
+    CHECK(unlink(abs_tool) == 0);
+    CHECK(unlink(inner_tool) == 0);
+    CHECK(unlink(fd_tool) == 0);
+    CHECK(unlink(spawnp_rel_tool) == 0);
+    CHECK(unlink(spawnp_path_tool) == 0);
+#if defined(__APPLE__)
+    CHECK(unlink(caller_spawnp_decoy) == 0);
+#endif
+    CHECK(rmdir(spawnp_dir) == 0);
+    CHECK(rmdir(fd_nested_dir) == 0);
+    CHECK(rmdir(fd_spawn_dir) == 0);
+    CHECK(rmdir(rel_nested_dir) == 0);
+    CHECK(rmdir(rel_sub_dir) == 0);
+    CHECK(rmdir(caller_dir) == 0);
+    CHECK(rmdir(abs_spawn_dir) == 0);
+    CHECK(rmdir(base_dir) == 0);
+}
+
 int main(void) {
     char tmp_dir[] = "/tmp/rewind-trace-test.XXXXXX";
     CHECK(mkdtemp(tmp_dir) != NULL);
@@ -1425,6 +1703,7 @@ int main(void) {
     test_rename_destination_canonicalizes_parent_when_leaf_missing(tmp_dir);
     test_following_missing_leaf_and_dangling_symlink_resolution(tmp_dir);
     test_open_excl_and_fopen_x_do_not_follow_symlinks(tmp_dir);
+    test_posix_spawn_chdir_and_fchdir_resolution(tmp_dir);
 
     rmdir(tmp_dir);
     printf("PASS: rewind_trace_test\n");

@@ -640,8 +640,12 @@ def test_oss_p0_9b_net_replay_connect_ex_and_closed_socket_ebadf(
 
     patch.install_patches()
     try:
-        # Case 1: net_replay with inbound frame -> connect_ex, send, recv, then close -> EBADF
-        with sota_context(net_replay=True, net_replay_frames=frames):
+        # Case 1: net_replay with inbound-only frame (compatibility opt-in) -> connect_ex, send, recv, then close -> EBADF
+        with sota_context(
+            net_replay=True,
+            net_replay_frames=frames,
+            net_replay_allow_unrecorded_outbound=True,
+        ):
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 assert sock.connect_ex(("203.0.113.1", 9999)) == 0

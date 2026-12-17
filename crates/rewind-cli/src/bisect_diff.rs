@@ -157,10 +157,24 @@ pub struct BisectOrderExecution {
     pub store_dir: PathBuf,
 }
 
-fn extract_victim_attribution_from_store(
+fn run_passed_in_store(store: &RunStore, run_id: &str) -> bool {
+    if let Ok((rec, _)) = store.read_run_record(run_id) {
+        return classify_outcome(&rec) == OutcomeClass::TargetPass;
+    }
+    let wr_path = store.root().join(run_id).join(".worker_result.json");
+    if let Ok(text) = std::fs::read_to_string(&wr_path) {
+        if let Ok(wr) = serde_json::from_str::<rewind_core::schema::WorkerResult>(&text) {
+            return wr.status == rewind_core::schema::RunStatus::Pass && wr.exit_code == 0;
+        }
+    }
+    false
+}
+
+fn extract_victim_attribution_from_store_with_outcome(
     store: &RunStore,
     run_id: &str,
     explicit_victim: Option<&str>,
+    aggregate_passed: Option<bool>,
 ) -> (Option<bool>, Vec<String>, Vec<String>) {
     let run_dir = store.root().join(run_id);
     let Ok((events, _)) = store.read_run_events(&run_dir) else {
@@ -185,15 +199,19 @@ fn extract_victim_attribution_from_store(
             }
         }
     }
+    let agg_pass = aggregate_passed.unwrap_or_else(|| run_passed_in_store(store, run_id));
     let victim_failed = explicit_victim.and_then(|victim| {
         if failed_tests
             .iter()
             .any(|t| test_id_matches(t, victim) || test_id_matches_victim(t, victim))
         {
             Some(true)
-        } else if passed_tests
-            .iter()
-            .any(|t| test_id_matches(t, victim) || test_id_matches_victim(t, victim))
+        } else if passed_tests.iter().any(|t| test_id_matches(t, victim)) {
+            Some(false)
+        } else if agg_pass
+            && passed_tests
+                .iter()
+                .any(|t| test_id_matches_victim(t, victim))
         {
             Some(false)
         } else {
@@ -201,6 +219,14 @@ fn extract_victim_attribution_from_store(
         }
     });
     (victim_failed, passed_tests, failed_tests)
+}
+
+fn extract_victim_attribution_from_store(
+    store: &RunStore,
+    run_id: &str,
+    explicit_victim: Option<&str>,
+) -> (Option<bool>, Vec<String>, Vec<String>) {
+    extract_victim_attribution_from_store_with_outcome(store, run_id, explicit_victim, None)
 }
 
 /// Execute test-order bisection using `backend` and `RunStore`, retaining only
@@ -330,7 +356,12 @@ pub fn execute_bisect_order_with_backend(
 
         let outcome_class = classify_outcome(&rec);
         let (victim_failed, passed_tests, failed_tests) =
-            extract_victim_attribution_from_store(&store, &rec.run_id, args.victim.as_deref());
+            extract_victim_attribution_from_store_with_outcome(
+                &store,
+                &rec.run_id,
+                args.victim.as_deref(),
+                Some(outcome_class == OutcomeClass::TargetPass),
+            );
         Ok(VictimBisectOutcome {
             outcome: BisectOutcome {
                 passed: outcome_class == OutcomeClass::TargetPass,
@@ -2160,5 +2191,213 @@ mod tests {
         assert_eq!(exec.report.polluter, None);
         assert!(exec.report.minimal_order.is_empty());
         assert!(RunStore::new(store_path).list_runs(None, None, 50).unwrap().is_empty());
+    }
+
+    struct MockClassVictimPartialMethodBackend {
+        work_dir: PathBuf,
+    }
+
+    impl WorkerAdapter for MockClassVictimPartialMethodBackend {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let tests: Vec<&str> = req.target.split_whitespace().collect();
+            let has_bystander = tests.iter().any(|t| *t == "com.example.BystanderTest");
+            let mut events = vec![CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::RunStart,
+                op: "start".to_string(),
+                loc: String::new(),
+                res: String::new(),
+                detail: req.target.clone(),
+            }];
+            if has_bystander {
+                events.push(CanonicalEvent {
+                    step: 1,
+                    t: 10,
+                    tid: "T0".to_string(),
+                    kind: EventKind::Step,
+                    op: "ASSERTION_ENTRY".to_string(),
+                    loc: String::new(),
+                    res: "com.example.BystanderTest#testOther".to_string(),
+                    detail: "AssertionError".to_string(),
+                });
+            }
+            // Simulate class-level `ExampleTest` where `alwaysPass` passed with ASSERTION_ENTRY,
+            // while `alwaysFail` threw a non-assertion RuntimeException (so no ASSERTION_ENTRY).
+            events.push(CanonicalEvent {
+                step: 2,
+                t: 20,
+                tid: "T0".to_string(),
+                kind: EventKind::Step,
+                op: "ASSERTION_ENTRY".to_string(),
+                loc: String::new(),
+                res: "com.example.ExampleTest#alwaysPass".to_string(),
+                detail: String::new(),
+            });
+            let events_text = serialize_events(&events)?;
+            fs::write(run_dir.join("events.jsonl"), &events_text)?;
+            let hash = compute_event_hash(&events_text);
+            let result = WorkerResult {
+                status: RunStatus::Fail,
+                exit_code: 1,
+                steps: events.len() as u64,
+                virtual_time_ns: 20,
+                event_count: Some(events.len() as u64),
+                event_hash: Some(hash),
+                failure: Some(FailureInfo {
+                    kind: "runtime_error".to_string(),
+                    message: "RuntimeException: alwaysFail crashed".to_string(),
+                    step: Some(2),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                had_unmanaged: false,
+                had_external_io: false,
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                instrumentation_gaps: None,
+            };
+            fs::write(
+                run_dir.join(".worker_result.json"),
+                serde_json::to_string(&result)?,
+            )?;
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 0".to_string()],
+                env: Vec::new(),
+                cwd: Some(self.work_dir.clone()),
+            })
+        }
+    }
+
+    impl CliBackend for MockClassVictimPartialMethodBackend {
+        fn tool_name(&self) -> &'static str {
+            "mock_class_victim_partial"
+        }
+
+        fn resolve_for_check(
+            &self,
+            args: &CheckArgs,
+            _timeout_virtual_ns: u64,
+        ) -> Result<ResolvedRunContext> {
+            let target = args.target.join(" ");
+            Ok(ResolvedRunContext {
+                runtime: RuntimeKind::Jvm,
+                runtime_version: "21.0.5".to_string(),
+                target: target.clone(),
+                target_kind: "junit".to_string(),
+                preempt_on: "line".to_string(),
+                inputs_hash: format!("sha256:{}", target.len()),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: args.perturbations.to_config(),
+                adapter: Box::new(MockClassVictimPartialMethodBackend {
+                    work_dir: self.work_dir.clone(),
+                }),
+            })
+        }
+
+        fn resolve_for_existing(
+            &self,
+            _record: &RunRecord,
+        ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn af_rust_03_driver_preserves_none_for_class_level_victim_with_partial_passing_method() {
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("runs");
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let store = RunStore::new(store_path.clone());
+        let cls = "com.example.ExampleTest";
+        let m_pass = "com.example.ExampleTest#alwaysPass";
+        let (_rid, rdir) = store.allocate_run_dir("cls_partial_01").unwrap();
+        let evs = vec![CanonicalEvent {
+            step: 1,
+            t: 10,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: m_pass.to_string(),
+            detail: String::new(),
+        }];
+        fs::write(rdir.join("events.jsonl"), serialize_events(&evs).unwrap()).unwrap();
+
+        // Failing aggregate run with only `ExampleTest#alwaysPass` in events.jsonl -> None.
+        let (vf_fail, passed, failed) = extract_victim_attribution_from_store_with_outcome(
+            &store,
+            "cls_partial_01",
+            Some(cls),
+            Some(false),
+        );
+        assert_eq!(vf_fail, None);
+        assert_eq!(passed, vec![m_pass.to_string()]);
+        assert!(failed.is_empty());
+
+        // Passing aggregate run with `ExampleTest#alwaysPass` -> Some(false).
+        let (vf_pass, _, _) = extract_victim_attribution_from_store_with_outcome(
+            &store,
+            "cls_partial_01",
+            Some(cls),
+            Some(true),
+        );
+        assert_eq!(vf_pass, Some(false));
+
+        // End-to-end driver must return `inconclusive` (not false `found_pair(Brittle)`).
+        let args = BisectOrderArgs {
+            runtime: RuntimeChoice::Jvm,
+            victim: Some(cls.to_string()),
+            test_order_seed: None,
+            max_runs: 50,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual: "30s".to_string(),
+            granularity: CliGranularity::Full,
+            debug: false,
+            store: Some(store_path),
+            json: false,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: CommonPerturbationArgs::default(),
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            tests: vec!["com.example.BystanderTest".to_string(), cls.to_string()],
+        };
+        let exec = execute_bisect_order_with_backend(
+            &args,
+            &MockClassVictimPartialMethodBackend { work_dir },
+        )
+        .unwrap();
+        assert_eq!(exec.report.status, "inconclusive");
+        assert_eq!(exec.report.dependency_kind, None);
+        assert!(exec.report.state_setters.is_empty());
     }
 }

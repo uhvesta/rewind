@@ -1,10 +1,10 @@
 pub mod project;
 pub mod worker;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 use project::{
-    classify_target_kind, classify_target_kind_args, discover_project, discover_project_in,
+    classify_target_kind, classify_target_kind_args, discover_project_in_with_runner,
     extract_target_token, resolve_target_tokens_for_project, PreemptOn, RunnerMode,
 };
 use rewind_cli_common::cli::{CheckArgs, CliStrategy};
@@ -34,6 +34,36 @@ fn fold_clock_epoch_ms_into_inputs_hash(inputs_hash: String, clock_epoch_ms: Opt
     } else {
         digest
     }
+}
+
+fn mark_inputs_hash_uncacheable_if(inputs_hash: String, uncacheable: bool) -> String {
+    if uncacheable && !is_uncacheable_inputs_hash(&inputs_hash) {
+        format!("{UNCACHEABLE_INPUTS_HASH_PREFIX}{inputs_hash}")
+    } else {
+        inputs_hash
+    }
+}
+
+fn append_script_import_input_root(
+    base_roots: &[PathBuf],
+    project_root: &Path,
+    target: &str,
+    target_kind: &str,
+) -> (Vec<PathBuf>, bool) {
+    let mut roots = base_roots.to_vec();
+    let mut uncacheable = false;
+    match project::resolve_external_script_import_dir(project_root, target, target_kind) {
+        project::ExternalScriptImportDir::Dir(dir) => {
+            if !roots.iter().any(|existing| existing == &dir) {
+                roots.push(dir);
+            }
+        }
+        project::ExternalScriptImportDir::Uncacheable => {
+            uncacheable = true;
+        }
+        project::ExternalScriptImportDir::None => {}
+    }
+    (roots, uncacheable)
 }
 
 #[derive(Clone, Debug, Args)]
@@ -256,18 +286,35 @@ impl CliBackend for PythonBackend {
             None
         };
         let effective_python = self.extra.python.as_deref().or(recorded_python.as_deref());
+        let effective_runner = if self.extra.runner != RunnerMode::Auto {
+            self.extra.runner
+        } else {
+            match record.target_kind() {
+                Some("pytest") => RunnerMode::Pytest,
+                Some("unittest") => RunnerMode::Unittest,
+                Some("script") => RunnerMode::Script,
+                _ => RunnerMode::Auto,
+            }
+        };
         let proj = match recorded_project_root.as_deref() {
-            Some(root) => discover_project_in(
+            Some(root) => discover_project_in_with_runner(
                 root,
                 effective_python,
                 self.extra.venv.as_deref(),
                 Some(&record.target),
+                effective_runner,
             )?,
-            None => discover_project(
-                effective_python,
-                self.extra.venv.as_deref(),
-                Some(&record.target),
-            )?,
+            None => {
+                let cwd = std::env::current_dir()
+                    .context("failed to determine current working directory")?;
+                discover_project_in_with_runner(
+                    &cwd,
+                    effective_python,
+                    self.extra.venv.as_deref(),
+                    Some(&record.target),
+                    effective_runner,
+                )?
+            }
         };
         let project_root = recorded_project_root.unwrap_or(proj.project_root);
 
@@ -311,9 +358,15 @@ impl CliBackend for PythonBackend {
             &record.perturbations,
             record.seed,
         );
+        let (input_roots, script_import_uncacheable) = append_script_import_input_root(
+            &proj.workspace_input_roots,
+            &project_root,
+            &record.target,
+            &target_kind,
+        );
         let recomputed_inputs_hash = hash_python_inputs_with_workspace(
             &project_root,
-            &proj.workspace_input_roots,
+            &input_roots,
             &proj.python_version,
             &record.target,
             record.max_steps,
@@ -325,7 +378,8 @@ impl CliBackend for PythonBackend {
             &record.perturbations,
         )
         .ok()
-        .map(|h| fold_clock_epoch_ms_into_inputs_hash(h, record.perturbations.clock_epoch_ms));
+        .map(|h| fold_clock_epoch_ms_into_inputs_hash(h, record.perturbations.clock_epoch_ms))
+        .map(|h| mark_inputs_hash_uncacheable_if(h, script_import_uncacheable));
 
         let adapter = PythonWorker {
             python_exe: proj.python_exe,
@@ -357,11 +411,12 @@ impl PythonBackend {
     ) -> Result<ResolvedRunContext> {
         let hint = extract_target_token(&args.target)
             .or_else(|| args.target.first().map(|s| s.as_str()));
-        let proj = discover_project_in(
+        let proj = discover_project_in_with_runner(
             start_dir,
             self.extra.python.as_deref(),
             self.extra.venv.as_deref(),
             hint,
+            self.extra.runner,
         )?;
 
         let (target, target_kind) = if args.target.is_empty() {
@@ -400,21 +455,30 @@ impl PythonBackend {
             RuntimeKind::Python,
             args.all_deterministic,
         )?;
-        let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
-            hash_python_inputs_with_workspace(
-                &proj.project_root,
-                &proj.workspace_input_roots,
-                &proj.python_version,
-                &target,
-                args.max_steps,
-                timeout_virtual_ns,
-                &[target_kind.clone(), preempt_on.clone()],
-                DEFAULT_VIRTUAL_CPUS,
-                DEFAULT_TIMEZONE,
-                DEFAULT_LOCALE,
-                &perturbations,
-            )?,
-            perturbations.clock_epoch_ms,
+        let (input_roots, script_import_uncacheable) = append_script_import_input_root(
+            &proj.workspace_input_roots,
+            &proj.project_root,
+            &target,
+            &target_kind,
+        );
+        let inputs_hash = mark_inputs_hash_uncacheable_if(
+            fold_clock_epoch_ms_into_inputs_hash(
+                hash_python_inputs_with_workspace(
+                    &proj.project_root,
+                    &input_roots,
+                    &proj.python_version,
+                    &target,
+                    args.max_steps,
+                    timeout_virtual_ns,
+                    &[target_kind.clone(), preempt_on.clone()],
+                    DEFAULT_VIRTUAL_CPUS,
+                    DEFAULT_TIMEZONE,
+                    DEFAULT_LOCALE,
+                    &perturbations,
+                )?,
+                perturbations.clock_epoch_ms,
+            ),
+            script_import_uncacheable,
         );
 
         let runtime_opts = PythonRuntimeOptions::for_check_args(args);
@@ -3146,6 +3210,282 @@ exit 0
         assert_eq!(report.category, TriageCategory::OrderDependency);
         assert!(report.order_dependent);
         assert_eq!(report.runs_executed, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_rust_04_external_script_import_dir_invalidates_inputs_hash_and_bypasses_cache_on_unreadable()
+    {
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::{detect_inputs_drift, CliBackend};
+        use rewind_core::runner::{execute_single_run_detailed, RunMode, RunRequest};
+        use rewind_core::schema::{
+            PerturbationConfig, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+            DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
+        };
+        use rewind_core::snapshot::SnapshotRunConfig;
+        use rewind_core::store::RunStore;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _env_lock = crate::worker::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        let prev_pythonpath = std::env::var_os("PYTHONPATH");
+        std::env::remove_var("REWIND_NO_CACHE");
+        std::env::remove_var("PYTHONPATH");
+        struct RestoreEnv {
+            no_cache: Option<std::ffi::OsString>,
+            pythonpath: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.no_cache {
+                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                    None => std::env::remove_var("REWIND_NO_CACHE"),
+                }
+                match &self.pythonpath {
+                    Some(v) => std::env::set_var("PYTHONPATH", v),
+                    None => std::env::remove_var("PYTHONPATH"),
+                }
+            }
+        }
+        let _env_guard = RestoreEnv {
+            no_cache: prev_no_cache,
+            pythonpath: prev_pythonpath,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "rewindpy_af_rust_04_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let ext_dir = base.join("outside_scripts");
+        let venv_bin = proj_dir.join(".venv/bin");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::write(proj_dir.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(proj_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+
+        let ext_script = ext_dir.join("run_job.py");
+        let ext_helper = ext_dir.join("helper_mod.py");
+        let ext_data = ext_dir.join("data.json");
+        std::fs::write(&ext_script, "import helper_mod\n").unwrap();
+        std::fs::write(&ext_helper, "VAL = 1\n").unwrap();
+        std::fs::write(&ext_data, "{\"v\":1}\n").unwrap();
+
+        let count_file = base.join("exec_count.log");
+        let fake_py = venv_bin.join("python");
+        let stub = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo '3.12.0'
+  echo '1'
+  exit 0
+fi
+echo run >> "{count}"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"run_job.py:1","res":"x","detail":""}}
+EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
+cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}}
+EOF
+exit 0
+"#,
+            count = count_file.display()
+        );
+        std::fs::write(&fake_py, stub).unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let resolve_now = || {
+            let cli = RewindCli::<PythonCliExtra>::try_parse_from([
+                "rewindpy",
+                "--python",
+                fake_py.to_str().unwrap(),
+                "check",
+                "--",
+                ext_script.to_str().unwrap(),
+            ])
+            .unwrap();
+            let CliCommand::Check(check_args) = cli.command else {
+                unreachable!();
+            };
+            let backend = PythonBackend { extra: cli.extra };
+            backend
+                .resolve_for_check_in(&check_args, 30_000_000_000, &proj_dir)
+                .unwrap()
+        };
+
+        let resolved1 = resolve_now();
+        assert_eq!(resolved1.target_kind, "script");
+        assert!(!is_uncacheable_inputs_hash(&resolved1.inputs_hash));
+
+        let store = RunStore::new(base.join("runs"));
+        let make_req = |resolved: &ResolvedRunContext| RunRequest {
+            runtime: RuntimeKind::Python,
+            target: resolved.target.clone(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100_000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: resolved.inputs_hash.clone(),
+            runtime_version: resolved.runtime_version.clone(),
+            unmanaged_block_ms: 2000,
+            target_kind: resolved.target_kind.clone(),
+            preempt_on: resolved.preempt_on.clone(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: resolved.perturbations.clone(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: SnapshotRunConfig::default(),
+            no_warm_pool: true,
+        };
+
+        assert!(!execute_single_run_detailed(&store, resolved1.adapter.as_ref(), &make_req(&resolved1))
+            .unwrap()
+            .cache_hit);
+        assert!(execute_single_run_detailed(&store, resolved1.adapter.as_ref(), &make_req(&resolved1))
+            .unwrap()
+            .cache_hit);
+
+        // Editing sibling module in `script.parent()` invalidates inputs_hash, triggers drift,
+        // and misses cache.
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "pyext_script_01".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: resolved1.runtime_version.clone(),
+            target: resolved1.target.clone(),
+            command: vec![
+                fake_py.to_string_lossy().into_owned(),
+                "-m".to_string(),
+                "rewindpy.fork_server".to_string(),
+                "--project-root".to_string(),
+                proj_dir.to_string_lossy().into_owned(),
+            ],
+            inputs_hash: resolved1.inputs_hash.clone(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100_000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: rewind_core::schema::RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: {
+                let mut p = PerturbationConfig::default();
+                p.target_kind = Some("script".to_string());
+                p.preempt_on = Some(resolved1.preempt_on.clone());
+                p
+            },
+        };
+        std::fs::write(&ext_helper, "VAL = 2\n").unwrap();
+        let resolved2 = resolve_now();
+        assert_ne!(resolved2.inputs_hash, resolved1.inputs_hash);
+        let existing_drift = PythonBackend {
+            extra: PythonCliExtra::default(),
+        }
+        .resolve_for_existing_detailed(&rec)
+        .unwrap();
+        assert_eq!(
+            existing_drift.inputs_hash.as_deref(),
+            Some(resolved2.inputs_hash.as_str())
+        );
+        assert!(detect_inputs_drift(&resolved1.inputs_hash, &resolved2.inputs_hash).is_some());
+        assert!(!execute_single_run_detailed(&store, resolved2.adapter.as_ref(), &make_req(&resolved2))
+            .unwrap()
+            .cache_hit);
+
+        // Unreadable/broken symlink inside `script.parent()` marks inputs_hash and launch_fingerprint
+        // uncacheable and bypasses cache.
+        let broken = ext_dir.join("broken_import.py");
+        symlink(ext_dir.join("missing.py"), &broken).unwrap();
+        let resolved_uncacheable = resolve_now();
+        assert!(is_uncacheable_inputs_hash(&resolved_uncacheable.inputs_hash));
+        assert!(is_uncacheable_inputs_hash(
+            &resolved_uncacheable
+                .adapter
+                .launch_fingerprint(&make_req(&resolved_uncacheable))
+        ));
+        assert!(!execute_single_run_detailed(
+            &store,
+            resolved_uncacheable.adapter.as_ref(),
+            &make_req(&resolved_uncacheable)
+        )
+        .unwrap()
+        .cache_hit);
+        assert!(!execute_single_run_detailed(
+            &store,
+            resolved_uncacheable.adapter.as_ref(),
+            &make_req(&resolved_uncacheable)
+        )
+        .unwrap()
+        .cache_hit);
 
         let _ = std::fs::remove_dir_all(&base);
     }

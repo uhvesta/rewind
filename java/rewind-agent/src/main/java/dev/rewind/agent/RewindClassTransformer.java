@@ -2220,6 +2220,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private String className = "";
         private String sourceFile = "";
         private boolean isThreadSubclass = false;
+        private boolean isDirectRewindThreadSubclass = false;
         private boolean isLockSubclass = false;
         private boolean isInterface = false;
         private boolean classIsEnum = false;
@@ -2290,6 +2291,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             String rewrittenSuper = substitution(superName);
             String actualSuper = rewrittenSuper != null ? rewrittenSuper : superName;
+            this.isDirectRewindThreadSubclass = REWIND_THREAD.equals(actualSuper);
             if (isThreadSubclass(loader, superName)) {
                 this.isThreadSubclass = true;
             } else if ("java/util/concurrent/locks/ReentrantLock".equals(superName)) {
@@ -4110,6 +4112,44 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
+        private boolean shouldRewriteThreadCall(int opcode, String owner, String name, String descriptor) {
+            if (!shouldRewriteThreadVirtualCall(owner, name, descriptor)) {
+                return false;
+            }
+            if (opcode == Opcodes.INVOKESPECIAL) {
+                return fieldMetaCache.resolvesToThreadVirtualMethod(loader, owner, name, descriptor);
+            }
+            return true;
+        }
+
+        private void emitThreadSuperHook(
+                int opcode,
+                String owner,
+                String name,
+                String descriptor,
+                boolean isInterface,
+                String hookName,
+                String hookDescriptor
+        ) {
+            if (enclosing.isDirectRewindThreadSubclass) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hookName, hookDescriptor, false);
+                return;
+            }
+            if (enclosing.computeMaxsMode) {
+                throw new RequiresComputeFramesException();
+            }
+            super.visitInsn(Opcodes.DUP);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "hasRawOrManagedThreadSuper", "(Ljava/lang/Thread;)Z", false);
+            Label lblFallback = new Label();
+            Label lblEnd = new Label();
+            super.visitJumpInsn(Opcodes.IFEQ, lblFallback);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hookName, hookDescriptor, false);
+            super.visitJumpInsn(Opcodes.GOTO, lblEnd);
+            super.visitLabel(lblFallback);
+            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            super.visitLabel(lblEnd);
+        }
+
         private boolean shouldRewriteThreadVirtualCall(String owner, String name, String descriptor) {
             if ("java/lang/Thread".equals(owner) || REWIND_THREAD.equals(owner)) {
                 return true;
@@ -4182,8 +4222,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return enclosing.locationBridge("objectWait", "(Ljava/lang/Object;" + desc.substring(1), currentLine);
                     }
                 }
-                if ("java/lang/Thread".equals(owner) || ("join".equals(name) && fieldMetaCache.isThreadClass(loader, owner))) {
-                    if ("interrupt".equals(name) && "()V".equals(desc) && "java/lang/Thread".equals(owner)) {
+                if (fieldMetaCache.isThreadClass(loader, owner)) {
+                    if ("interrupt".equals(name) && "()V".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "threadInterrupt", "(Ljava/lang/Thread;)V", false);
                     }
                     if ("join".equals(name) && ("()V".equals(desc) || "(J)V".equals(desc) || "(JI)V".equals(desc))) {
@@ -5327,12 +5367,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             // Thread.getId / Thread.threadId & consistent Object.hashCode (also active in <clinit>)
-            if (opcode == Opcodes.INVOKEVIRTUAL
+            if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL)
                     && ("getId".equals(name) || "threadId".equals(name))
                     && "()J".equals(descriptor)
-                    && shouldRewriteThreadVirtualCall(owner, name, descriptor)) {
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS,
-                        "threadId".equals(name) ? "threadThreadId" : "threadGetId", "(Ljava/lang/Thread;)J", false);
+                    && shouldRewriteThreadCall(opcode, owner, name, descriptor)) {
+                if ("threadId".equals(name)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadThreadId", "(Ljava/lang/Thread;)J", false);
+                    return;
+                }
+                if (opcode == Opcodes.INVOKESPECIAL) {
+                    emitThreadSuperHook(opcode, owner, name, descriptor, isInterface,
+                            "threadGetIdSuper", "(Ljava/lang/Thread;)J");
+                } else {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadGetId", "(Ljava/lang/Thread;)J", false);
+                }
                 return;
             }
             if ("hashCode".equals(name) && "()I".equals(descriptor)) {
@@ -5687,7 +5735,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             // Thread.join / Thread.isAlive / Thread.interrupt / Thread.isVirtual / Thread.getState (on Thread or subclass)
-            if (opcode == Opcodes.INVOKEVIRTUAL && fieldMetaCache.isThreadClass(loader, owner)) {
+            if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL)
+                    && fieldMetaCache.isThreadClass(loader, owner)
+                    && (opcode != Opcodes.INVOKESPECIAL
+                    || fieldMetaCache.resolvesToThreadVirtualMethod(loader, owner, name, descriptor))) {
+                boolean isSuper = (opcode == Opcodes.INVOKESPECIAL);
                 if ("join".equals(name)
                         && ("()V".equals(descriptor) || "(J)V".equals(descriptor) || "(JI)V".equals(descriptor))) {
                     pushFileLine();
@@ -5707,11 +5759,31 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return;
                 }
                 if ("interrupt".equals(name) && "()V".equals(descriptor)) {
+                    if (isSuper) {
+                        if (enclosing.isDirectRewindThreadSubclass
+                                && ("java/lang/Thread".equals(owner) || REWIND_THREAD.equals(owner))) {
+                            super.visitMethodInsn(Opcodes.INVOKESPECIAL, REWIND_THREAD, "interrupt", "()V", false);
+                        } else {
+                            if (enclosing.computeMaxsMode) {
+                                throw new RequiresComputeFramesException();
+                            }
+                            super.visitInsn(Opcodes.DUP);
+                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterSuperThreadInterrupt",
+                                    "(Ljava/lang/Thread;)V", false);
+                        }
+                        return;
+                    }
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadInterrupt", "(Ljava/lang/Thread;)V", false);
                     return;
                 }
                 if ("isInterrupted".equals(name) && "()Z".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadIsInterrupted", "(Ljava/lang/Thread;)Z", false);
+                    if (isSuper) {
+                        emitThreadSuperHook(opcode, owner, name, descriptor, isInterface,
+                                "threadIsInterruptedSuper", "(Ljava/lang/Thread;)Z");
+                    } else {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadIsInterrupted", "(Ljava/lang/Thread;)Z", false);
+                    }
                     return;
                 }
                 if ("isVirtual".equals(name) && "()Z".equals(descriptor)
@@ -5720,7 +5792,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return;
                 }
                 if ("getState".equals(name) && "()Ljava/lang/Thread$State;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadGetState", "(Ljava/lang/Thread;)Ljava/lang/Thread$State;", false);
+                    if (isSuper) {
+                        emitThreadSuperHook(opcode, owner, name, descriptor, isInterface,
+                                "threadGetStateSuper", "(Ljava/lang/Thread;)Ljava/lang/Thread$State;");
+                    } else {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadGetState", "(Ljava/lang/Thread;)Ljava/lang/Thread$State;", false);
+                    }
                     return;
                 }
             }

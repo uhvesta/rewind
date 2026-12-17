@@ -1297,11 +1297,13 @@ class HardeningRtTest {
             assertEquals(2, exec.getQueue().size());
             assertFalse(exec.getQueue().isEmpty());
             assertTrue(exec.getQueue().contains(f1));
-            assertTrue(exec.getQueue().contains(r1));
+            assertFalse(exec.getQueue().contains(r1));
             assertEquals(2, exec.getQueue().toArray().length);
 
-            // remove(Runnable) removes matching scheduled task
-            assertTrue(exec.remove(r1));
+            // Public remove(Runnable) matches the queued ScheduledFuture (not the raw command) per JDK STPE
+            assertFalse(exec.remove(r1));
+            assertEquals(2, exec.getQueue().size());
+            assertTrue(exec.remove((Runnable) f1));
             assertEquals(1, exec.getQueue().size());
             assertFalse(exec.getQueue().contains(f1));
 

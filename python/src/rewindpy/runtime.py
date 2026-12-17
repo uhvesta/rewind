@@ -345,6 +345,8 @@ class RewindSession:
         net_replay: bool = False,
         net_replay_path: str | Path | None = None,
         net_replay_frames: list[Any] | None = None,
+        net_replay_allow_unrecorded_outbound: bool = False,
+        detect_async_leaks: bool = False,
         replay_reseed_after_step: int | None = None,
         replay_reseed_seed: int | None = None,
         propagate_children: bool = False,
@@ -533,6 +535,8 @@ class RewindSession:
         self.net_replay = bool(
             net_replay or self.net_replay_path is not None or self.net_replay_frames is not None
         )
+        self.net_replay_allow_unrecorded_outbound = bool(net_replay_allow_unrecorded_outbound)
+        self.detect_async_leaks = bool(detect_async_leaks)
         if replay_reseed_after_step is not None:
             reseed_step_val = int(replay_reseed_after_step)
             if reseed_step_val < 0:
@@ -628,6 +632,7 @@ class RewindSession:
         sota_needed = bool(
             self.sql_row_shuffle
             or self.detect_fs_case_mismatch
+            or self.detect_async_leaks
             or self.tz_chaos
             or self.locale_chaos
             or self.fs_chaos
@@ -768,6 +773,7 @@ class RewindSession:
                     seed=effective_sota_seed,
                     sql_row_shuffle=self.sql_row_shuffle,
                     detect_fs_case_mismatch=self.detect_fs_case_mismatch,
+                    detect_async_leaks=self.detect_async_leaks,
                     tz_chaos=self.tz_chaos,
                     locale_chaos=self.locale_chaos,
                     fs_chaos=self.fs_chaos,
@@ -776,6 +782,7 @@ class RewindSession:
                     net_replay=eff_net_replay,
                     net_replay_path=self.net_replay_path,
                     net_replay_frames=validated_net_frames,
+                    net_replay_allow_unrecorded_outbound=self.net_replay_allow_unrecorded_outbound,
                 )
                 with _sota._SOTA_LOCK:
                     self._prev_fs_chaos = _sota._ACTIVE_FS_CHAOS
@@ -1084,7 +1091,7 @@ class RewindSession:
                     self.monitor.stop()
             finally:
                 if (
-                    exc_val is None
+                    (exc_val is None or isinstance(exc_val, Exception))
                     and self.net_replay
                     and (
                         self.scheduler is None
@@ -1099,8 +1106,11 @@ class RewindSession:
 
                     prev_net_replay = bool(getattr(self._prev_sota_config, "net_replay", False))
                     if (
-                        self._prev_sota_config is None or not prev_net_replay
-                    ) and _sota.get_active_wire_controller().has_replay_session:
+                        not isinstance(exc_val, _sota.NetReplayDivergenceError)
+                        and (self._prev_sota_config is None or not prev_net_replay)
+                        and _sota.get_active_wire_controller().has_replay_session
+                    ):
+                        prev_exc = exc_val
                         replay_validated = True
                         try:
                             _sota.get_active_wire_controller().validate_session_complete()
@@ -1114,9 +1124,13 @@ class RewindSession:
                             replay_exc = _sota.NetReplayDivergenceError(
                                 sched_msg or "net_replay divergence"
                             )
+                            if prev_exc is not None and replay_exc is not prev_exc:
+                                replay_exc.__context__ = prev_exc
                         except BaseException as r_exc:
                             exc_val = r_exc
                             replay_exc = r_exc
+                            if prev_exc is not None and replay_exc is not prev_exc:
+                                replay_exc.__context__ = prev_exc
                 if self.scheduler is not None:
                     self.scheduler.set_monitor(None)
                 if exc_val is not None and not isinstance(exc_val, RewindAbortError) and exc_tb is not None:
@@ -1186,12 +1200,12 @@ class RewindSession:
                     self._restore_chaos_controllers()
                 finally:
                     self._restore_session_runtime_state()
+        if replay_exc is not None and not self.suppress_exceptions:
+            raise replay_exc
         if leak_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise leak_exc
         if static_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise static_exc
-        if replay_exc is not None and orig_exc is None and not self.suppress_exceptions:
-            raise replay_exc
         if exc_val is not None:
             if isinstance(exc_val, RewindAbortError) or self.suppress_exceptions:
                 return True

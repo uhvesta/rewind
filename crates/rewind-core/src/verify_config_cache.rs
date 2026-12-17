@@ -877,6 +877,7 @@ where
         && cold_run.cache_reused
         && !cold_run.cache_stored
         && !cold_run.cache_discarded
+        && cold_run.cache_miss_reason.is_none()
         && cold_run.reported_problem_count == 0;
     let warm_unambiguous_reuse = warm_run.exit_code == 0
         && warm_run.cache_reused
@@ -1135,6 +1136,10 @@ fn build_summary(
             "cold run reported contradictory configuration cache status (both reused and stored)"
                 .to_string(),
         );
+    } else if cold_run.cache_reused {
+        if let Some(miss) = &cold_run.cache_miss_reason {
+            reasons.push(format!("cold run reported a cache miss ({miss})"));
+        }
     }
     if cold_run.reported_problem_count > 0 {
         reasons.push(format!(
@@ -3685,6 +3690,58 @@ mod tests {
         assert_eq!(
             cold_contra_fail.proof_mode,
             ConfigCacheProofMode::NotEstablished
+        );
+    }
+
+    #[test]
+    fn af_stat_03_cold_reuse_with_miss_reason_is_rejected_while_store_then_reuse_passes() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            clear_cache_before_cold_run: false,
+            ..Default::default()
+        };
+
+        // 1. Cold run reports both cache reuse AND a cache miss reason -> ReuseOnly must NOT pass.
+        let ambiguous_cold = two_run_report(
+            &cfg,
+            "Calculating task graph as configuration cache cannot be reused because file 'build.gradle' has changed.\n\
+             > Task :compileJava\n\
+             1 actionable task: 1 executed\n\
+             Reusing configuration cache.\n\
+             Configuration cache entry reused.",
+            "Reusing configuration cache.\n\
+             > Task :compileJava UP-TO-DATE\n\
+             Configuration cache entry reused.",
+        );
+        assert!(!ambiguous_cold.passed, "{ambiguous_cold:?}");
+        assert_eq!(
+            ambiguous_cold.proof_mode,
+            ConfigCacheProofMode::NotEstablished
+        );
+        assert!(
+            ambiguous_cold
+                .summary
+                .contains("cold run reported a cache miss"),
+            "{}",
+            ambiguous_cold.summary
+        );
+
+        // 2. Legitimate cold invalidation followed by unambiguous store + warm reuse still passes as StoreThenReuse.
+        let valid_store_after_miss = two_run_report(
+            &cfg,
+            "Calculating task graph as configuration cache cannot be reused because file 'build.gradle' has changed.\n\
+             > Task :compileJava\n\
+             1 actionable task: 1 executed\n\
+             Configuration cache entry stored.",
+            "Reusing configuration cache.\n\
+             > Task :compileJava UP-TO-DATE\n\
+             Configuration cache entry reused.",
+        );
+        assert!(valid_store_after_miss.passed, "{valid_store_after_miss:?}");
+        assert_eq!(
+            valid_store_after_miss.proof_mode,
+            ConfigCacheProofMode::StoreThenReuse
         );
     }
 }

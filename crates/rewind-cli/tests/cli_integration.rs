@@ -1217,13 +1217,21 @@ EOF
 
 if [ "$target" = "test_b" ] || [ "$target" = "test_e" ]; then
   if mkdir "$lock_dir" 2>/dev/null; then
-    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-    sleep 1.5
+    trap 'rm -f "$lock_dir.collided" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    i=0
+    while [ "$i" -lt 60 ]; do
+      if [ -f "$lock_dir.collided" ]; then
+        break
+      fi
+      sleep 0.05
+      i=$((i + 1))
+    done
     cat > "$run_dir/.worker_result.json" <<EOF
 {{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}
 EOF
     exit 0
   else
+    : > "$lock_dir.collided" 2>/dev/null || true
     cat > "$run_dir/.worker_result.json" <<EOF
 {{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"io_collision","message":"$target collided on shared.lock","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
 EOF

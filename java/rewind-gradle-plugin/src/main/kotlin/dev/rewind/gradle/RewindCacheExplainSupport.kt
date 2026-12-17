@@ -360,8 +360,8 @@ internal object RewindCacheExplainSupport {
     ): TaskFingerprint {
         val fresh = collectTaskOutputsAndDependencies(task, rootDir, precomputedDependsOn)
         val (mergedFiles, mergedDirs) = reconcileOutputFilesAndDirs(
-            existing.outputFiles + fresh.outputFiles,
-            existing.outputDirs + fresh.outputDirs
+            fresh.outputFiles,
+            fresh.outputDirs
         )
         val mergedDeps = (existing.dependsOn + fresh.dependsOn).toSortedSet().toList()
         return existing.copy(
@@ -434,8 +434,15 @@ internal object RewindCacheExplainSupport {
             val pre = precomputedOutputsAndDeps[path]
             if (snap != null) {
                 val (mergedOutFiles, mergedOutDirs) = if (pre != null) {
+                    val authoritativeDirPrefixes = snap.outputDirs.mapNotNull { dir ->
+                        val norm = dir.trimEnd('/')
+                        if (norm.isEmpty()) null else "$norm/"
+                    }
+                    val filteredPreFiles = pre.outputFiles.filterNot { preFile ->
+                        authoritativeDirPrefixes.any { prefix -> preFile.startsWith(prefix) }
+                    }
                     reconcileOutputFilesAndDirs(
-                        snap.outputFiles + pre.outputFiles,
+                        snap.outputFiles + filteredPreFiles,
                         snap.outputDirs + pre.outputDirs
                     )
                 } else {

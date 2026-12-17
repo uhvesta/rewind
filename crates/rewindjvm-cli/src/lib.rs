@@ -15,7 +15,7 @@ use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
     RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use worker::JvmWorker;
 
 /// Hermetic GPLv2+CE JDK vendor choices accepted on `--jdk-vendor` / `--vendor`.
@@ -279,6 +279,7 @@ fn warn_on_differing_classpath_duplicates(cp_entries: &[PathBuf]) {
 fn is_worker_synthesized_jvm_arg_for_inputs_hash(arg: &str) -> bool {
     arg.starts_with("-Drewind.classpathOrigin=")
         || arg.starts_with("-Drewind.granularity=")
+        || arg == "-Drewind.autoByteBuddyAgent=true"
         || arg == "-XX:TieredStopAtLevel=1"
         || arg == "-XX:+TieredCompilation"
         || arg == "-XX:+UseSerialGC"
@@ -898,6 +899,15 @@ struct RecordedJvmArgs {
     explicit_user_locale_after_origin: bool,
 }
 
+fn legacy_cp_contains_jar(cp: Option<&str>, jar_path: &Path) -> bool {
+    let Some(cp) = cp else {
+        return false;
+    };
+    let jar_file = jar_path.file_name();
+    std::env::split_paths(cp)
+        .any(|entry| entry == jar_path || (jar_file.is_some() && entry.file_name() == jar_file))
+}
+
 fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
     let (inner, _) = rewind_core::runner::strip_netns_command_wrapper(command);
     let mut rec_agent: Option<PathBuf> = None;
@@ -908,6 +918,33 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
     let mut saw_classpath_origin = false;
     let mut explicit_user_tz_after_origin = false;
     let mut explicit_user_locale_after_origin = false;
+    let mut saw_post_agent_flag = false;
+    let mut skipped_auto_bb = false;
+
+    let pre_main_args: &[String] = match inner
+        .iter()
+        .skip(1)
+        .position(|a| a == "dev.rewind.agent.RewindRunner")
+    {
+        Some(pos) => &inner[1..1 + pos],
+        None => inner.get(1..).unwrap_or(&[]),
+    };
+    let has_auto_bb_marker = pre_main_args
+        .iter()
+        .any(|a| a == "-Drewind.autoByteBuddyAgent=true");
+    let mut pre_scanned_cp: Option<String> = None;
+    {
+        let mut cp_iter = pre_main_args.iter();
+        while let Some(a) = cp_iter.next() {
+            if rewind_core::runner::is_rewind_argfile_token(a) {
+                pre_scanned_cp = worker::recorded_classpath(a);
+            } else if a == "-cp" || a == "-classpath" {
+                if let Some(cp_val) = cp_iter.next() {
+                    pre_scanned_cp = Some(cp_val.clone());
+                }
+            }
+        }
+    }
 
     let mut iter = inner.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
@@ -919,9 +956,29 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(worker::is_byte_buddy_agent_jar_name);
-                if is_byte_buddy {
+                let has_agent_opts = arg
+                    .strip_prefix("-javaagent:")
+                    .is_some_and(|rest| rest.contains('='));
+                let is_auto_injected_bb = is_byte_buddy
+                    && rec_agent.is_some()
+                    && !skipped_auto_bb
+                    && !saw_post_agent_flag
+                    && !saw_classpath_origin
+                    && !has_agent_opts
+                    && (has_auto_bb_marker
+                        || legacy_cp_contains_jar(pre_scanned_cp.as_deref(), &jar_path));
+                if is_auto_injected_bb {
                     // Skip auto-added byte-buddy-agent so replay/fork do not lose or duplicate
                     // the primary Rewind agent JAR (`JvmWorker::build_command` re-adds it on JDK 21+).
+                    skipped_auto_bb = true;
+                } else if is_byte_buddy {
+                    rec_jvm_args.push(arg.clone());
+                    if saw_classpath_origin {
+                        cli_jvm_args_after_origin.push(arg.clone());
+                    }
+                    if rec_agent.is_some() {
+                        saw_post_agent_flag = true;
+                    }
                 } else if rec_agent.is_none() {
                     rec_agent = Some(jar_path);
                 } else {
@@ -929,24 +986,40 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
                     if saw_classpath_origin {
                         cli_jvm_args_after_origin.push(arg.clone());
                     }
+                    saw_post_agent_flag = true;
                 }
             } else {
                 rec_jvm_args.push(arg.clone());
                 if saw_classpath_origin {
                     cli_jvm_args_after_origin.push(arg.clone());
                 }
+                if rec_agent.is_some() {
+                    saw_post_agent_flag = true;
+                }
             }
         } else if rewind_core::runner::is_rewind_argfile_token(arg) {
             rec_cp = worker::recorded_classpath(arg);
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
+            }
         } else if arg == "-cp" || arg == "-classpath" {
             if let Some(cp_val) = iter.next() {
                 rec_cp = Some(cp_val.clone());
             }
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
+            }
         } else if arg == "-Drewind.junit=true" {
             rec_junit = true;
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
+            }
         } else if arg.starts_with("-Drewind.classpathOrigin=") {
             saw_classpath_origin = true;
             rec_jvm_args.push(arg.clone());
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
+            }
         } else if arg.starts_with("-Duser.timezone=") {
             if saw_classpath_origin {
                 explicit_user_tz_after_origin = true;
@@ -954,6 +1027,9 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
                 cli_jvm_args_after_origin.push(arg.clone());
             } else if arg != "-Duser.timezone=UTC" && arg != "-Duser.timezone=" {
                 rec_jvm_args.push(arg.clone());
+            }
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
             }
         } else if arg.starts_with("-Duser.language=") || arg.starts_with("-Duser.country=") {
             if saw_classpath_origin {
@@ -963,19 +1039,29 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             } else if arg != "-Duser.language=" && arg != "-Duser.country=" {
                 rec_jvm_args.push(arg.clone());
             }
-        } else if arg.starts_with("-Drewind.granularity=")
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
+            }
+        } else if arg == "-Drewind.autoByteBuddyAgent=true"
+            || arg.starts_with("-Drewind.granularity=")
             || arg == "-XX:TieredStopAtLevel=1"
             || arg == "-XX:+TieredCompilation"
             || arg == "-XX:+UseSerialGC"
             || arg == "-XX:-UsePerfData"
         {
             // Forwarded from RunRequest or injected as defaults by JvmWorker::build_command.
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
+            }
         } else if arg == "dev.rewind.agent.RewindRunner" {
             break;
         } else {
             rec_jvm_args.push(arg.clone());
             if saw_classpath_origin {
                 cli_jvm_args_after_origin.push(arg.clone());
+            }
+            if rec_agent.is_some() {
+                saw_post_agent_flag = true;
             }
         }
     }
@@ -3867,5 +3953,249 @@ exit 0
         assert_eq!(report.category, TriageCategory::OrderDependency);
         assert!(report.order_dependent);
         assert_eq!(report.runs_executed, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_rust_05_replay_preserves_explicit_user_byte_buddy_agent_and_strips_auto_injected() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_core::runner::{RunMode, RunRequest};
+        use rewind_core::schema::{RunStatus, StrategyKind};
+
+        let _env = EnvVarGuard::acquire(&["JAVA_HOME", "REWIND_SKIP_GRADLE_PROBE"]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+
+        let root = TestTempDir::new("af-rust-05-bb-replay");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let fake_java = root_canon.join("bin/java");
+        write_executable_java_stub(&fake_java, "21.0.5");
+        _env.set("JAVA_HOME", &root_canon);
+
+        let agent_jar = root_canon.join("agents/rewind-agent-all.jar");
+        let cp_dir = root_canon.join("classes");
+        let custom_bb = root_canon.join("custom/byte-buddy-agent-1.14.17.jar");
+        let cp_bb = root_canon.join("m2/byte-buddy-agent-1.14.17.jar");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+
+        let bb_bytes = build_stored_jar_for_lib_test(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nPremain-Class: net.bytebuddy.agent.Installer\r\n",
+        )]);
+        write_fake_file(&agent_jar, b"rewind-agent");
+        write_fake_file(&custom_bb, &bb_bytes);
+        write_fake_file(&cp_bb, &bb_bytes);
+
+        // 1. `parse_recorded_command` preserves explicit user Byte Buddy agent after Rewind flags
+        //    and `-Drewind.classpathOrigin=cp`, while stripping auto-injected one at position 1.
+        let explicit_flag = format!("-javaagent:{}=mode=custom", custom_bb.display());
+        let recorded_user_cmd = vec![
+            fake_java.to_string_lossy().into_owned(),
+            format!("-javaagent:{}", agent_jar.display()),
+            "-Drewind.granularity=full".to_string(),
+            "-Drewind.classpathOrigin=cp".to_string(),
+            explicit_flag.clone(),
+            "-cp".to_string(),
+            format!("{}:{}", cp_dir.display(), cp_bb.display()),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        let parsed_user = parse_recorded_command(&recorded_user_cmd);
+        assert_eq!(parsed_user.agent, Some(agent_jar.clone()));
+        assert!(
+            parsed_user.jvm_args.contains(&explicit_flag),
+            "explicit user Byte Buddy agent must be preserved in jvm_args: {:?}",
+            parsed_user.jvm_args
+        );
+        assert!(
+            parsed_user.cli_jvm_args_after_origin.contains(&explicit_flag),
+            "explicit user Byte Buddy agent must be preserved in cli_jvm_args_after_origin: {:?}",
+            parsed_user.cli_jvm_args_after_origin
+        );
+
+        let recorded_auto_cmd = vec![
+            fake_java.to_string_lossy().into_owned(),
+            format!("-javaagent:{}", agent_jar.display()),
+            format!("-javaagent:{}", cp_bb.display()),
+            "-Drewind.autoByteBuddyAgent=true".to_string(),
+            "-Drewind.granularity=full".to_string(),
+            "-Drewind.classpathOrigin=cp".to_string(),
+            "-Xmx256m".to_string(),
+            "-cp".to_string(),
+            format!("{}:{}", cp_dir.display(), cp_bb.display()),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        let parsed_auto = parse_recorded_command(&recorded_auto_cmd);
+        assert_eq!(parsed_auto.agent, Some(agent_jar.clone()));
+        assert!(
+            !parsed_auto
+                .jvm_args
+                .iter()
+                .any(|a| a.starts_with("-javaagent:") || a == "-Drewind.autoByteBuddyAgent=true"),
+            "auto-injected Byte Buddy agent and marker must be stripped: {:?}",
+            parsed_auto.jvm_args
+        );
+        assert!(parsed_auto.jvm_args.contains(&"-Xmx256m".to_string()));
+
+        // 2. End-to-end check -> build_command -> RunRecord -> resolve_for_existing_detailed_in ->
+        //    replay build_command preserves explicit user Byte Buddy agent (even with no `=opts` and
+        //    even when the JAR is also on the classpath) and keeps zero inputsHash drift.
+        let cp_str = format!("{}:{}", cp_dir.display(), cp_bb.display());
+        let user_bb_no_opts = format!("-javaagent:{}", cp_bb.display());
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--cp",
+            cp_str.as_str(),
+            "--jvm-arg",
+            user_bb_no_opts.as_str(),
+            "check",
+            "com.example.AppTest#testIt",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let backend = JvmBackend { extra: cli.extra };
+
+        let resolved = backend
+            .resolve_for_check_in(&check_args, 30_000_000_000, &root_canon)
+            .unwrap();
+        let req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: resolved.target.clone(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: resolved.inputs_hash.clone(),
+            runtime_version: "21.0.5".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: resolved.target_kind.clone(),
+            preempt_on: resolved.preempt_on.clone(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: resolved.perturbations.clone(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: rewind_core::schema::DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        let run_dir = root_canon.join("run1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let orig_cmd = resolved
+            .adapter
+            .build_command(&req, &run_dir, &run_dir.join(".worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            orig_cmd
+                .args
+                .iter()
+                .filter(|a| a.starts_with("-javaagent:") && a.contains("byte-buddy-agent"))
+                .count(),
+            1
+        );
+        assert!(!orig_cmd
+            .args
+            .iter()
+            .any(|a| a == "-Drewind.autoByteBuddyAgent=true"));
+
+        let full_command: Vec<String> = std::iter::once(orig_cmd.program.clone())
+            .chain(orig_cmd.args.clone())
+            .collect();
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "jvm_bb_user_01".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21.0.5".to_string(),
+            target: resolved.target,
+            command: full_command,
+            inputs_hash: resolved.inputs_hash.clone(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: check_args.max_steps,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:00".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: resolved.perturbations,
+        };
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+        let replay = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_eq!(
+            replay.inputs_hash.as_deref(),
+            Some(resolved.inputs_hash.as_str())
+        );
+
+        let mut req17 = req;
+        req17.runtime_version = "17.0.5".to_string();
+        let replay_cmd = replay
+            .adapter
+            .build_command(&req17, &run_dir, &run_dir.join(".worker_config.json"))
+            .unwrap();
+        assert!(
+            replay_cmd.args.contains(&user_bb_no_opts),
+            "replay must keep explicit user Byte Buddy agent even on JDK 17: {:?}",
+            replay_cmd.args
+        );
     }
 }

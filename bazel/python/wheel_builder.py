@@ -103,7 +103,7 @@ def build_wheel(
             write_zip_entry(zf, arcname, entries[arcname])
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     parser.add_argument("--name", required=True)
@@ -114,12 +114,18 @@ def main() -> None:
     parser.add_argument("--provides-extra", action="append", default=[])
     parser.add_argument("--extra-requires-dist", action="append", default=[], help="extra=requirement")
     parser.add_argument("--entry-points", default="")
-    parser.add_argument("--src", action="append", default=[], help="arcname=filepath")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--file",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("ARCNAME", "SRCPATH"),
+        help="Archive name and source file path",
+    )
+    args = parser.parse_args(argv)
 
     src_entries: dict[str, bytes] = {}
-    for item in args.src:
-        arcname, filepath = item.split("=", 1)
+    for arcname, filepath in args.file:
         with open(filepath, "rb") as f:
             src_entries[arcname] = f.read()
 

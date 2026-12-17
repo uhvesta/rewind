@@ -4270,6 +4270,19 @@ class RewindScheduler:
                 )
             return True
 
+    def is_next_prefix_clock_jump(self) -> bool:
+        """Return True when replay/fork prefix expects a CLOCK_JUMP decision next."""
+        with self._sched_lock:
+            if not self._in_prefix or self._counterfactual_diverged:
+                return False
+            next_step = self.current_step + 1
+            if self.mode == "fork" and self.fork_from_step is not None and next_step > self.fork_from_step:
+                return False
+            idx = self.current_step
+            if idx < 0 or idx >= len(self._parent_decisions):
+                return False
+            return self._parent_decisions[idx].decision_kind == DECISION_CLOCK_JUMP
+
     def pick_asyncio_ready_index(self, ready_len: int, loc: str = "") -> int:
         """Deterministically choose and record the next asyncio ready-queue index."""
         if ready_len <= 1 or self._should_bypass_sync():
@@ -7314,10 +7327,90 @@ class RewindScheduler:
             return True
         return False
 
+    def _has_active_baseline_executor_threads_locked(self) -> bool:
+        """Return True if a live baseline OS executor thread can complete an outstanding Future."""
+        cur_ident = _orig.orig_get_ident()
+        cf_thread_mod = sys.modules.get("concurrent.futures.thread")
+        threads_queues = (
+            getattr(cf_thread_mod, "_threads_queues", None)
+            if cf_thread_mod is not None
+            else None
+        )
+        cf_proc_mod = sys.modules.get("concurrent.futures.process")
+        proc_mgr_cls = (
+            getattr(cf_proc_mod, "_ExecutorManagerThread", None)
+            if cf_proc_mod is not None
+            else None
+        )
+        for t in _orig.orig_enumerate():
+            t_ident = t.ident
+            if t_ident is None or not t.is_alive():
+                continue
+            if (
+                t_ident == cur_ident
+                or t_ident == self.watchdog_ident
+                or t_ident in _INTERNAL_OS_IDENTS
+                or getattr(t, "_is_rewind_internal", False)
+            ):
+                continue
+            os_mt = self._os_to_managed.get(t_ident)
+            if os_mt is not None and os_mt.state != "finished":
+                continue
+            if t_ident not in self._baseline_os_idents:
+                continue
+            if threads_queues is not None:
+                try:
+                    work_queue = threads_queues.get(t)
+                except TypeError:
+                    work_queue = None
+                if work_queue is not None:
+                    try:
+                        if not work_queue.empty():
+                            return True
+                    except Exception:
+                        return True
+                    args = getattr(t, "_args", None)
+                    ex = None
+                    has_ex_ref = False
+                    if isinstance(args, tuple) and args and callable(args[0]):
+                        has_ex_ref = True
+                        try:
+                            ex = args[0]()
+                        except Exception:
+                            ex = None
+                    if not has_ex_ref or ex is None:
+                        return True
+                    idle_sem = getattr(ex, "_idle_semaphore", None)
+                    ex_threads = getattr(ex, "_threads", None)
+                    idle_val = getattr(idle_sem, "_value", None)
+                    if isinstance(idle_val, int) and ex_threads is not None:
+                        if idle_val < len(ex_threads):
+                            return True
+                    elif not getattr(ex, "_shutdown", False):
+                        return True
+            if proc_mgr_cls is not None and isinstance(t, proc_mgr_cls):
+                if getattr(t, "pending_work_items", None):
+                    return True
+        return False
+
     def has_sleeping_threads(self) -> bool:
         """Return True if any managed thread is currently sleeping in virtual time."""
         with self._sched_lock:
             return any(t.state == "sleeping" for t in self._threads.values())
+
+    def has_timed_threads(self) -> bool:
+        """Return True if another managed thread is sleeping or blocked with a finite virtual deadline."""
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            caller_tid = caller.tid if caller is not None else self._active_tid
+            return any(
+                t.tid != caller_tid
+                and (
+                    (t.state == "sleeping" and t.wake_time_ns is not None)
+                    or (t.state == "blocked" and t.deadline_ns is not None)
+                )
+                for t in self._threads.values()
+            )
 
     def _wait_external_cf_future(
         self,
@@ -7347,11 +7440,17 @@ class RewindScheduler:
                 if self._in_prefix:
                     if self.has_other_runnable_threads() and self.is_next_prefix_selector_yield():
                         self.selector_yield(loc=loc, step_ns=0)
+                    elif (
+                        not self.has_other_runnable_threads()
+                        and self.has_timed_threads()
+                        and self.is_next_prefix_clock_jump()
+                    ):
+                        self.selector_yield(loc=loc, step_ns=1_000_000)
                     else:
                         done_ev.wait(slice_s)
                 elif self.has_other_runnable_threads():
                     self.selector_yield(loc=loc, step_ns=0)
-                elif self.has_sleeping_threads():
+                elif self.has_timed_threads():
                     self.selector_yield(loc=loc, step_ns=1_000_000)
                 else:
                     done_ev.wait(slice_s)
@@ -7434,6 +7533,7 @@ class RewindScheduler:
                 use_external_only = (
                     (self.live_thread_count <= 1 and self._has_other_os_threads_locked(include_baseline=True))
                     or self._has_other_os_threads_locked(include_baseline=False)
+                    or self._has_active_baseline_executor_threads_locked()
                 )
                 if not use_external_only:
                     deadline_ns = self._deadline_ns(eff_timeout)
@@ -7577,6 +7677,7 @@ class RewindScheduler:
                 and self._has_other_os_threads_locked(include_baseline=True)
             )
             or self._has_other_os_threads_locked(include_baseline=False)
+            or self._has_active_baseline_executor_threads_locked()
         )
         woken_cf = False
         for fid, tickets in list(self._native_cf_waiters.items()):
